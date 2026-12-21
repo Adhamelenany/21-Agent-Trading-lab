@@ -29,8 +29,17 @@ export async function runCycles(n) {
   return check(r);
 }
 
-export async function startBacktest() {
-  const r = await fetch("/api/backtest", { method: "POST" });
+// v1.3: optional bars/modes (replay, out_of_sample, walk_forward,
+// monte_carlo); the backend applies its configured defaults otherwise.
+export async function startBacktest(bars, modes) {
+  const body = {};
+  if (bars) body.bars = bars;
+  if (modes) body.modes = modes;
+  const r = await fetch("/api/backtest", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
   return check(r);
 }
 

@@ -8,6 +8,9 @@ import { startBacktest, backtestStatus } from "../lib/api";
  * its status and shows the strategy-vs-buy-and-hold metrics per symbol.
  * Before v1.2 the API exposed a backtest but the dashboard had no way to
  * reach it - the headline feature was invisible.
+ *
+ * v1.3: also shows the validation modes (out-of-sample split, walk-forward
+ * folds, Monte Carlo band) and the portfolio-level multi-asset summary.
  */
 export default function BacktestPanel() {
   const [running, setRunning] = useState(false);
@@ -46,7 +49,8 @@ export default function BacktestPanel() {
 
   const metrics = (bt) => bt?.backtest?.strategy || {};
   const bh = (bt) => bt?.backtest?.buy_hold || {};
-  const symbols = result ? Object.keys(result) : [];
+  const symbols = result ? Object.keys(result).filter((k) => !k.startsWith("_")) : [];
+  const portfolioSummary = result?._portfolio;
 
   return (
     <div className="card">
@@ -58,11 +62,20 @@ export default function BacktestPanel() {
       </div>
       {running && <div className="banner">Replaying the live pipeline over history - this takes a while...</div>}
       {error && <div className="banner error">{error}</div>}
+      {result && !running && portfolioSummary && (
+        <div className="banner">
+          Multi-asset portfolio: {portfolioSummary.symbols} symbols - combined final equity{" "}
+          {portfolioSummary.combined_final_equity} - {portfolioSummary.total_round_trips} completed round trips
+        </div>
+      )}
       {result && !running && symbols.map((sym) => {
         const s = metrics(result[sym]);
         const b = bh(result[sym]);
         const bt = result[sym]?.backtest || {};
         const beats = bt.comparison?.beats_buy_hold;
+        const wf = bt.walk_forward;
+        const oos = bt.out_of_sample;
+        const mc = bt.monte_carlo;
         return (
           <div key={sym} style={{ marginBottom: 14 }}>
             <h4 style={{ marginBottom: 6 }}>
@@ -82,9 +95,32 @@ export default function BacktestPanel() {
                   <tr><td>Sortino</td><td>{s.sortino}</td><td>{b.sortino}</td></tr>
                   <tr><td>Max DD %</td><td>{s.max_drawdown_pct}</td><td>{b.max_drawdown_pct}</td></tr>
                   <tr><td>Volatility % (annualized)</td><td>{s.volatility_pct}</td><td>{b.volatility_pct}</td></tr>
-                  <tr><td>Win rate %</td><td>{s.win_rate_pct ?? "-"}</td><td>-</td></tr>
+                  <tr><td>Win rate % (completed, net of costs)</td><td>{s.win_rate_pct ?? "-"}</td><td>-</td></tr>
                   <tr><td>Profit factor</td><td>{s.profit_factor ?? "-"}</td><td>-</td></tr>
-                  <tr><td>Trades</td><td>{bt.n_trades}</td><td>-</td></tr>
+                  <tr><td>Round trips / fills</td><td>{bt.n_round_trips} / {bt.n_trades}</td><td>-</td></tr>
+                  {oos && (
+                    <tr>
+                      <td>Out-of-sample (70/30 split)</td>
+                      <td>IS Sharpe {oos.in_sample?.sharpe ?? "-"} / OOS Sharpe {oos.out_sample?.sharpe ?? "-"}</td>
+                      <td>{oos.degrades_oos ? "degrades OOS" : "holds OOS"}</td>
+                    </tr>
+                  )}
+                  {wf && (
+                    <tr>
+                      <td>Walk-forward</td>
+                      <td>{wf.positive_folds}/{wf.n_folds} positive folds</td>
+                      <td>aggregate OOS {wf.aggregate_oos_return_pct}%</td>
+                    </tr>
+                  )}
+                  {mc && (
+                    <tr>
+                      <td>Monte Carlo (block bootstrap)</td>
+                      <td>
+                        p5 {mc.final_equity_percentiles?.p5} - p50 {mc.final_equity_percentiles?.p50} - p95 {mc.final_equity_percentiles?.p95}
+                      </td>
+                      <td>prob. of loss {mc.prob_loss_pct}%</td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
             </div>
