@@ -3,16 +3,18 @@
 ## Overview
 
 ```
-┌──────────────────────────── Next.js Dashboard (JS) ────────────────────────────┐
+┌────────────────────────────── Next.js Dashboard (JS) ─────────────────────────────┐
 │  PriceChart  |  SignalsPanel  |  PortfolioPanel  |  AgentsTable  | source switch  │
 └───────────────────────────────────────▲───────────────────────────────────────────┘
                                         │ fetch /api/state every 2s (Next rewrites → :8000)
 ┌───────────────────────────────────────┴───────────────────────────────────────────┐
 │                              FastAPI (backend/api/server.py)                      │
 │   GET /api/state   POST /api/cycles/{n}   POST /api/config   POST /api/backtest   │
+│                    GET  /api/backtest/status                                      │
 ├───────────────────────────────────────────────────────────────────────────────────┤
 │                              Engine (backend/engine/engine.py)                    │
 │   scheduler thread → engine.step() → run_cycle() per symbol → snapshot()          │
+│   backtest thread  → run_backtest() (never blocks the API)                        │
 ├───────────────────────────────────────────────────────────────────────────────────┤
 │   EventBus (bus.py) ── every agent publishes its output on agent.<id>             │
 │                                                                                   │
@@ -24,7 +26,7 @@
 │   Executive:     17 risk_manager · 18 portfolio · 19 execution · 20 backtest      │
 │   Reporting:     21 report                                                        │
 ├───────────────────────────────────────────────────────────────────────────────────┤
-│   Data sources: MarketSimulator (GBM, offline)  |  RealDataFeed (yfinance)        │
+│   Data sources: MarketSimulator (Student-t + GARCH, offline)  |  RealDataFeed (yfinance)        │
 └───────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -33,9 +35,10 @@
 - **BaseAgent contract**: كل Agent يرث `BaseAgent` ويطبق `process(ctx)` فقط؛ الإطار يتكفل بالحالة والتوقيت والنشر على الـ bus وsnapshot للـ API.
 - **Context object**: تمر الدورة كلها عبر `ctx` (bars, features, votes, signal, order_result) فلا يحتاج أي Agent معرفة بالآخرين إلا عبر الـ ctx.
 - **EventBus**: كل مخرج Agent يُنشر على `agent.<id>` ويمكن الاشتراك به للتوسعة (logging, alerts, ML training).
-- **Safety first**: Risk Manager يرفض أي إشارة ثقتها < 0.20، ويحجب أي رمز بحد التعرض `max_position_pct`، ويحسب VaR تقريبي لكل صفقة.
-- **No lookahead**: الباكتيست يزيح المراكز bar واحد للأمام ويطبق عمولة + انزلاق.
-- **Dual data source**: المحاكي (GBM بجذور حتمية) للعمل دون إنترنت، والحقيقي عبر yfinance مع كاش 60 ثانية؛ التبديل من config أو من اللوحة مباشرة.
+- **Safety first**: Risk Manager يرفض أي إشارة ثقتها < 0.20، يرسّخ وقف خسارة عند الدخول (2σ)، يُسوّي المراكز عند تفعيل قاطع التراجع، ويحجب أي رمز بحد التعرض `max_position_pct`.
+- **Orders are targets**: أوامر الدخول أهداف موقّعة وأوامر الإغلاق تُشتق من الموقع الحالي وقت الملء — الأوامر المنتظرة قديمة بدورة واحدة بالضرورة، وإعادة التسوية تمنع فتح مواقف مضاعفة في الاتجاه الخطأ.
+- **No lookahead**: الباكتيست يزيح المراكز bar واحد للأمام ويطبق عمولة + انزلاق لكل فئة أصول.
+- **Dual data source**: المحاكي (Student-t(6) + GARCH بجذور حتمية) للعمل دون إنترنت، والحقيقي عبر yfinance (5 أيام من شموع الدقيقة) مع كاش 60 ثانية؛ التبديل من config أو من اللوحة مباشرة، ويُرفض 409 مع مراكز مفتوحة.
 - **JSON-safe snapshots**: كل مخرج Agent قابل للتسلسل JSON مباشرة ليصل إلى اللوحة دون تحويلات.
 
 ## Failure isolation

@@ -2,8 +2,19 @@
   "source": "simulator",
   "symbols": ["BTC/USD", "AAPL", "EUR/USD"],
   "initial_capital": 100000,
-  "commission_bps": 5,
-  "slippage_bps": 2,
+  "symbol_class": {
+    "BTC/USD": "crypto",
+    "AAPL": "equity",
+    "EUR/USD": "fx"
+  },
+  "class_costs": {
+    "crypto": {"commission_bps": 10.0, "slippage_bps": 4.0},
+    "equity": {"commission_bps": 1.0, "slippage_bps": 2.0},
+    "fx": {"commission_bps": 0.0, "slippage_bps": 0.5}
+  },
+  "bar_minutes": 1,
+  "real_period": "5d",
+  "real_interval": "1m",
   "cycle_seconds": 1.5,
   "history_bars": 400,
   "max_position_pct": 0.25,

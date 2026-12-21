@@ -39,7 +39,7 @@ Scheduler (02)
 | 01 | `orchestrator` | OrchestratorAgent | orchestration | executive | Runs the 16-step pipeline per symbol/cycle |
 | 02 | `scheduler` | SchedulerAgent | orchestration | executive | Triggers `engine.run_cycle()` every interval |
 | 03 | `monitor` | HealthMonitorAgent | orchestration | analytical | Aggregates status/latency/errors of all agents |
-| 04 | `data_feed` | DataFeedAgent | data | executive | GBM simulator or yfinance OHLCV supply |
+| 04 | `data_feed` | DataFeedAgent | data | executive | t(6)+GARCH fat-tailed simulator or yfinance OHLCV supply |
 | 05 | `data_quality` | DataQualityAgent | data | analytical | NaN/gap/bad-price validation and cleaning |
 | 06 | `feature_engineer` | FeatureEngineerAgent | data | analytical | 24-feature indicator vector |
 | 07 | `trend` | TrendAgent | analytical | analytical | SMA20/50 cross + ADX filter |
