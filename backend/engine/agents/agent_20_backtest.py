@@ -22,6 +22,11 @@ v1.3 - PORTFOLIO BACKTEST, not N separate accounts:
 - Optional ctx["enabled_families"] for ablation studies; ctx["warmup"]
   override for walk-forward folds; ctx["symbol"] + ctx["bars"] (single
   symbol) still works for compatibility.
+
+v1.4: a REGIME LOG (regime label per symbol per cycle) is recorded so the
+research lab can produce a per-regime, per-symbol breakdown (Table 7),
+and forced liquidations carry the position's Trade ID so the round trip
+keeps its lifecycle in the ledger.
 """
 import numpy as np
 import pandas as pd
@@ -86,8 +91,10 @@ class BacktestAgent(BaseAgent):
         try:
             directions = {"long": 0, "short": 0, "neutral": 0}
             per_symbol = {s: {"long": 0, "short": 0, "neutral": 0} for s in symbols}
+            regime_log = []  # v1.4: regime label per symbol per cycle (breakdown)
             for i in range(warmup, len(common)):
                 ts = str(common[i])
+                regimes = {}
                 for s in symbols:
                     window = aligned[s].iloc[max(0, i - 399):i + 1].reset_index(drop=True)
                     bctx = {"agents": agents, "cycle": i, "symbol": s,
@@ -95,10 +102,12 @@ class BacktestAgent(BaseAgent):
                             "bar_ts": ts, "replay": True, "votes": []}
                     agents["orchestrator"].run(bctx)
                     d = (bctx.get("signal") or {}).get("direction", "neutral")
+                    regimes[s] = (bctx.get("signal") or {}).get("regime", "unknown")
                     if d in directions:
                         directions[d] += 1
                     if d in per_symbol[s]:
                         per_symbol[s][d] += 1
+                regime_log.append({"cycle": i, "ts": ts, "regimes": regimes})
         finally:
             agg.enabled_families = prev_families
 
@@ -117,6 +126,8 @@ class BacktestAgent(BaseAgent):
                            "price": fill,
                            "commission": fill * abs(pos["qty"]) * cbps / 1e4,
                            "time": str(common[-1]),
+                           "cycle": len(common) - 1,
+                           "trade_id": pos.get("trade_id"),
                            "note": "forced liquidation at backtest end"})
             forced += 1
 
@@ -124,7 +135,8 @@ class BacktestAgent(BaseAgent):
         # Mixed portfolio: equity is sampled on the COMMON timeline, so the
         # conservative (smallest) per-symbol calendar is the honest factor.
         bpy = self.config.bars_per_year_portfolio(symbols)
-        metrics = compute_metrics(equity, pf.trades, bpy)
+        metrics = compute_metrics(equity, pf.trades, bpy,
+                                  equity_points=pf.equity_curve)
 
         bh = self._buy_hold(aligned, warmup, bpy)
 
@@ -138,6 +150,7 @@ class BacktestAgent(BaseAgent):
                    "beats_buy_hold": bool(equity and equity[-1] > bh["equity_final"])},
                "signal_mix": directions,
                "per_symbol_signals": per_symbol,
+               "regime_log": regime_log,
                "n_trades": len(pf.trades),
                "forced_liquidations": forced,
                "n_pending_at_end": len(ex.pending),

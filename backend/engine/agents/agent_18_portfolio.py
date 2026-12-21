@@ -19,6 +19,18 @@ v1.3 (Research Integrity Release):
   The old code appended a point per SYMBOL per cycle - three
   duplicate-timestamped points per bar - and compute_metrics treated
   them as evenly spaced returns, corrupting Sharpe/volatility.
+
+v1.4 (review Sections 7.2 + 8.1 - trade lifecycle):
+- UNIFIED TRADE ID: every position carries trade_id, entry_time and
+  entry_cycle; the closing fill's ledger record carries the whole round
+  trip (entry price/time, exit time, duration in bars, MAE/MFE, closed
+  flag). Win rate / expectancy can now be measured on COMPLETED trades
+  (review acceptance #5), not on individual fills.
+- MAE/MFE are tracked per position against the average entry price,
+  from the bar's high/low (worst adverse / best favourable excursion) -
+  so "planned vs realised risk" is measurable.
+- The equity point records the portfolio's GROSS exposure, so
+  exposure_time (%) is computable from the curve.
 """
 from datetime import datetime, timezone
 
@@ -29,18 +41,19 @@ class PortfolioAgent(BaseAgent):
     id = "portfolio"
     name = "Portfolio"
     role = "executive"
-    description = "Cash, positions, PnL, trade ledger and equity curve."
+    description = "Cash, positions, PnL, trade lifecycle ledger and equity curve."
 
     def __init__(self, bus, config):
         super().__init__(bus, config)
         self.cash = float(config.initial_capital)
-        self.positions = {}     # symbol -> {"qty": signed, "avg": entry price}
+        self.positions = {}     # symbol -> {"qty": signed, "avg": entry price, ...}
         self.trades = []
         self.equity_curve = []
         self.last_price = {}
         self.peak_equity = float(config.initial_capital)
         self.breaker_tripped = False   # drawdown circuit breaker latch
         self._last_eq_key = None       # one equity point per cycle guard
+        self._trade_seq = 0            # unified Trade ID counter
 
     @property
     def breaker_active(self):
@@ -72,6 +85,10 @@ class PortfolioAgent(BaseAgent):
             self.peak_equity = eq
         return eq
 
+    def _new_trade_id(self):
+        self._trade_seq += 1
+        return f"T{self._trade_seq:04d}"
+
     def apply_fill(self, fill):
         sym, side = fill["symbol"], fill["side"]
         qty, price = float(fill["qty"]), float(fill["price"])
@@ -81,31 +98,78 @@ class PortfolioAgent(BaseAgent):
         if pos["qty"] * signed < 0:  # reducing / closing
             closed = min(abs(signed), abs(pos["qty"]))
             realized = (price - pos["avg"]) * closed * (1 if pos["qty"] > 0 else -1)
-        stop_dist = float(fill.get("stop_dist") or 0.0)
-        new_qty = pos["qty"] + signed
-        if pos["qty"] == 0 or pos["qty"] * signed > 0:  # opening / adding
+        opening_or_adding = pos["qty"] == 0 or pos["qty"] * signed > 0
+        if opening_or_adding:
             total = abs(pos["qty"]) + abs(signed)
             pos["avg"] = (pos["avg"] * abs(pos["qty"]) + price * abs(signed)) / total if total else price
+            if pos.get("trade_id") is None:  # fresh round trip
+                pos["trade_id"] = self._new_trade_id()
+                pos["entry_time"] = fill.get("time")
+                pos["entry_cycle"] = fill.get("cycle")
+                pos["mae"] = 0.0
+                pos["mfe"] = 0.0
             # re-anchor the stop when exposure grows in the same direction
+            stop_dist = float(fill.get("stop_dist") or 0.0)
             if stop_dist > 0:
                 pos["stop_price"] = price * (1 - stop_dist) if signed > 0 else price * (1 + stop_dist)
-        elif new_qty != 0 and (new_qty > 0) != (pos["qty"] > 0):  # flipped side
-            pos["avg"] = price
-            if stop_dist > 0:
-                pos["stop_price"] = price * (1 - stop_dist) if new_qty > 0 else price * (1 + stop_dist)
-            else:
-                pos.pop("stop_price", None)
+        elif new_qty := pos["qty"] + signed:
+            if (new_qty > 0) != (pos["qty"] > 0):  # flipped side
+                pos["avg"] = price
+                pos["trade_id"] = self._new_trade_id()
+                pos["entry_time"] = fill.get("time")
+                pos["entry_cycle"] = fill.get("cycle")
+                pos["mae"] = 0.0
+                pos["mfe"] = 0.0
+                stop_dist = float(fill.get("stop_dist") or 0.0)
+                if stop_dist > 0:
+                    pos["stop_price"] = price * (1 - stop_dist) if new_qty > 0 else price * (1 + stop_dist)
+                else:
+                    pos.pop("stop_price", None)
+        new_qty = pos["qty"] + signed
+        trade_meta = {}
         if abs(new_qty) < 1e-12:
+            # full close: attach the round-trip lifecycle to the ledger
+            trade_meta = {"trade_id": pos.get("trade_id"),
+                          "entry_time": pos.get("entry_time"),
+                          "entry_cycle": pos.get("entry_cycle"),
+                          "entry_price": round(float(pos.get("avg", 0.0)), 6),
+                          "exit_time": fill.get("time"),
+                          "exit_cycle": fill.get("cycle"),
+                          "duration_bars": (None if fill.get("cycle") is None
+                                            or pos.get("entry_cycle") is None
+                                            else int(fill["cycle"] - pos["entry_cycle"])),
+                          "mae_pct": round(float(pos.get("mae", 0.0)), 6),
+                          "mfe_pct": round(float(pos.get("mfe", 0.0)), 6),
+                          "closed": True}
             self.positions.pop(sym, None)
         else:
             pos["qty"] = new_qty
+            trade_meta = {"trade_id": pos.get("trade_id"), "closed": False}
         fee = float(fill.get("commission", 0.0))
         self.cash -= signed * price + fee
         self.trades.append({"symbol": sym, "side": side, "qty": qty,
                             "price": round(price, 6), "commission": round(fee, 4),
                             "realized_pnl": round(realized, 4),
                             "time": fill.get("time"),
-                            "note": fill.get("note")})
+                            "cycle": fill.get("cycle"),
+                            "note": fill.get("note"),
+                            **trade_meta})
+
+    def _update_excursions(self, sym, bar):
+        """Track MAE/MFE of the open position against its average entry,
+        from the bar's high/low (close-based windows would miss the wicks)."""
+        pos = self.positions.get(sym)
+        if not pos or abs(pos.get("qty", 0.0)) < 1e-12 or not pos.get("avg"):
+            return
+        hi, lo, avg = float(bar["high"]), float(bar["low"]), float(pos["avg"])
+        if avg <= 0:
+            return
+        if pos["qty"] > 0:
+            fav, adv = hi / avg - 1.0, lo / avg - 1.0
+        else:
+            fav, adv = 1.0 - lo / avg, 1.0 - hi / avg
+        pos["mfe"] = max(float(pos.get("mfe", 0.0)), fav)
+        pos["mae"] = min(float(pos.get("mae", 0.0)), adv)
 
     def equity_value(self):
         total = self.cash
@@ -119,7 +183,9 @@ class PortfolioAgent(BaseAgent):
 
     def process(self, ctx):
         sym = ctx["symbol"]
-        self.last_price[sym] = float(ctx["bars"]["close"].iloc[-1])
+        bar = ctx["bars"].iloc[-1]
+        self.last_price[sym] = float(bar["close"])
+        self._update_excursions(sym, bar)
         eq = self.equity_value()
         if eq > self.peak_equity:
             self.peak_equity = eq
@@ -129,8 +195,11 @@ class PortfolioAgent(BaseAgent):
         key = ctx.get("cycle", ctx.get("time"))
         if key is None or key != self._last_eq_key:
             self._last_eq_key = key
+            gross = sum(abs(p["qty"]) * self.last_price.get(s, p["avg"])
+                        for s, p in self.positions.items())
             self.equity_curve.append({"t": ctx.get("time"), "cycle": ctx.get("cycle"),
-                                      "equity": round(eq, 2)})
+                                      "equity": round(eq, 2),
+                                      "gross": round(gross, 2)})
             if len(self.equity_curve) > 3000:
                 self.equity_curve = self.equity_curve[-2000:]
         unreal = sum(p["qty"] * (self.last_price.get(s, p["avg"]) - p["avg"])
@@ -145,6 +214,10 @@ class PortfolioAgent(BaseAgent):
             lp = self.last_price.get(s, p["avg"])
             out.append({"symbol": s, "qty": round(p["qty"], 6),
                         "avg_price": round(p["avg"], 6),
+                        "trade_id": p.get("trade_id"),
+                        "entry_time": p.get("entry_time"),
+                        "mae_pct": round(float(p.get("mae", 0.0)), 6),
+                        "mfe_pct": round(float(p.get("mfe", 0.0)), 6),
                         "stop_price": round(p["stop_price"], 6) if p.get("stop_price") else None,
                         "market_value": round(p["qty"] * lp, 2),
                         "unrealized_pnl": round(p["qty"] * (lp - p["avg"]), 2)})

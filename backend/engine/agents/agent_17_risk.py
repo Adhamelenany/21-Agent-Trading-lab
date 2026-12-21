@@ -3,10 +3,10 @@
 Turns the consensus signal into a sized order or vetoes it (v1.1):
 - per-trade risk sizing: notional = equity * risk_per_trade / (2*vol),
   i.e. a 2-sigma adverse move costs at most risk_per_trade of equity;
-- confidence scaling, capped by max_position_pct per symbol;
+- signal-strength scaling, capped by max_position_pct per symbol;
 - GROSS exposure cap across all symbols (config.gross_exposure_cap);
 - drawdown circuit breaker (config.max_drawdown_pct) via the portfolio;
-- one-period VaR proxy and minimum confidence threshold.
+- one-period VaR proxy and minimum signal-strength threshold.
 
 v1.2: the 2-sigma promise is ENFORCED - every entry order carries
 stop_dist = 2*vol; the portfolio anchors a stop_price at the fill, and
@@ -36,6 +36,15 @@ v1.3 (Research Integrity Release):
   risk-reducing orders always pass.
 - Mark-to-market happens in run_cycle BEFORE this stage (portfolio
   agent), so equity/cap/VaR/breaker all see the current bar's prices.
+
+v1.4 (review acceptance #2 + Section 6.3):
+- DATA-QUALITY GATE: degraded/empty data blocks NEW exposure. The
+  risk-reducing paths (breaker flatten, stop-loss) run BEFORE the gate
+  and always pass - a gate that locks a losing position in is worse
+  than no gate.
+- The fusion score is read as signal_strength (abs(score) is agreement
+  strength, NOT a probability); the legacy confidence key is accepted
+  for compatibility. An "abstain" consensus cannot open anything.
 """
 from ..base_agent import BaseAgent
 
@@ -44,7 +53,7 @@ class RiskManagerAgent(BaseAgent):
     id = "risk_manager"
     name = "Risk Manager"
     role = "executive"
-    description = "Sizes/vetoes orders, enforces intrabar stops, flattens on breaker."
+    description = "Sizes/vetoes orders, enforces intrabar stops, flattens on breaker, gates on data quality."
 
     def process(self, ctx):
         sig = ctx.get("signal") or {}
@@ -53,7 +62,9 @@ class RiskManagerAgent(BaseAgent):
         sym = ctx["symbol"]
         bar = ctx["bars"].iloc[-1]
         price = float(bar["close"])
-        conf = float(sig.get("confidence", 0.0))
+        # v1.4: the fusion score is signal_strength (abs(score) is agreement,
+        # not probability); the legacy "confidence" key stays mirrored.
+        conf = float(sig.get("signal_strength", sig.get("confidence", 0.0)))
         direction = sig.get("direction", "neutral")
         vol = float(ctx["features"]["vol20"])
         var_1d = pf.equity * vol * 1.65  # ~95% one-period VaR proxy
@@ -98,14 +109,28 @@ class RiskManagerAgent(BaseAgent):
                 ctx["order_result"] = out
                 return out
 
-        if direction == "neutral" or conf < 0.2:
+        if direction in ("neutral", "abstain") or conf < 0.2:
             out = {"agent": "risk_manager", "order": None,
-                   "reason": f"consensus {direction} conf={conf:.2f} below threshold",
+                   "reason": f"consensus {direction} strength={conf:.2f} below threshold",
                    "var_1d": round(var_1d, 2), "breaker": False}
             ctx["order_result"] = out
             return out
 
-        # Sizing: risk budget / stop distance (2 sigma), scaled by confidence,
+        # v1.4 DATA-QUALITY GATE (review acceptance #2): degraded, empty or
+        # stale data blocks NEW exposure. Risk-REDUCING orders were already
+        # handled above (breaker flatten, stop-loss) and still pass - the
+        # gate must never lock a losing position in.
+        dq = ctx.get("data_quality") or {}
+        if dq.get("status") in ("degraded", "empty"):
+            out = {"agent": "risk_manager", "order": None,
+                   "reason": (f"data-quality gate: {dq.get('status')} - "
+                              "new orders blocked"),
+                   "var_1d": round(var_1d, 2), "breaker": False,
+                   "gate": "data_quality"}
+            ctx["order_result"] = out
+            return out
+
+        # Sizing: risk budget / stop distance (2 sigma), scaled by signal strength,
         # never exceeding max_position_pct of equity per symbol.
         stop_dist = max(2.0 * vol, 1e-9)
         notional = min(pf.equity * self.config.risk_per_trade / stop_dist,
@@ -128,7 +153,7 @@ class RiskManagerAgent(BaseAgent):
                 # allowed, even above the cap. A cap that blocks de-risking
                 # locks losses in at the worst possible moment.
                 target = desired
-                reason = f"{direction} conf={conf:.2f} risk={self.config.risk_per_trade:.1%} (risk-reducing)"
+                reason = f"{direction} strength={conf:.2f} risk={self.config.risk_per_trade:.1%} (risk-reducing)"
             else:
                 gross = sum(abs(p["qty"]) * pf.last_price.get(s, p["avg"])
                             for s, p in pf.positions.items())
@@ -145,7 +170,7 @@ class RiskManagerAgent(BaseAgent):
                 if tgt_notional > cur_notional + room:
                     desired = sign * (cur_notional + room) / price
                 target = desired
-                reason = f"{direction} conf={conf:.2f} risk={self.config.risk_per_trade:.1%}"
+                reason = f"{direction} strength={conf:.2f} risk={self.config.risk_per_trade:.1%}"
             out = {"agent": "risk_manager",
                    "order": {"kind": "target", "symbol": sym,
                              "side": "buy" if target > 0 else "sell",

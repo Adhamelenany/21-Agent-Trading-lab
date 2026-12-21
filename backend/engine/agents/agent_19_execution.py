@@ -32,6 +32,9 @@ v1.3 (Research Integrity Release):
   (stop_gap on the close order), the reason line records it - the fill
   happens at the (worse) next open, honestly reflecting slippage through
   the gap instead of pretending the stop filled at its level.
+
+v1.4: fills carry the engine cycle + bar timestamp so the portfolio can
+compute each trade's lifecycle (entry cycle -> exit cycle = duration).
 """
 from ..base_agent import BaseAgent
 
@@ -101,6 +104,7 @@ class ExecutionAgent(BaseAgent):
                 commission = fill * qty * commission_bps / 10000.0
                 rec = {"symbol": order["symbol"], "side": side, "qty": qty,
                        "price": fill, "commission": commission, "time": ctx.get("time"),
+                       "cycle": ctx.get("cycle"), "bar_ts": ctx.get("bar_ts"),
                        "stop_dist": stop_dist}
                 if is_stop and order.get("stop_gap"):
                     rec["note"] = "stop filled after open gapped through the level"
