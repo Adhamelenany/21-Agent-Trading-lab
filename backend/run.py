@@ -1,5 +1,11 @@
 """Entry point: starts the scheduler thread and the FastAPI server.
 
+v1.3 (R5): the loop no longer dies silently. Any exception from a cycle
+is caught, rings the engine's fault bell (note_fault) and the loop keeps
+running - the bell RE-ARMS after every fault and is cleared by the next
+successful cycle. The health monitor reports active alarms in every
+snapshot, and a stalled loop (> 5 cycles without completion) alarms too.
+
 Usage:
     cd backend
     pip install -r ../requirements.txt
@@ -21,7 +27,10 @@ def main():
 
     def loop():
         while True:
-            engine.step()
+            try:
+                engine.step()
+            except Exception as exc:              # R5: never let the loop die
+                engine.note_fault(exc)            # ring the bell, keep cycling
             time.sleep(engine.config.cycle_seconds)
 
     threading.Thread(target=loop, daemon=True).start()

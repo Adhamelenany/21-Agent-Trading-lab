@@ -9,12 +9,29 @@ v1.2: persisted state includes position stop prices and the circuit
 breaker latch (a restart no longer re-arms a tripped breaker), and the
 backtest runs as a background thread with a status endpoint instead of
 freezing the whole API for minutes.
+
+v1.3:
+- R3: new-bar guard state (_last_bar_ts per symbol) - the orchestrator
+  suppresses duplicate analysis of an unchanged candle; the engine feeds
+  the last-seen map into every cycle and stores it back after processing.
+- R2: backtests no longer touch the ENGINE lock at all. run_backtest
+  holds only its own _backtest_lock (one backtest at a time) and replays
+  with a fully isolated 21-agent set, so live cycles continue while a
+  backtest runs.
+- R5: fault bell - note_fault() latches a fault (set by run.py when the
+  scheduler loop catches an exception), the next successful cycle clears
+  it, and the monitor re-reports it in every snapshot while active. The
+  bell re-arms instead of dying silently.
+- P2 #8: the research ledger (accepted/rejected experiments) is owned by
+  the engine and exposed in snapshots.
 """
 import json
 import os
 import threading
 import time
 from datetime import datetime, timezone
+
+from .research import ResearchLedger
 
 
 class Engine:
@@ -25,9 +42,18 @@ class Engine:
         self.cycle = 0
         self.started_at = time.time()
         self._lock = threading.RLock()
+        self._backtest_lock = threading.Lock()   # v1.3: backtest-only lock (R2)
         self.backtest_running = False
         self.backtest_result = None
         self.backtest_error = None
+        # v1.3 (R3): newest processed bar timestamp per symbol
+        self._last_bar_ts = {}
+        # v1.3 (R5): fault bell state
+        self.fault_active = False
+        self.fault_count = 0
+        self.last_fault = None
+        self.last_cycle_ts = None
+        self.research = ResearchLedger(getattr(config, "research_path", ""))
         self._load_state()
 
     # ---------------- persistence ----------------
@@ -50,9 +76,13 @@ class Engine:
         pf = self.agents["portfolio"]
         pf.cash = float(st.get("cash", pf.cash))
         pf.positions = {s: {"qty": float(p["qty"]), "avg": float(p["avg"]),
-                            "stop_price": p.get("stop_price")}
+                            "stop_price": p.get("stop_price"),
+                            "entry_cycle": p.get("entry_cycle"),
+                            "realized_acc": float(p.get("realized_acc", 0.0)),
+                            "commissions_acc": float(p.get("commissions_acc", 0.0))}
                         for s, p in st.get("positions", {}).items()}
         pf.trades = list(st.get("trades", []))
+        pf.round_trips = list(st.get("round_trips", []))
         pf.peak_equity = float(st.get("peak_equity", pf.peak_equity))
         pf.last_price = {s: float(v) for s, v in st.get("last_price", {}).items()}
         pf.breaker_tripped = bool(st.get("breaker_tripped", False))
@@ -67,6 +97,7 @@ class Engine:
             "cash": pf.cash,
             "positions": pf.positions,
             "trades": pf.trades[-200:],
+            "round_trips": pf.round_trips[-200:],
             "peak_equity": pf.peak_equity,
             "last_price": pf.last_price,
             "breaker_tripped": pf.breaker_tripped,
@@ -80,34 +111,63 @@ class Engine:
         except OSError:
             pass  # persistence is best-effort; trading continues in memory
 
+    # ---------------- fault bell (R5) ----------------
+
+    def note_fault(self, exc):
+        """Ring the fault bell. Called by the scheduler loop when a cycle
+        raises; the loop keeps running, so the bell RE-ARMS after every
+        fault instead of dying silently. Cleared by the next good cycle."""
+        self.fault_active = True
+        self.fault_count += 1
+        self.last_fault = f"{type(exc).__name__}: {exc}"
+        print(f"[engine] FAULT (#{self.fault_count}): {self.last_fault}")
+
     # ---------------- engine loop ----------------
 
     def run_cycle(self):
-        """One full analysis/execution cycle for every configured symbol."""
+        """One full analysis/execution cycle for every configured symbol.
+
+        R3: each symbol's pipeline runs ONLY when its newest bar timestamp
+        changed (the orchestrator enforces this; the engine stores the
+        last-seen timestamps back). Duplicate cycles on the same candle -
+        and with them duplicate signals and duplicate order intents - are
+        suppressed at the source.
+        """
         with self._lock:
             self.cycle += 1
             now = datetime.now(timezone.utc).isoformat()
             for sym in self.config.symbols:
                 ctx = {"agents": self.agents, "cycle": self.cycle,
-                       "symbol": sym, "time": now}
-                self.agents["orchestrator"].run(ctx)
-            self.agents["monitor"].run({"agents": self.agents, "cycle": self.cycle})
+                       "symbol": sym, "time": now,
+                       "last_bar_ts": self._last_bar_ts}
+                out = self.agents["orchestrator"].run(ctx)
+                if isinstance(out, dict) and out.get("processed") and out.get("bar_ts"):
+                    self._last_bar_ts[sym] = out["bar_ts"]
+            self.agents["monitor"].run({"agents": self.agents, "cycle": self.cycle,
+                                        "engine": self})
             if self.cycle % 10 == 0:
                 self.agents["report"].run({"agents": self.agents})
             if self.cycle % 20 == 0:
                 self.save_state()
+            # R5: a completed cycle clears the fault latch (bell re-arms)
+            self.fault_active = False
+            self.last_cycle_ts = time.time()
 
     def step(self):
         """One scheduler tick: the scheduler agent triggers a full cycle."""
         self.agents["scheduler"].run({"engine": self, "cycle": self.cycle})
 
-    def run_backtest(self, bars=500):
-        """Replay the live pipeline over each symbol's history (blocking).
+    # ---------------- backtest (R2: fully decoupled) ----------------
 
-        API callers should use start_backtest() instead - this holds the
-        engine lock for minutes and used to freeze the whole server.
+    def run_backtest(self, bars=500, modes=None):
+        """Replay the live pipeline over each symbol's history.
+
+        v1.3 (R2): does NOT take the engine lock. The replay uses a fully
+        isolated agent set (built inside the backtest agent), so live
+        cycles keep running while this executes. A separate lock only
+        serializes concurrent backtests.
         """
-        with self._lock:
+        with self._backtest_lock:
             results = {}
             for sym in self.config.symbols:
                 feed = self.agents["data_feed"]
@@ -117,25 +177,51 @@ class Engine:
                     df = feed.real.get_bars(sym, n=bars).reset_index(drop=True)
                 out = self.agents["backtest"].run(
                     {"mode": "backtest", "symbol": sym, "bars": df,
-                     "agents": self.agents})
+                     "modes": modes, "agents": self.agents})
                 results[sym] = {"backtest": out}
+            results["_portfolio"] = self._multi_asset_summary(results)
             return results
 
-    def start_backtest(self, bars=500):
+    def _multi_asset_summary(self, results):
+        """P2 #6: portfolio-level view across all backtested symbols."""
+        finals, trades, rts, wins = [], 0, 0, 0
+        for sym, res in results.items():
+            if sym.startswith("_"):
+                continue
+            bt = res.get("backtest") or {}
+            comp = bt.get("comparison") or {}
+            if comp.get("strategy_final_equity") is not None:
+                finals.append(comp["strategy_final_equity"])
+            trades += int(bt.get("n_trades") or 0)
+            rts += int(bt.get("n_round_trips") or 0)
+            strat = bt.get("strategy") or {}
+            if strat.get("win_rate_pct") is not None:
+                wins += strat["win_rate_pct"]
+        n_sym = max(len(finals), 1)
+        beats = all((results[s]["backtest"]["comparison"]["beats_buy_hold"])
+                    for s in results if not s.startswith("_")) if results else False
+        return {"symbols": len(finals),
+                "combined_final_equity": round(sum(finals), 2) if finals else None,
+                "total_trades": trades,
+                "total_round_trips": rts,
+                "avg_win_rate_pct": round(wins / n_sym, 2),
+                "all_beat_buy_hold": bool(beats and finals)}
+
+    def start_backtest(self, bars=500, modes=None):
         """Kick off a backtest in a daemon thread; returns False if one is
         already running. Poll backtest_status() for progress/result."""
-        with self._lock:
+        with self._backtest_lock:
             if self.backtest_running:
                 return False
             self.backtest_running = True
             self.backtest_error = None
-        threading.Thread(target=self._backtest_job, args=(bars,),
+        threading.Thread(target=self._backtest_job, args=(bars, modes),
                          daemon=True).start()
         return True
 
-    def _backtest_job(self, bars):
+    def _backtest_job(self, bars, modes):
         try:
-            self.backtest_result = self.run_backtest(bars)
+            self.backtest_result = self.run_backtest(bars, modes)
         except Exception as exc:
             self.backtest_error = f"{type(exc).__name__}: {exc}"
         finally:
@@ -167,6 +253,7 @@ class Engine:
                 last = float(df["close"].iloc[-1])
                 prices[sym] = {"price": last,
                                "change_pct": round((last / base - 1) * 100, 3)}
+            monitor = self.agents["monitor"]
             return {
                 "cycle": self.cycle,
                 "time": datetime.now(timezone.utc).isoformat(),
@@ -179,5 +266,10 @@ class Engine:
                 "agents": [a.snapshot() for a in self.agents.values()],
                 "portfolio": pf.snapshot_portfolio(),
                 "report": self.agents["report"].last_output,
-                "health": self.agents["monitor"].last_output,
+                "health": monitor.last_output,
+                "alarms": monitor.alarms(self),           # v1.3 (R5)
+                "last_bar_ts": dict(self._last_bar_ts),   # v1.3 (R3)
+                "research": {"entries": self.research.list(20),
+                             "accepted": self.research.count("accepted"),
+                             "rejected": self.research.count("rejected")},
             }
