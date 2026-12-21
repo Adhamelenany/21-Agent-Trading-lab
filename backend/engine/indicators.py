@@ -80,6 +80,21 @@ def vwap(df, n=30):
     return (num / den).ffill()
 
 
+def vwap_session(df):
+    """Session-anchored VWAP: resets at each calendar-day boundary of the
+    index - the traditional intraday benchmark - instead of a rolling
+    30-bar window that silently mixes sessions (v1.3 review finding on the
+    volume analyst). Falls back to the rolling vwap when the index is not
+    datetime-like."""
+    if not isinstance(df.index, pd.DatetimeIndex):
+        return vwap(df)
+    tp = (df["high"] + df["low"] + df["close"]) / 3
+    day = pd.Series(df.index.date, index=df.index)
+    num = (tp * df["volume"]).groupby(day).cumsum()
+    den = df["volume"].groupby(day).cumsum().replace(0, np.nan)
+    return (num / den).ffill()
+
+
 def zscore(s, n=100):
     m = s.rolling(n).mean()
     sd = s.rolling(n).std().replace(0, np.nan)

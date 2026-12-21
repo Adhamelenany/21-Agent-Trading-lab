@@ -1,6 +1,17 @@
 """Agent 09/21 - Volatility (analytical).
 
-Bollinger squeeze/breakout logic + ATR-based risk note.
+v1.3: breakout-ONLY logic. The old version mixed two OPPOSITE strategies
+in one agent (review finding): at a squeeze it bet on a direction from
+the price's side of the mid band (a breakout bet with NO confirmation),
+and outside the bands it bet on a rebound (mean reversion - duplicating
+agent_12's job). Now:
+- squeeze (compressed width percentile): NEUTRAL, explicit "awaiting a
+  confirmed breakout" note - a compressed band says nothing about
+  direction;
+- a directional signal requires price to CLOSE outside a band WHILE the
+  width percentile is expanding (confirmed breakout), in the breakout's
+  direction;
+- ATR context note unchanged.
 """
 from ..base_agent import BaseAgent
 
@@ -9,19 +20,23 @@ class VolatilityAgent(BaseAgent):
     id = "volatility"
     name = "Volatility Analyst"
     role = "analytical"
-    description = "Bollinger squeeze and band-stretch signals with ATR context."
+    description = "Confirmed Bollinger breakouts with ATR context (breakout-only)."
 
     def process(self, ctx):
         f = ctx["features"]
         if f["bb_width_pct"] < 0.15:
-            d, s, note = ("long" if f["close"] > f["bb_mid"] else "short"), 0.5, \
-                "Bollinger squeeze - breakout setup"
-        elif f["close"] < f["bb_lower"]:
-            d, s, note = "long", 0.6, "Price below lower band (stretch)"
-        elif f["close"] > f["bb_upper"]:
-            d, s, note = "short", 0.6, "Price above upper band (stretch)"
+            d, s, note = "neutral", 0.0, \
+                "Bollinger squeeze - volatility setup, awaiting a CONFIRMED breakout (no direction bet)"
+        elif f["close"] > f["bb_upper"] and f["bb_width_pct"] > 0.6:
+            d, s = "long", min(1.0, 0.4 + f["bb_width_pct"] * 0.4)
+            note = (f"Confirmed upside breakout (close {f['close']:.4f} > upper band, "
+                    f"width pct {f['bb_width_pct']:.2f})")
+        elif f["close"] < f["bb_lower"] and f["bb_width_pct"] > 0.6:
+            d, s = "short", min(1.0, 0.4 + f["bb_width_pct"] * 0.4)
+            note = (f"Confirmed downside breakout (close {f['close']:.4f} < lower band, "
+                    f"width pct {f['bb_width_pct']:.2f})")
         else:
-            d, s, note = "neutral", 0.0, "Price inside bands"
+            d, s, note = "neutral", 0.0, "Inside bands - no confirmed breakout"
         if f["atr_pct"] > 0.02:
             note += f"; high ATR {f['atr_pct']:.2%} - reduce size"
         return {"agent": "volatility", "direction": d, "strength": round(s, 3), "note": note}

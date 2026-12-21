@@ -3,11 +3,16 @@
 Turns raw OHLCV bars into the numeric feature vector consumed by the
 analytical agents (MAs, RSI, MACD, Bollinger, ATR, ADX, Stoch, OBV,
 VWAP, volatility, returns, Z-score).
+
+v1.3: the VWAP feature is now SESSION-ANCHORED (vwap_session): it resets
+at each calendar-day boundary, the traditional intraday benchmark, not a
+rolling 30-bar window that silently mixes sessions.
 """
 import math
 
 from ..base_agent import BaseAgent
-from ..indicators import sma, ema, rsi, macd, bollinger, atr, adx, stochastic, obv, vwap, zscore
+from ..indicators import (sma, ema, rsi, macd, bollinger, atr, adx,
+                          stochastic, obv, vwap_session, zscore)
 
 
 def _f(x):
@@ -51,7 +56,7 @@ class FeatureEngineerAgent(BaseAgent):
             "atr": _f(a.iloc[-1]), "atr_pct": _f(a.iloc[-1] / close.iloc[-1]),
             "adx": _f(adx(df)[0].iloc[-1]), "stoch": _f(stochastic(df).iloc[-1]),
             "obv_slope": _f(o.iloc[-1] - o.iloc[-6]) if len(o) > 6 else 0.0,
-            "vwap": _f(vwap(df).iloc[-1]),
+            "vwap": _f(vwap_session(df).iloc[-1]),
             "vol20": _f(vol.iloc[-1]), "vol_pct": vol_pct,
             "ret1": _f(close.pct_change().iloc[-1]),
             "ret5": _f(close.pct_change(5).iloc[-1]),
