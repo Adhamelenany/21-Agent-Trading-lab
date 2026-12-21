@@ -2,6 +2,10 @@
 
 The import is lazy so "simulator" mode works even when yfinance is not
 installed. Data is cached for 60 seconds to stay polite with the API.
+
+v1.2: the window comes from config (real_period/real_interval, default
+5d of 1-minute bars = ~1950 bars). The old hardcoded 1 day was ~390 bars
+(~6.7 trading hours) - backtesting a strategy on that proves nothing.
 """
 import time
 
@@ -30,7 +34,9 @@ class RealDataFeed:
         cached = self._cache.get(symbol)
         now = time.time()
         if cached is None or now - cached["ts"] > self.REFRESH_SECONDS:
-            df = yf.download(self._ticker(symbol), period="1d", interval="1m",
+            df = yf.download(self._ticker(symbol),
+                             period=getattr(self.config, "real_period", "5d"),
+                             interval=getattr(self.config, "real_interval", "1m"),
                              progress=False, auto_adjust=False)
             if df is None or df.empty:
                 raise RuntimeError(f"No data returned by yfinance for {symbol}")

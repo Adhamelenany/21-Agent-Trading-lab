@@ -1,9 +1,18 @@
-"""Offline market simulator: GBM prices with slowly drifting drift (regimes).
+"""Offline market simulator: fat-tailed prices with GARCH volatility
+clustering and slowly drifting drift (regimes).
 
 Used when config.source == "simulator" so the whole engine runs with zero
 network access. Prices are fully deterministic per symbol AND per process:
 the seed is zlib.crc32(symbol), because Python's built-in hash() is
 randomized per interpreter run (PYTHONHASHSEED) and would break reproducibility.
+
+v1.2: the old pure-GBM returns were Gaussian with constant sigma. That
+made the defensive layers untestable dead code: a Gaussian never trips
+the |z|>3.5 anomaly filter (~0.05% per bar) and never reaches the
+high_volatility regime, so those paths were never exercised in any demo
+or backtest. Now per-bar innovations are standardized Student-t(6) (fat
+tails, kurtosis ~ 6) and per-bar sigma follows a GARCH(1,1) (volatility
+clustering, alpha+beta = 0.98).
 """
 import zlib
 
@@ -11,6 +20,13 @@ from datetime import timedelta
 
 import numpy as np
 import pandas as pd
+
+# GARCH(1,1) parameters: long-run per-bar sigma ~ 0.35% (as before),
+# alpha+beta = 0.98 -> shocks decay very slowly -> visible vol regimes.
+GARCH_ALPHA = 0.10
+GARCH_BETA = 0.88
+GARCH_VOL0 = 0.0035
+GARCH_OMEGA = GARCH_VOL0 ** 2 * (1.0 - GARCH_ALPHA - GARCH_BETA)
 
 
 class MarketSimulator:
@@ -22,15 +38,41 @@ class MarketSimulator:
             rng = np.random.default_rng(zlib.crc32(sym.encode("utf-8")))
             prices = [float(start_price)]
             drift = 0.0
+            vol = GARCH_VOL0
             for _ in range(400):
+                shock = vol * self._std_t(rng)
                 drift = 0.99 * drift + 0.01 * rng.normal(0.0, 0.0006)
-                prices.append(max(prices[-1] * (1 + drift + rng.normal(0, 0.0035)), 1e-6))
+                vol = float(np.sqrt(GARCH_OMEGA + GARCH_ALPHA * shock ** 2
+                                    + GARCH_BETA * vol ** 2))
+                prices.append(max(prices[-1] * (1 + drift + shock), 1e-6))
             self.state[sym] = {
                 "rng": rng,
                 "drift": drift,
+                "vol": vol,
                 "price": prices[-1],
                 "bars": self._to_frame(prices, end - timedelta(minutes=len(prices))),
             }
+
+    @staticmethod
+    def _std_t(rng):
+        """Standardized Student-t(6) innovation: fat tails, unit variance.
+
+        t(4) was tried first and rejected: it has an INFINITE fourth
+        moment, which makes sample kurtosis and squared-return
+        autocorrelations unstable (the first calibration measured a
+        negative autocorr on 400 samples). t(6) has kurtosis
+        3*(6-2)/(6-4) = 6 - fat-tailed but estimable.
+        """
+        return rng.standard_t(6.0) / np.sqrt(6.0 / 4.0)   # var = 1.5
+
+    def _sim_return(self, st):
+        """One-bar logless return: AR(1) drift + GARCH-scaled t(6) shock."""
+        rng = st["rng"]
+        shock = st["vol"] * self._std_t(rng)
+        st["vol"] = float(np.sqrt(GARCH_OMEGA + GARCH_ALPHA * shock ** 2
+                                  + GARCH_BETA * st["vol"] ** 2))
+        st["drift"] = 0.99 * st["drift"] + 0.01 * rng.normal(0.0, 0.0006)
+        return st["drift"] + shock
 
     @staticmethod
     def _to_frame(prices, start):
@@ -48,9 +90,8 @@ class MarketSimulator:
     def step(self, symbol):
         """Append one new simulated bar for the symbol."""
         st = self.state[symbol]
-        rng = st["rng"]
-        st["drift"] = 0.99 * st["drift"] + 0.01 * rng.normal(0.0, 0.0006)
-        st["price"] = max(st["price"] * (1 + st["drift"] + rng.normal(0, 0.0035)), 1e-6)
+        ret = self._sim_return(st)
+        st["price"] = max(st["price"] * (1 + ret), 1e-6)
         prev = st["bars"].iloc[-1]
         ts = prev.name + timedelta(minutes=1)
         row = pd.DataFrame({
@@ -58,7 +99,7 @@ class MarketSimulator:
             "high": [max(float(prev["close"]), st["price"]) * 1.001],
             "low": [min(float(prev["close"]), st["price"]) * 0.999],
             "close": [st["price"]],
-            "volume": [float(np.exp(rng.normal(11.0, 0.4)))],
+            "volume": [float(np.exp(st["rng"].normal(11.0, 0.4)))],
         }, index=[ts])
         st["bars"] = pd.concat([st["bars"], row])
 
