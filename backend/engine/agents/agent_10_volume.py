@@ -10,6 +10,7 @@ class VolumeAgent(BaseAgent):
     name = "Volume Analyst"
     role = "analytical"
     description = "Volume/price confirmation via OBV slope and VWAP deviation."
+    hypothesis = "Price moves away from VWAP accompanied by rising OBV reflect real order flow and persist; moves against OBV are traps."
 
     def process(self, ctx):
         f = ctx["features"]
@@ -25,5 +26,6 @@ class VolumeAgent(BaseAgent):
             d, s = "short", min(1.0, abs(dev) * 40)
         else:
             d, s = "neutral", 0.0
+        self.remember_vote(ctx, d, s)
         return {"agent": "volume", "direction": d, "strength": round(s, 3),
                 "note": f"OBV slope {f['obv_slope']:.0f}, VWAP dev {dev:.2%}"}

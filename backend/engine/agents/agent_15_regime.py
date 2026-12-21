@@ -19,6 +19,7 @@ class RegimeAgent(BaseAgent):
     name = "Regime Detection"
     role = "analytical"
     description = "Classifies market regime and adapts the aggregator weights."
+    hypothesis = "Signal families have regime-dependent reliability: momentum works in trends, reversion in ranges, flow/volatility cues dominate in high-volatility regimes."
 
     def process(self, ctx):
         f = ctx["features"]

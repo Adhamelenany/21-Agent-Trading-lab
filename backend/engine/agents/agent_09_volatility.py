@@ -10,6 +10,7 @@ class VolatilityAgent(BaseAgent):
     name = "Volatility Analyst"
     role = "analytical"
     description = "Bollinger squeeze and band-stretch signals with ATR context."
+    hypothesis = "Bollinger width is mean-reverting: compressions resolve in breakouts (direction = side of mid), extreme band stretches snap back."
 
     def process(self, ctx):
         f = ctx["features"]
@@ -24,4 +25,5 @@ class VolatilityAgent(BaseAgent):
             d, s, note = "neutral", 0.0, "Price inside bands"
         if f["atr_pct"] > 0.02:
             note += f"; high ATR {f['atr_pct']:.2%} - reduce size"
+        self.remember_vote(ctx, d, s)
         return {"agent": "volatility", "direction": d, "strength": round(s, 3), "note": note}
