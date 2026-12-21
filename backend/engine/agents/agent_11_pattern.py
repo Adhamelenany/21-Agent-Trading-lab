@@ -1,0 +1,38 @@
+"""Agent 11/21 - Candlestick Pattern (analytical).
+
+Detects engulfing / hammer patterns on the last two candles and
+60-bar breakout of highs/lows.
+"""
+from ..base_agent import BaseAgent
+
+
+class PatternAgent(BaseAgent):
+    id = "pattern"
+    name = "Pattern Analyst"
+    role = "analytical"
+    description = "Candlestick patterns and support/resistance breakouts."
+
+    def process(self, ctx):
+        df = ctx["bars"]
+        c1, o1 = float(df["close"].iloc[-1]), float(df["open"].iloc[-1])
+        c2, o2 = float(df["close"].iloc[-2]), float(df["open"].iloc[-2])
+        body1 = abs(c1 - o1)
+        found = []
+        if c1 > o1 and c2 < o2 and c1 > o2 and o1 < c2:
+            found.append(("long", 0.7, "Bullish engulfing"))
+        if c1 < o1 and c2 > o2 and c1 < o2 and o1 > c2:
+            found.append(("short", 0.7, "Bearish engulfing"))
+        lower_wick = min(o1, c1) - float(df["low"].iloc[-1])
+        if c1 > o1 and lower_wick > 2 * body1:
+            found.append(("long", 0.5, "Hammer"))
+        hi60 = float(df["high"].iloc[-61:-1].max()) if len(df) > 61 else None
+        lo60 = float(df["low"].iloc[-61:-1].min()) if len(df) > 61 else None
+        if hi60 is not None and c1 > hi60:
+            found.append(("long", 0.6, "Breakout above 60-bar high"))
+        if lo60 is not None and c1 < lo60:
+            found.append(("short", 0.6, "Breakdown below 60-bar low"))
+        if not found:
+            return {"agent": "pattern", "direction": "neutral", "strength": 0.0,
+                    "note": "No pattern detected"}
+        d, s, note = max(found, key=lambda x: x[1])
+        return {"agent": "pattern", "direction": d, "strength": s, "note": note}
