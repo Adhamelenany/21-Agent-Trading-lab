@@ -3,8 +3,6 @@
 Tracks cash, signed positions, realized/unrealized PnL, trade ledger
 and the equity curve.
 """
-from datetime import datetime, timezone
-
 from ..base_agent import BaseAgent
 
 
