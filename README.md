@@ -4,6 +4,20 @@
 
 A full quantitative-trading lab powered by **21 agents** (each with its own analytical or executive function): a **Python** engine + a **Next.js** dashboard.
 
+## ما الجديد في v1.1 | What's new in v1.1
+
+نتيجة مراجعة نقدية صارمة للكود، أُصلحت التسعة نقاط التالية (مع 20 اختبار وحدة/عكسي جديد في `backend/tests/`):
+
+1. **الاختبار العكسي (falsification test)**: المحرك الآن يُختبر على مشيئة عشوائية — لا يجوز أن يبدو رابحاً على ضوضاء، ويجب أن يصدر إشارات اتجاهية أكثر على سلسلة اتجاهية منها على عشوائية (`test_random_walk_does_not_print_money`).
+2. **الباك-تست يمرر نفس الـ pipeline الحي** شمعةً بشمعة (كان يختبر استراتيجية موازية مختلفة)، مع **مقارنة buy-and-hold** إلزامية لكل نتيجة.
+3. **تجميع الأصوات في عائلات إشارة**: الأصوات المرتبطة (trend/momentum/sentiment…) تُحتسب مرة واحدة كعائلة، و regime/anomaly أصبحا مُعدِّلين لا مصوّتين — أُصلح خلل تخفيف الناتج في المقام.
+4. **التنفيذ عند open الشمعة التالية** عبر طابور أوامر، لا عند close الشمعة التي أنتجت الإشارة (كان انحياز lookahead).
+5. **إدارة مخاطر حقيقية**: تفعيل `risk_per_trade` (تحجيم بمسافة 2σ)، سقف تعرض إجمالي عبر كل الرموز `gross_exposure_cap`، وقاطع تراجع تلقائي `max_drawdown_pct` (10%) بحالة رجوع (hysteresis).
+6. **حفظ الحالة (persistence)** إلى JSON + قفل تزامن `threading.Lock` حول كل نقاط دخول المحرك + API key اختياري (`api_key` في config، حماية نقاط POST عبر `X-API-Key`).
+7. **بذرة المحاكي حتمية فعلاً**: `zlib.crc32(symbol)` بدل `hash()` المعشوَن لكل عملية تشغيل.
+8. **إصلاح RSI الحقيقي**: سلسلة صاعدة بحتة كانت تُعيد 50 بدل 100 (NaN مُقنَّع بـ `fillna`) — اكتشفه اختبار الوحدة الجديد.
+9. **20 اختباراً** للمؤشرات، وعقد المجمّع، وحواجز المخاطر، والتنفيذ المؤجل، والحفظ/الاستعادة.
+
 > ⚠️ للتعليم والبحث فقط — ليس نصيحة استثمارية | For education & research only — not investment advice.
 
 ---
@@ -45,7 +59,7 @@ npm run dev
 ## الـ 21 Agent | The 21 Agents
 
 | # | Agent | الدور | الوظيفة |
-|---|-------|------|----------|
+|---|-------|------|---------|
 | 01 | Master Orchestrator | Orchestration | تنسيق دورة التحليل→التنفيذ الكاملة لكل رمز |
 | 02 | Scheduler | Orchestration | إطلاق دورة كاملة كل فاصل زمني محدد |
 | 03 | Health Monitor | Orchestration | مراقبة صحة وسرعة وأخطاء كل الـ Agents |
@@ -80,6 +94,13 @@ npm run dev
 | `/api/backtest` | POST | تشغيل اختبار تاريخي لكل الرموز |
 | `/api/health` | GET | فحص جاهزية المحرك |
 
+## الاختبارات | Tests
+
+```bash
+# من جذر المستودع: 20 اختبار وحدة + اختبار عكسي (falsification)
+python -m pytest backend/tests/test_engine_suite.py -v
+```
+
 ## الإعدادات | Configuration
 
 `config/config.json`:
@@ -103,8 +124,9 @@ quantitative-engine/
 ├── backend/
 │   ├── run.py               # نقطة التشغيل (مجدول + FastAPI)
 │   ├── api/server.py        # REST API
+│   ├── tests/               # 20 اختبار وحدة + اختبار عكسي
 │   └── engine/
-│       ├── engine.py        # حلقة الدورات + snapshot
+│       ├── engine.py        # حلقة الدورات + snapshot + persistence
 │       ├── pipeline.py      # تجميع الـ 21 Agent
 │       ├── bus.py           # EventBus داخلي
 │       ├── base_agent.py    # الصنف الأساسي لكل Agent
