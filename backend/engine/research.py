@@ -17,6 +17,16 @@ noise?
 - monte_carlo(): stationary block bootstrap over the strategy's per-step
   returns -> distribution of max drawdown and total return, so a single
   lucky equity curve cannot be mistaken for skill.
+
+v1.4 (review Table 7 - the two missing robustness tests):
+- cost_stress(): replays the SAME backtest at 1x / 1.5x / 2x the base
+  commission+slippage. A strategy that only "works" at frictionless
+  costs has no edge; the sweep shows how much of the result is really
+  execution-cost margin.
+- regime_breakdown(): buckets the per-step strategy returns by the
+  regime classifier's label per symbol (trending up/down, ranging, high
+  volatility) - "where does it work and where does it fail" per asset
+  and regime, instead of one blended Sharpe.
 """
 import numpy as np
 
@@ -132,9 +142,75 @@ def monte_carlo(equity, n=1000, block=20, seed=42):
                                  "p95": pct(finals, 95)}}
 
 
+def cost_stress(agents, frames, mults=(1.0, 1.5, 2.0)):
+    """Replay the identical backtest at escalating execution costs.
+
+    config.cost_multiplier scales every commission and slippage rate, so
+    2.0x means paying double on every fill (entries, exits, stops). The
+    agents share ONE config object, so a temporary attribute change is
+    seen by every cost_for() call - and is restored in a finally block."""
+    config = agents["backtest"].config
+    prev = float(getattr(config, "cost_multiplier", 1.0))
+    results = []
+    try:
+        for m in mults:
+            config.cost_multiplier = float(m)
+            out = _run_backtest(agents, frames)
+            results.append({"cost_multiplier": float(m),
+                            **_summary(out.get("strategy", {}),
+                                       out.get("n_trades", 0))})
+    finally:
+        config.cost_multiplier = prev
+    degraded = None
+    if len(results) >= 2 and results[0]["sharpe_per_bar"] is not None:
+        s0, sN = results[0]["sharpe_per_bar"], results[-1]["sharpe_per_bar"]
+        degraded = (sN < s0) if sN is not None else None
+    return {"stages": results, "sharpe_degrades_with_costs": degraded}
+
+
+def regime_breakdown(agents, frames):
+    """Bucket the per-step portfolio returns by the regime label of EACH
+    symbol at that step (review Table 7: report by regime AND symbol).
+
+    Equity point j+1 corresponds to cycle warmup+j+1, so return j is
+    attributed to the regime recorded at that cycle."""
+    out = _run_backtest(agents, frames)
+    eq = np.asarray(out.get("equity_full") or [], dtype=float)
+    log = out.get("regime_log") or []
+    symbols = out.get("symbols") or []
+    if len(eq) < 3 or not log:
+        return {"error": "not enough data for a regime breakdown"}
+    rets = np.diff(eq) / eq[:-1]
+    # rets[j] closes at equity point j+1 -> cycle = warmup + j + 1
+    warmup = int(out.get("warmup", WARMUP))
+    cycle_of_ret = warmup + 1 + np.arange(len(rets))
+    reg_by_cycle = {int(e["cycle"]): e.get("regimes", {}) for e in log}
+    per_symbol = {}
+    for s in symbols:
+        buckets = {}
+        for j, r in enumerate(rets):
+            label = reg_by_cycle.get(int(cycle_of_ret[j]), {}).get(s, "unknown")
+            b = buckets.setdefault(label, {"n_bars": 0, "sum_ret": 0.0,
+                                           "pos_bars": 0})
+            b["n_bars"] += 1
+            b["sum_ret"] += float(r)
+            if r > 0:
+                b["pos_bars"] += 1
+        rows = {}
+        for label, b in sorted(buckets.items()):
+            rows[label] = {
+                "n_bars": b["n_bars"],
+                "cumulative_return_pct": round(b["sum_ret"] * 100, 3),
+                "mean_return_bps": round(b["sum_ret"] / b["n_bars"] * 1e4, 3),
+                "hit_ratio_pct": round(100.0 * b["pos_bars"] / b["n_bars"], 2)}
+        per_symbol[s] = rows
+    return {"warmup": warmup, "n_steps": int(len(rets)),
+            "per_symbol": per_symbol}
+
+
 def run_research_suite(config, agents, frames):
     """Full suite on an isolated agent copy: baseline backtest + ablation
-    + walk-forward + Monte Carlo."""
+    + walk-forward + Monte Carlo + cost stress + regime breakdown."""
     full = _run_backtest(agents, frames)
     return {
         "full_backtest": {"strategy": full.get("strategy", {}),
@@ -145,4 +221,6 @@ def run_research_suite(config, agents, frames):
         "ablation": ablation(agents, frames),
         "walk_forward": walk_forward(agents, frames),
         "monte_carlo": monte_carlo(full.get("equity_full") or []),
+        "cost_stress": cost_stress(agents, frames),
+        "regime_breakdown": regime_breakdown(agents, frames),
     }
