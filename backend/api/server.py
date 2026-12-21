@@ -4,6 +4,12 @@ v1.1: engine entry points are lock-guarded inside Engine, and an optional
 API key (config.api_key) protects the mutating endpoints: when set, every
 POST under /api/ requires an X-API-Key header. /api/health stays open for
 probes. Leave api_key null for local development.
+
+v1.2: the backtest runs in a background thread (POST /api/backtest starts
+it, GET /api/backtest/status polls it) - the old synchronous endpoint held
+the engine lock for minutes and froze every other request. Switching the
+data source is refused while positions are open: mixing simulated fills
+with real market prices turns equity and PnL into nonsense.
 """
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,7 +22,7 @@ class SourceBody(BaseModel):
 
 
 def create_app(engine):
-    app = FastAPI(title="Quantitative Engine", version="1.1.0")
+    app = FastAPI(title="Quantitative Engine", version="1.2.0")
     app.add_middleware(
         CORSMiddleware, allow_origins=["*"],
         allow_methods=["*"], allow_headers=["*"])
@@ -46,12 +52,26 @@ def create_app(engine):
         if body.source not in ("simulator", "real"):
             raise HTTPException(status_code=400,
                                 detail="source must be 'simulator' or 'real'")
+        if body.source != engine.config.source:
+            open_pos = engine.agents["portfolio"].positions
+            if open_pos:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"cannot switch source with {len(open_pos)} open "
+                           "position(s) - close them first (mixing simulated "
+                           "fills with real prices corrupts the portfolio)")
         engine.config.source = body.source
         return {"ok": True, "source": engine.config.source}
 
     @app.post("/api/backtest")
     def backtest():
-        return engine.run_backtest()
+        started = engine.start_backtest()
+        return {"ok": started, "running": True,
+                "detail": None if started else "a backtest is already running"}
+
+    @app.get("/api/backtest/status")
+    def backtest_status():
+        return engine.backtest_status()
 
     @app.get("/api/health")
     def health():

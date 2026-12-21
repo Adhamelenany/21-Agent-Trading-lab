@@ -4,6 +4,11 @@ v1.1: a threading.Lock guards every state-mutating entry point (API
 endpoints run in a thread pool and used to race on portfolio/positions),
 and the portfolio state persists to JSON (config.persist_path) so a
 restart no longer wipes cash, positions and the trade ledger.
+
+v1.2: persisted state includes position stop prices and the circuit
+breaker latch (a restart no longer re-arms a tripped breaker), and the
+backtest runs as a background thread with a status endpoint instead of
+freezing the whole API for minutes.
 """
 import json
 import os
@@ -20,6 +25,9 @@ class Engine:
         self.cycle = 0
         self.started_at = time.time()
         self._lock = threading.RLock()
+        self.backtest_running = False
+        self.backtest_result = None
+        self.backtest_error = None
         self._load_state()
 
     # ---------------- persistence ----------------
@@ -41,11 +49,13 @@ class Engine:
         self.cycle = int(st.get("cycle", 0))
         pf = self.agents["portfolio"]
         pf.cash = float(st.get("cash", pf.cash))
-        pf.positions = {s: {"qty": float(p["qty"]), "avg": float(p["avg"])}
+        pf.positions = {s: {"qty": float(p["qty"]), "avg": float(p["avg"]),
+                            "stop_price": p.get("stop_price")}
                         for s, p in st.get("positions", {}).items()}
         pf.trades = list(st.get("trades", []))
         pf.peak_equity = float(st.get("peak_equity", pf.peak_equity))
         pf.last_price = {s: float(v) for s, v in st.get("last_price", {}).items()}
+        pf.breaker_tripped = bool(st.get("breaker_tripped", False))
 
     def save_state(self):
         path = self._state_file
@@ -59,6 +69,7 @@ class Engine:
             "trades": pf.trades[-200:],
             "peak_equity": pf.peak_equity,
             "last_price": pf.last_price,
+            "breaker_tripped": pf.breaker_tripped,
         }
         try:
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
@@ -91,7 +102,11 @@ class Engine:
         self.agents["scheduler"].run({"engine": self, "cycle": self.cycle})
 
     def run_backtest(self, bars=500):
-        """Replay the live pipeline over each symbol's history."""
+        """Replay the live pipeline over each symbol's history (blocking).
+
+        API callers should use start_backtest() instead - this holds the
+        engine lock for minutes and used to freeze the whole server.
+        """
         with self._lock:
             results = {}
             for sym in self.config.symbols:
@@ -105,6 +120,31 @@ class Engine:
                      "agents": self.agents})
                 results[sym] = {"backtest": out}
             return results
+
+    def start_backtest(self, bars=500):
+        """Kick off a backtest in a daemon thread; returns False if one is
+        already running. Poll backtest_status() for progress/result."""
+        with self._lock:
+            if self.backtest_running:
+                return False
+            self.backtest_running = True
+            self.backtest_error = None
+        threading.Thread(target=self._backtest_job, args=(bars,),
+                         daemon=True).start()
+        return True
+
+    def _backtest_job(self, bars):
+        try:
+            self.backtest_result = self.run_backtest(bars)
+        except Exception as exc:
+            self.backtest_error = f"{type(exc).__name__}: {exc}"
+        finally:
+            self.backtest_running = False
+
+    def backtest_status(self):
+        return {"running": self.backtest_running,
+                "error": self.backtest_error,
+                "result": self.backtest_result}
 
     def snapshot(self):
         """JSON-safe full state for the dashboard / REST API."""
