@@ -168,10 +168,11 @@ def test_correlated_votes_average_inside_family():
 
 def test_all_neutral_is_zero():
     agg = _agg()
-    out = agg.process({"symbol": "X", "votes": [
-        {"agent": a, "direction": "neutral", "strength": 0.0}
-        for a in ("trend", "momentum", "sentiment", "mean_reversion",
-                  "pattern", "volume", "volatility")]}])
+    neutral_agents = ("trend", "momentum", "sentiment", "mean_reversion",
+                      "pattern", "volume", "volatility")
+    votes = [{"agent": a, "direction": "neutral", "strength": 0.0}
+             for a in neutral_agents]
+    out = agg.process({"symbol": "X", "votes": votes})
     assert out["score"] == 0.0 and out["direction"] == "neutral"
     assert out["confidence"] == 0.0
 
