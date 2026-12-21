@@ -1,0 +1,21 @@
+{
+  "source": "simulator",
+  "symbols": ["BTC/USD", "AAPL", "EUR/USD"],
+  "initial_capital": 100000,
+  "commission_bps": 5,
+  "slippage_bps": 2,
+  "cycle_seconds": 1.5,
+  "history_bars": 400,
+  "max_position_pct": 0.25,
+  "risk_per_trade": 0.01,
+  "target_vol": 0.15,
+  "sim_start_prices": {
+    "BTC/USD": 64000.0,
+    "AAPL": 225.0,
+    "EUR/USD": 1.08
+  },
+  "real_symbol_map": {
+    "BTC/USD": "BTC-USD",
+    "EUR/USD": "EURUSD=X"
+  }
+}
