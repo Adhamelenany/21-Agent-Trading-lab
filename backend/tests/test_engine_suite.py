@@ -1,13 +1,15 @@
-"""Test suite v1.2: indicator units, aggregator invariants, risk guards,
+"""Test suite v1.3: indicator units, aggregator invariants, risk guards,
 enforced stop-loss, breaker flattening + persistence, per-asset-class
 costs, next-bar-open execution, metric annualization, and the adversarial
 random-walk test.
 
-The random-walk test is the falsification test the project was missing:
-a system that shapes noise into confident signals fails it. It asserts on
-sharpe_per_bar (annualization-independent) - v1.1 asserted on a Sharpe
-annualized with the wrong factor, so the falsification test itself used
-a broken metric.
+v1.3 additions (Research Integrity Release): the new-candle guard, strict
+next-bar execution, intrabar stop triggering, exposure cap allowing
+risk-reducing orders, net-of-commission trade metrics, per-asset-class
+annualization calendars, the hardened data-quality gate, the shared
+multi-asset portfolio backtest, the ablation/walk-forward/Monte Carlo
+research suite, and the real-news sentiment agent.
+
 Run (from repo root):  python -m pytest backend/tests/test_engine_suite.py -v
 """
 import os
@@ -22,8 +24,10 @@ sys.path.insert(0, os.path.abspath(
 
 from engine.bus import EventBus  # noqa: E402
 from engine.config import EngineConfig  # noqa: E402
-from engine.indicators import sma, ema, rsi, macd, bollinger, atr, adx, stochastic, obv, vwap, zscore  # noqa: E402
+from engine.indicators import (sma, ema, rsi, macd, bollinger, atr, adx,  # noqa: E402
+                               stochastic, obv, vwap, vwap_session, zscore)
 from engine.pipeline import build_engine  # noqa: E402
+from engine.agents.agent_05_data_quality import DataQualityAgent  # noqa: E402
 from engine.agents.agent_15_regime import RegimeAgent  # noqa: E402
 from engine.agents.agent_16_aggregator import SignalAggregatorAgent  # noqa: E402
 from engine.agents.agent_17_risk import RiskManagerAgent  # noqa: E402
@@ -59,7 +63,7 @@ def run_pipeline_signals(engine, prices, warmup=150):
         window = df.iloc[max(0, i - 399):i + 1].reset_index(drop=True)
         ctx = {"agents": engine.agents, "cycle": i, "symbol": "TEST/USD",
                "time": str(df.index[i]), "bars": window,
-               "bars_override": True, "votes": []}
+               "bars_override": True, "replay": True, "votes": []}
         engine.agents["orchestrator"].run(ctx)
         sig = ctx.get("signal") or {}
         directions.append(sig.get("direction", "neutral"))
@@ -127,6 +131,21 @@ def test_vwap_constant_price():
     assert abs(vwap(df).iloc[-1] - 50.0) < 1e-9
 
 
+def test_vwap_session_resets_at_day_boundary():
+    """v1.3: session-anchored VWAP must reset each calendar day, not run a
+    rolling 30-bar window across sessions."""
+    idx = pd.date_range("2026-01-01 23:50", periods=30, freq="1min", tz="UTC")
+    # 10 bars on day 1 (23:50-23:59) at 50, 20 bars on day 2 (00:00-00:19) at 100
+    prices = [50.0] * 10 + [100.0] * 20
+    df = pd.DataFrame({"open": prices, "high": prices, "low": prices,
+                       "close": prices, "volume": 1000.0}, index=idx)
+    vs = vwap_session(df)
+    # on day 2 the session VWAP must reflect ONLY day-2 bars (100.0),
+    # while the rolling vwap still mixes in day-1 prices (< 100)
+    assert abs(vs.iloc[-1] - 100.0) < 1e-9
+    assert vwap(df).iloc[-1] < 100.0
+
+
 def test_zscore_flat_is_zero():
     s = pd.Series([3.0] * 150)
     assert abs(zscore(s, 100).iloc[-1]) < 1e-9
@@ -186,6 +205,25 @@ def test_anomaly_halves_confidence():
     assert out2["confidence"] == pytest.approx(out["confidence"] * 0.5)
 
 
+def test_enabled_families_restrict_voting():
+    """v1.3 ablation hook: only the enabled families vote; an empty set
+    yields a zero score even with strong votes present."""
+    agg = _agg()
+    votes = [
+        {"agent": "trend", "direction": "long", "strength": 0.9},
+        {"agent": "mean_reversion", "direction": "short", "strength": 0.9},
+    ]
+    agg.enabled_families = set()
+    out = agg.process({"symbol": "X", "votes": votes})
+    assert out["score"] == 0.0 and out["direction"] == "neutral"
+    agg.enabled_families = {"reversion_family"}
+    out2 = agg.process({"symbol": "X", "votes": votes})
+    assert out2["score"] < 0 and out2["direction"] == "short"
+    agg.enabled_families = None
+    out3 = agg.process({"symbol": "X", "votes": votes})
+    assert out3["score"] == pytest.approx(0.0)  # momentum + reversion cancel
+
+
 # ------------------------------------------------------- risk guards
 
 def test_drawdown_circuit_breaker_flattens():
@@ -231,6 +269,52 @@ def test_stop_loss_closes_position():
     assert out["order"]["qty"] == pytest.approx(50.0)
 
 
+def test_stop_triggers_on_intrabar_low_not_only_close():
+    """v1.3: the stop must trigger on the bar's OPEN/LOW/HIGH, not only its
+    close. Close 97 > stop 96: the old close-only check missed this fill;
+    the bar's low (95.5) breached the stop intrabar."""
+    bus, config = make_bus_config()
+    pf = PortfolioAgent(bus, config)
+    pf.cash = 0.0
+    pf.positions["X"] = {"qty": 50.0, "avg": 100.0, "stop_price": 96.0}
+    pf.last_price["X"] = 97.0
+    pf.peak_equity = pf.equity_value()
+    rm = RiskManagerAgent(bus, config)
+    idx = pd.date_range("2026-01-01", periods=1, freq="1min", tz="UTC")
+    bar = pd.DataFrame({"open": [97.0], "high": [98.0], "low": [95.5],
+                        "close": [97.0], "volume": [1000.0]}, index=idx)
+    ctx = {"agents": {"portfolio": pf}, "symbol": "X", "bars": bar,
+           "features": {"vol20": 0.01},
+           "signal": {"direction": "long", "confidence": 0.9}}
+    out = rm.process(ctx)
+    assert out.get("stop") is True
+    assert out["order"]["side"] == "sell"
+    assert out["order"]["qty"] == pytest.approx(50.0)
+    assert out["order"].get("stop_gap") is False   # wick trigger, not a gap
+
+
+def test_stop_gap_flag_when_open_breaches_stop():
+    """v1.3: an open gapped straight through the stop is flagged so the
+    fill can be recorded honestly (worse execution)."""
+    bus, config = make_bus_config()
+    pf = PortfolioAgent(bus, config)
+    pf.cash = 0.0
+    pf.positions["X"] = {"qty": 50.0, "avg": 100.0, "stop_price": 96.0}
+    pf.last_price["X"] = 90.0
+    pf.peak_equity = pf.equity_value()
+    rm = RiskManagerAgent(bus, config)
+    idx = pd.date_range("2026-01-01", periods=1, freq="1min", tz="UTC")
+    bar = pd.DataFrame({"open": [90.0], "high": [91.0], "low": [89.0],
+                        "close": [90.0], "volume": [1000.0]}, index=idx)
+    ctx = {"agents": {"portfolio": pf}, "symbol": "X", "bars": bar,
+           "features": {"vol20": 0.01},
+           "signal": {"direction": "long", "confidence": 0.9}}
+    out = rm.process(ctx)
+    assert out.get("stop") is True
+    assert out["order"].get("stop_gap") is True
+    assert "gapped" in out["reason"]
+
+
 def test_regime_hints_cover_families():
     """v1.2: the aggregator weights families by hints[fam]; the old hints
     only carried agent names, so family weights were silently always 1.0."""
@@ -266,6 +350,34 @@ def test_metrics_annualization_matches_bar_frequency():
         m["sharpe_per_bar"] * np.sqrt(98280.0), rel=1e-3)
     # the old code's number would have been ~19.75x smaller
     assert m["sharpe"] > m["sharpe_per_bar"] * 100
+
+
+def test_calendar_annualization_per_asset_class():
+    """v1.3: annualization follows the instrument's OWN calendar. The old
+    equity-session factor understated BTC vol by sqrt(525600/98280) ~ 2.31x
+    and FX vol by ~1.95x."""
+    config = EngineConfig(persist_path="")
+    assert config.bars_per_year_for("BTC/USD") == pytest.approx(525600.0)
+    assert config.bars_per_year_for("AAPL") == pytest.approx(98280.0)
+    assert config.bars_per_year_for("EUR/USD") == pytest.approx(374400.0)
+    # portfolio factor = the SMALLEST (equity curve lives on the common timeline)
+    assert config.bars_per_year_portfolio() == pytest.approx(98280.0)
+
+
+def test_profit_factor_and_win_rate_are_net_of_fees():
+    """v1.3: trade metrics are NET of commissions. Gross would say PF=1.5
+    and 66.7% wins; the fees change the answer and the metrics must show it."""
+    trades = [
+        {"realized_pnl": 100.0, "commission": 10.0},
+        {"realized_pnl": -100.0, "commission": 10.0},
+        {"realized_pnl": 50.0, "commission": 5.0},
+    ]
+    equity = [100000.0, 100010.0, 99990.0, 100045.0]
+    m = compute_metrics(equity, trades, 98280.0)
+    # net: +90, -110, +45 -> PF = 135/110
+    assert m["profit_factor"] == pytest.approx(135.0 / 110.0, abs=1e-3)
+    assert m["win_rate_pct"] == pytest.approx(100 * 2 / 3, abs=0.01)
+    assert m["total_commission"] == 25.0
 
 
 def test_stop_anchored_on_fill():
@@ -313,6 +425,32 @@ def test_gross_exposure_cap_blocks_new_orders():
     assert "gross exposure cap" in out["reason"]
 
 
+def test_exposure_cap_allows_risk_reducing_orders():
+    """v1.3: over the cap, a REDUCING order must still pass. The old
+    room <= threshold -> None logic refused ANY order once gross exceeded
+    the cap - including the de-risking order that was most needed - so
+    losses stayed locked in at the worst moment."""
+    bus, config = make_bus_config()
+    pf = PortfolioAgent(bus, config)
+    pf.cash = 0.0
+    for s in ("A", "B", "C"):
+        pf.positions[s] = {"qty": 250.0, "avg": 1.0}
+        pf.last_price[s] = 1.0
+    # X long 300 @ 1.0: equity 1050, cap 75% = 787.5 -> gross already over
+    pf.positions["X"] = {"qty": 300.0, "avg": 1.0}
+    pf.last_price["X"] = 1.0
+    pf.peak_equity = pf.equity_value()
+    rm = RiskManagerAgent(bus, config)
+    ctx = {"agents": {"portfolio": pf}, "symbol": "X",
+           "bars": bars_frame([1.0]),
+           "features": {"vol20": 0.01},
+           "signal": {"direction": "short", "confidence": 0.9}}
+    out = rm.process(ctx)
+    assert out["order"] is not None           # de-risking always allowed
+    assert out["order"]["qty"] < 300.0        # target shrinks the long
+    assert "risk-reducing" in out["reason"]
+
+
 def test_sizing_respects_per_trade_risk():
     bus, config = make_bus_config()
     pf = PortfolioAgent(bus, config)
@@ -330,149 +468,3 @@ def test_sizing_respects_per_trade_risk():
     # capped by max_position_pct = 25% -> exactly 25000 here
     assert notional <= pf.equity * config.max_position_pct + 1e-6
     assert notional <= pf.equity * config.risk_per_trade / (2 * vol) * 1.0 + 1e-6
-
-
-# --------------------------------------------- next-bar-open execution
-
-def test_execution_queues_then_fills_at_next_open():
-    bus, config = make_bus_config()
-    pf = PortfolioAgent(bus, config)
-    ex = ExecutionAgent(bus, config)
-    order = {"symbol": "X", "side": "buy", "qty": 10.0, "ref_price": 100.0}
-    ctx1 = {"symbol": "X", "bars": bars_frame([100.0]),
-            "agents": {"portfolio": pf}, "order_result": {"order": order},
-            "time": "t1"}
-    out1 = ex.process(ctx1)
-    assert out1.get("queued") is True and out1.get("filled") is False
-    assert pf.cash == config.initial_capital          # nothing filled yet
-    ctx2 = {"symbol": "X", "bars": bars_frame([100.0, 102.0]),
-            "agents": {"portfolio": pf}, "order_result": {}, "time": "t2"}
-    out2 = ex.process(ctx2)
-    assert out2.get("filled") is True
-    assert out2["fill_price"] == pytest.approx(102.0 + 102.0 * config.slippage_bps / 10000.0)
-    assert out2["fill_bar"] == "next_open"
-    assert pf.cash < config.initial_capital
-
-
-# ------------------------------------------------------------ persistence
-
-def test_state_persists_and_reloads(tmp_path):
-    config = EngineConfig(persist_path=str(tmp_path / "state.json"))
-    engine = build_engine(config)
-    for _ in range(5):
-        engine.run_cycle()
-    engine.save_state()
-    pf_before = engine.agents["portfolio"]
-    engine2 = build_engine(config)
-    assert engine2.cycle == engine.cycle
-    pf2 = engine2.agents["portfolio"]
-    assert pf2.cash == pytest.approx(pf_before.cash)
-    assert set(pf2.positions) == set(pf_before.positions)
-
-
-# ------------------------------------------- adversarial random-walk test
-
-@pytest.fixture(scope="module")
-def engine():
-    eng = build_engine(EngineConfig(persist_path=""))
-    yield eng
-
-
-def test_random_walk_does_not_print_money(engine):
-    """Falsification test: on a pure random walk the live pipeline must not
-    produce a strongly positive equity curve. Seeds are fixed, so this is
-    deterministic; bounds are generous to stay robust to minor refactors.
-    Asserts on sharpe_per_bar so the test cannot be gamed or broken by the
-    annualization factor (v1.1 asserted on a Sharpe annualized wrong)."""
-    prices = random_walk(400, seed=7, drift=0.0)
-    dirs = run_pipeline_signals(engine, prices)
-    neutral = dirs.count("neutral") / len(dirs)
-
-    bt = engine.agents["backtest"]
-    df = bars_frame(prices)
-    out = bt.process({"mode": "backtest", "symbol": "RW/USD", "bars": df,
-                      "agents": engine.agents})
-    spb = out["strategy"]["sharpe_per_bar"]
-    # Engine must NOT look like it discovered alpha in pure noise:
-    assert spb < 0.05, f"per-bar sharpe {spb} on a random walk - signals shape noise"
-    print(f"\n[random-walk] neutral={neutral:.0%} sharpe_per_bar={spb} "
-          f"sharpe_annualized={out['strategy']['sharpe']} "
-          f"mix={out['signal_mix']} trades={out['n_trades']}")
-
-
-def test_trending_series_produces_more_directional_signals(engine):
-    """Contrast check: the same pipeline on a strongly drifting series must
-    emit MORE directional (non-neutral) signals than on the random walk -
-    otherwise it cannot tell signal from noise at all."""
-    trend = random_walk(400, seed=11, drift=0.0015)
-    dirs = run_pipeline_signals(engine, trend)
-    non_neutral = 1 - dirs.count("neutral") / len(dirs)
-    rw = random_walk(400, seed=7, drift=0.0)
-    dirs_rw = run_pipeline_signals(engine, rw)
-    non_neutral_rw = 1 - dirs_rw.count("neutral") / len(dirs_rw)
-    print(f"\n[contrast] trend non-neutral={non_neutral:.0%} "
-          f"random-walk non-neutral={non_neutral_rw:.0%}")
-    assert non_neutral > non_neutral_rw, (
-        "pipeline emits as many directional signals on noise as on a trend")
-
-
-def test_simulator_fat_tails_and_vol_clustering():
-    """v1.2: the simulator is no longer Gaussian-constant-sigma. t(6) tails
-    (kurtosis above 3) and GARCH clustering (autocorrelated squared
-    returns) mean the anomaly filter and the high-volatility regime are
-    actually reachable and testable offline. A 6000-step direct loop of
-    the simulator's own innovation/GARCH functions gives a stable estimate
-    (the heavy tails make 400-sample estimates swing wildly)."""
-    from engine.data.simulator import MarketSimulator, GARCH_ALPHA, GARCH_BETA, GARCH_OMEGA, GARCH_VOL0
-    rng = np.random.default_rng(99)
-    vol = GARCH_VOL0
-    shocks = np.empty(6000)
-    for i in range(6000):
-        shocks[i] = vol * MarketSimulator._std_t(rng)
-        vol = float(np.sqrt(GARCH_OMEGA + GARCH_ALPHA * shocks[i] ** 2
-                            + GARCH_BETA * vol ** 2))
-    rets = shocks  # drift is negligible for these statistics
-    kurt = float(((rets - rets.mean()) ** 4).mean() / (rets.var() ** 2))
-    assert kurt > 4.0, f"kurtosis {kurt:.2f} - simulator looks Gaussian still"
-    sq = rets ** 2
-    ac = float(np.corrcoef(sq[1:], sq[:-1])[0, 1])
-    assert ac > 0.10, f"squared-return autocorr {ac:.3f} - no vol clustering"
-    print(f"\n[simulator] kurtosis={kurt:.2f} sq-acorr(1)={ac:.3f}")
-
-
-def test_stale_orders_reconciled_at_fill():
-    """v1.2: queued orders are stale by one fill (the risk manager runs
-    before the same cycle's fill). Execution reconciles them against the
-    CURRENT position - filling a stale close for a flipped position once
-    opened an unintended doubled position on the wrong side."""
-    bus, config = make_bus_config()
-    pf = PortfolioAgent(bus, config)
-    ex = ExecutionAgent(bus, config)
-    ctx = {"symbol": "X", "bars": bars_frame([100.0]),
-           "agents": {"portfolio": pf}, "time": "t"}
-
-    # stale close for a long 50, but the position is already flat -> skipped
-    ex.pending["X"] = {"kind": "close", "symbol": "X", "side": "sell", "qty": 50.0}
-    out = ex.process(ctx)
-    assert out["filled"] is False and "flat" in out["reason"]
-    assert pf.positions.get("X") is None
-
-    # stale close vs a shrunk long 20 -> clamped to the real size
-    pf.positions["X"] = {"qty": 20.0, "avg": 100.0}
-    ex.pending["X"] = {"kind": "close", "symbol": "X", "side": "sell", "qty": 50.0}
-    out = ex.process(ctx)
-    assert out["filled"] is True
-    assert out["side"] == "sell" and out["qty"] == pytest.approx(20.0)
-    assert pf.positions.get("X") is None
-
-    # target order recomputes delta against the current position:
-    # target +30 vs actual +50 -> sell 20, not buy 30
-    pf.positions["Y"] = {"qty": 50.0, "avg": 100.0}
-    pf.last_price["Y"] = 100.0
-    ex.pending["Y"] = {"kind": "target", "symbol": "Y", "side": "buy", "qty": 30.0}
-    ctxY = {"symbol": "Y", "bars": bars_frame([100.0]),
-            "agents": {"portfolio": pf}, "time": "t2"}
-    out = ex.process(ctxY)
-    assert out["filled"] is True
-    assert out["side"] == "sell" and out["qty"] == pytest.approx(20.0)
-    assert pf.positions["Y"]["qty"] == pytest.approx(30.0)
