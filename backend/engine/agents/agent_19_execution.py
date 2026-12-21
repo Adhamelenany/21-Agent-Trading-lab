@@ -24,7 +24,7 @@ class ExecutionAgent(BaseAgent):
     id = "execution"
     name = "Order Execution"
     role = "executive"
-    description = "Next-bar-open fills, reconciled; asset-class costs; stops."
+    description = "Next-bar-open fills with slippage + commission; updates the portfolio."
 
     def __init__(self, bus, config):
         super().__init__(bus, config)
