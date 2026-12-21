@@ -1,22 +1,40 @@
+async function check(res) {
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const j = await res.json();
+      if (j?.detail) detail = j.detail;
+    } catch { /* non-JSON error body */ }
+    throw new Error(detail);
+  }
+  return res.json();
+}
+
 export async function fetchState() {
   const r = await fetch("/api/state", { cache: "no-store" });
-  if (!r.ok) throw new Error("backend unavailable");
-  return r.json();
+  return check(r);
 }
 
 export async function setSource(source) {
-  await fetch("/api/config", {
+  const r = await fetch("/api/config", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ source }),
   });
+  return check(r);
 }
 
 export async function runCycles(n) {
-  await fetch(`/api/cycles/${n}`, { method: "POST" });
+  const r = await fetch(`/api/cycles/${n}`, { method: "POST" });
+  return check(r);
 }
 
-export async function runBacktest() {
+export async function startBacktest() {
   const r = await fetch("/api/backtest", { method: "POST" });
-  return r.json();
+  return check(r);
+}
+
+export async function backtestStatus() {
+  const r = await fetch("/api/backtest/status", { cache: "no-store" });
+  return check(r);
 }

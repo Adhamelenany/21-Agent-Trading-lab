@@ -34,17 +34,18 @@ export default function PortfolioPanel({ portfolio, report, health }) {
         <h4>Positions</h4>
         <div className="table-wrap">
           <table>
-            <thead><tr><th>Symbol</th><th>Qty</th><th>Avg</th><th>Value</th><th>uPnL</th></tr></thead>
+            <thead><tr><th>Symbol</th><th>Qty</th><th>Avg</th><th>Stop</th><th>Value</th><th>uPnL</th></tr></thead>
             <tbody>
               {(portfolio?.positions || []).map((p) => (
                 <tr key={p.symbol}>
                   <td>{p.symbol}</td><td>{p.qty}</td><td>{p.avg_price}</td>
+                  <td>{p.stop_price ?? "-"}</td>
                   <td>{p.market_value}</td>
                   <td className={p.unrealized_pnl >= 0 ? "up" : "down"}>{p.unrealized_pnl}</td>
                 </tr>
               ))}
               {!(portfolio?.positions || []).length && (
-                <tr><td colSpan={5} className="empty">No open positions</td></tr>
+                <tr><td colSpan={6} className="empty">No open positions</td></tr>
               )}
             </tbody>
           </table>

@@ -5,6 +5,7 @@ import PriceChart from "../components/PriceChart";
 import AgentsTable from "../components/AgentsTable";
 import SignalsPanel from "../components/SignalsPanel";
 import PortfolioPanel from "../components/PortfolioPanel";
+import BacktestPanel from "../components/BacktestPanel";
 import { fetchState, setSource, runCycles } from "../lib/api";
 
 export default function Home() {
@@ -31,15 +32,23 @@ export default function Home() {
 
   async function onSwitch(source) {
     setBusy(true);
-    await setSource(source);
-    await load();
+    try {
+      await setSource(source);
+      await load();
+    } catch (e) {
+      setError(String(e.message || e));
+    }
     setBusy(false);
   }
 
   async function onCycles(n) {
     setBusy(true);
-    await runCycles(n);
-    await load();
+    try {
+      await runCycles(n);
+      await load();
+    } catch (e) {
+      setError(String(e.message || e));
+    }
     setBusy(false);
   }
 
@@ -88,6 +97,8 @@ export default function Home() {
           </div>
 
           <PortfolioPanel portfolio={state.portfolio} report={state.report} health={state.health} />
+
+          <BacktestPanel />
 
           <AgentsTable agents={state.agents} />
         </>
