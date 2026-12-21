@@ -1,4 +1,4 @@
-"""REST API: engine state, manual cycles, data-source switch, backtest.
+"""REST API: engine state, manual cycles, data-source switch, backtest, research.
 
 v1.1: engine entry points are lock-guarded inside Engine, and an optional
 API key (config.api_key) protects the mutating endpoints: when set, every
@@ -10,6 +10,11 @@ it, GET /api/backtest/status polls it) - the old synchronous endpoint held
 the engine lock for minutes and froze every other request. Switching the
 data source is refused while positions are open: mixing simulated fills
 with real market prices turns equity and PnL into nonsense.
+
+v1.3: POST /api/research + GET /api/research/status expose the Research
+Validation Lab (ablation, walk-forward, Monte Carlo) - it runs on an
+isolated copy of the agents in a background thread, exactly like the
+backtest, and can never block or corrupt the live engine.
 """
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,7 +27,7 @@ class SourceBody(BaseModel):
 
 
 def create_app(engine):
-    app = FastAPI(title="Quantitative Engine", version="1.2.0")
+    app = FastAPI(title="Quantitative Engine", version="1.3.0")
     app.add_middleware(
         CORSMiddleware, allow_origins=["*"],
         allow_methods=["*"], allow_headers=["*"])
@@ -72,6 +77,16 @@ def create_app(engine):
     @app.get("/api/backtest/status")
     def backtest_status():
         return engine.backtest_status()
+
+    @app.post("/api/research")
+    def research():
+        started = engine.start_research()
+        return {"ok": started, "running": True,
+                "detail": None if started else "research is already running"}
+
+    @app.get("/api/research/status")
+    def research_status():
+        return engine.research_status()
 
     @app.get("/api/health")
     def health():
