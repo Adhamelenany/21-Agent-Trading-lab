@@ -63,6 +63,14 @@ class EngineConfig:
         "equity": 252 * 390,            # 98,280 (US cash session)
         "fx":     24 * 5 * 60 * 52,     # 374,400 (24/5)
     })
+    # v1.4 (review Table 7 - Cost Stress): multiplier applied to every
+    # commission/slippage. The research lab sweeps 1x / 1.5x / 2x to show
+    # whether the strategy survives realistic or worse execution costs.
+    cost_multiplier: float = 1.0
+    # v1.4 (review Section 9.1): what the volume column MEANS per asset
+    # class - treating tick volume as base volume misleads flow analysis.
+    class_volume_type: dict = field(default_factory=lambda: {
+        "crypto": "base_volume", "equity": "base_volume", "fx": "tick_volume"})
 
     @property
     def bars_per_year(self):
@@ -90,10 +98,16 @@ class EngineConfig:
 
     def cost_for(self, symbol):
         """(commission_bps, slippage_bps) for a symbol via its asset class,
-        falling back to the global commission_bps / slippage_bps."""
+        falling back to the global commission_bps / slippage_bps. v1.4: both
+        are scaled by cost_multiplier (the Cost Stress sweep sets 1.5 / 2.0)."""
         costs = self.class_costs.get(self.symbol_class.get(symbol, "")) or {}
-        return (float(costs.get("commission_bps", self.commission_bps)),
-                float(costs.get("slippage_bps", self.slippage_bps)))
+        m = max(float(getattr(self, "cost_multiplier", 1.0)), 0.0)
+        return (float(costs.get("commission_bps", self.commission_bps)) * m,
+                float(costs.get("slippage_bps", self.slippage_bps)) * m)
+
+    def volume_type_for(self, symbol):
+        """What the volume column means for this symbol (base vs tick volume)."""
+        return self.class_volume_type.get(self.symbol_class.get(symbol, ""), "unknown")
 
     @staticmethod
     def load(path=None):

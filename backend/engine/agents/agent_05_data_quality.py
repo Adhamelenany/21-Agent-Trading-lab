@@ -18,6 +18,13 @@ Violating price rows are dropped, duplicates deduplicated; the remaining
 findings are REPORTED via ctx["data_quality"] so downstream agents and
 the dashboard can see when an input is degraded instead of silently
 trusting it.
+
+v1.4: a DatetimeIndex is PRESERVED end to end - the old unconditional
+reset_index silently broke every session-aware feature downstream
+(vwap_session fell back to a rolling window) and made the new
+multi-timeframe context impossible. ctx["data_quality"] is now also
+enforced downstream: the risk manager blocks NEW orders on degraded
+input (acceptance #2), while risk-reducing orders still pass.
 """
 from datetime import datetime, timezone
 
@@ -92,7 +99,12 @@ class DataQualityAgent(BaseAgent):
                 except (TypeError, ValueError, IndexError):
                     pass  # exotic index -> skip staleness, never crash the pipeline
 
-        df = df.reset_index(drop=True)
+        # v1.4: a DatetimeIndex is PRESERVED end to end. The unconditional
+        # reset_index silently broke every session-aware feature downstream
+        # (vwap_session fell back to a rolling window) and made the new
+        # multi-timeframe context impossible.
+        if not isinstance(df.index, pd.DatetimeIndex):
+            df = df.reset_index(drop=True)
         ctx["bars"] = df
 
         severe = (issues["ohlc_violations"] + issues["bad_prices"]
