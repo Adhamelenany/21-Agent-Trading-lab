@@ -12,6 +12,11 @@ agent_12's job). Now:
   width percentile is expanding (confirmed breakout), in the breakout's
   direction;
 - ATR context note unchanged.
+
+v1.4 (review Section 5 + Table 4 agent 09): the agent reports the
+volatility LEVEL and its risk implication as evidence ("present its
+effect on risk, not a default direction"); abstains when Bollinger
+history is too short.
 """
 from ..base_agent import BaseAgent
 
@@ -20,10 +25,19 @@ class VolatilityAgent(BaseAgent):
     id = "volatility"
     name = "Volatility Analyst"
     role = "analytical"
-    description = "Confirmed Bollinger breakouts with ATR context (breakout-only)."
+    horizon = "intraday"
+    invalidation = "Close back inside the bands, or width percentile stops expanding"
+    description = "Confirmed Bollinger breakouts with ATR risk context (breakout-only)."
 
     def process(self, ctx):
         f = ctx["features"]
+        val = ctx.get("feature_validity", {})
+        if not val.get("bb"):
+            return {"agent": "volatility", "direction": "abstain", "strength": 0.0,
+                    "abstain_reason": "insufficient history for Bollinger bands",
+                    "evidence": []}
+        evidence = [{"metric": "bb_width_pct", "value": f["bb_width_pct"]},
+                    {"metric": "atr_pct", "value": f["atr_pct"]}]
         if f["bb_width_pct"] < 0.15:
             d, s, note = "neutral", 0.0, \
                 "Bollinger squeeze - volatility setup, awaiting a CONFIRMED breakout (no direction bet)"
@@ -39,4 +53,5 @@ class VolatilityAgent(BaseAgent):
             d, s, note = "neutral", 0.0, "Inside bands - no confirmed breakout"
         if f["atr_pct"] > 0.02:
             note += f"; high ATR {f['atr_pct']:.2%} - reduce size"
-        return {"agent": "volatility", "direction": d, "strength": round(s, 3), "note": note}
+        return {"agent": "volatility", "direction": d, "strength": round(s, 3),
+                "note": note, "evidence": evidence}

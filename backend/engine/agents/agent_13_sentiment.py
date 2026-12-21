@@ -8,15 +8,16 @@ among the seven analysts).
 
 Now it reads ACTUAL headlines for the symbol (public Yahoo Finance RSS
 via engine/data/newsfeed.py: cached, deterministic lexicon scoring, no
-API keys) and only falls back to the price proxy when no fresh news is
-available. The fallback is EXPLICIT in the output ("source":
-"price_fallback", note says NOT real sentiment) so dashboards and
-research cannot mistake a momentum reading for market narrative.
+API keys).
 
 Replay/backtest safety: news is not point-in-time historical - scoring
 TODAY'S headlines against 5-day-old bars would leak future information.
-In replay mode (bars_override) the agent uses the price fallback with an
-explicit note instead.
+In replay mode (bars_override) the agent ABSTAINS.
+
+v1.4 (review Section 5 + Section 12): without a real, timestamped news
+source the agent ABSTAINS with an explicit abstain_reason instead of
+dressing a price return up as market narrative - the review's own
+recommendation (Table 4, agent 13: "otherwise it abstains from voting").
 """
 import math
 
@@ -28,7 +29,9 @@ class SentimentAgent(BaseAgent):
     id = "sentiment"
     name = "Sentiment Analyst"
     role = "analytical"
-    description = "News-headline sentiment (real RSS headlines; explicit price fallback)."
+    horizon = "event"
+    invalidation = "The headline mix flips against the vote, or the event proves stale"
+    description = "News-headline sentiment (real RSS headlines; explicit abstention)."
 
     def __init__(self, bus, config):
         super().__init__(bus, config)
@@ -38,7 +41,7 @@ class SentimentAgent(BaseAgent):
         # Replay/backtest: using today's headlines on historical bars would
         # leak future information into the test.
         if ctx.get("bars_override"):
-            return self._price_fallback(ctx, "replay mode - news excluded to avoid look-ahead")
+            return self._abstain("replay mode - news is not point-in-time historical")
 
         heads = self.news.get_headlines(ctx["symbol"])
         if heads:
@@ -62,25 +65,20 @@ class SentimentAgent(BaseAgent):
                         "headline_mix": {"positive": sc["positive"],
                                          "negative": sc["negative"],
                                          "neutral": sc["neutral"]},
-                        "note": f"{sc['n']} live headlines (Yahoo RSS)"}
-            return self._price_fallback(
-                ctx, f"news too thin to score ({sc['n']} headlines)")
-        return self._price_fallback(ctx, "no fresh news available")
+                        "note": f"{sc['n']} live headlines (Yahoo RSS)",
+                        "evidence": [{"metric": "n_headlines", "value": sc["n"]},
+                                     {"metric": "avg_sentiment", "value": sc["avg"]},
+                                     {"metric": "headline_mix",
+                                      "value": f"+{sc['positive']}/-{sc['negative']}"}]}
+            return self._abstain(f"news too thin to score ({sc['n']} headlines)")
+        return self._abstain("no fresh news available")
 
-    def _price_fallback(self, ctx, why):
-        """Risk-adjusted 20-bar momentum - explicitly labelled as a
-        fallback, never presented as market narrative."""
-        f = ctx["features"]
-        norm_ret = f["ret20"] / (f["vol20"] * math.sqrt(20) + 1e-12)
-        score = math.tanh(norm_ret)
-        if score > 0.2:
-            d = "long"
-        elif score < -0.2:
-            d = "short"
-        else:
-            d = "neutral"
-        return {"agent": "sentiment", "direction": d,
-                "strength": round(min(1.0, abs(score)), 3),
-                "score": round(score, 3),
-                "source": "price_fallback",
-                "note": f"NOT real sentiment ({why}) - risk-adjusted 20-bar momentum"}
+    def _abstain(self, why):
+        """The review's own recommendation: without a real, timestamped
+        information source the agent must NOT vote - and must NOT dress a
+        price return up as market narrative either."""
+        return {"agent": "sentiment", "direction": "abstain", "strength": 0.0,
+                "abstain_reason": why,
+                "source": "none",
+                "note": f"NOT sentiment - abstaining ({why})",
+                "evidence": []}

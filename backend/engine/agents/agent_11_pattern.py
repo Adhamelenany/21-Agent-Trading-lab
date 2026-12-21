@@ -2,6 +2,9 @@
 
 Detects engulfing / hammer patterns on the last two candles and
 60-bar breakout of highs/lows.
+
+v1.4 (review Section 5): every detected pattern is listed as evidence
+(all candidates, not just the strongest), with explicit invalidation.
 """
 from ..base_agent import BaseAgent
 
@@ -10,6 +13,8 @@ class PatternAgent(BaseAgent):
     id = "pattern"
     name = "Pattern Analyst"
     role = "analytical"
+    horizon = "intraday"
+    invalidation = "The pattern's candle low/high is broken before follow-through"
     description = "Candlestick patterns and support/resistance breakouts."
 
     def process(self, ctx):
@@ -33,6 +38,9 @@ class PatternAgent(BaseAgent):
             found.append(("short", 0.6, "Breakdown below 60-bar low"))
         if not found:
             return {"agent": "pattern", "direction": "neutral", "strength": 0.0,
-                    "note": "No pattern detected"}
+                    "note": "No pattern detected", "evidence": []}
         d, s, note = max(found, key=lambda x: x[1])
-        return {"agent": "pattern", "direction": d, "strength": s, "note": note}
+        evidence = [{"metric": "pattern", "value": name, "strength": weight}
+                    for _, weight, name in found]
+        return {"agent": "pattern", "direction": d, "strength": s,
+                "note": note, "evidence": evidence}
