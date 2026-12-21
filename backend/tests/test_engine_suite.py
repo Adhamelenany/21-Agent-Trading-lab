@@ -10,6 +10,11 @@ annualization calendars, the hardened data-quality gate, the shared
 multi-asset portfolio backtest, the ablation/walk-forward/Monte Carlo
 research suite, and the real-news sentiment agent.
 
+v1.4 additions (Review Compliance): the suite reads the renamed fusion
+keys (fusion_score), the regime test passes feature_validity, and the
+sentiment replay test asserts the new v1.4 ABSTAIN behaviour (no more
+price-proxy votes dressed up as sentiment).
+
 Run (from repo root):  python -m pytest backend/tests/test_engine_suite.py -v
 """
 import os
@@ -168,7 +173,7 @@ def test_neutral_modifiers_do_not_dilute():
         {"agent": "anomaly", "direction": "neutral", "strength": 0.0},
     ]}
     out = agg.process(ctx)
-    assert out["score"] == pytest.approx(0.5)
+    assert out["fusion_score"] == pytest.approx(0.5)
     assert out["direction"] == "long"
 
 
@@ -181,7 +186,7 @@ def test_correlated_votes_average_inside_family():
         {"agent": "momentum", "direction": "short", "strength": 0.4},
     ]}
     out = agg.process(ctx)
-    assert out["score"] == pytest.approx(0.1)
+    assert out["fusion_score"] == pytest.approx(0.1)
     assert out["direction"] == "neutral"
 
 
@@ -192,7 +197,7 @@ def test_all_neutral_is_zero():
     votes = [{"agent": a, "direction": "neutral", "strength": 0.0}
              for a in neutral_agents]
     out = agg.process({"symbol": "X", "votes": votes})
-    assert out["score"] == 0.0 and out["direction"] == "neutral"
+    assert out["fusion_score"] == 0.0 and out["direction"] == "neutral"
     assert out["confidence"] == 0.0
 
 
@@ -215,13 +220,13 @@ def test_enabled_families_restrict_voting():
     ]
     agg.enabled_families = set()
     out = agg.process({"symbol": "X", "votes": votes})
-    assert out["score"] == 0.0 and out["direction"] == "neutral"
+    assert out["fusion_score"] == 0.0 and out["direction"] == "neutral"
     agg.enabled_families = {"reversion_family"}
     out2 = agg.process({"symbol": "X", "votes": votes})
-    assert out2["score"] < 0 and out2["direction"] == "short"
+    assert out2["fusion_score"] < 0 and out2["direction"] == "short"
     agg.enabled_families = None
     out3 = agg.process({"symbol": "X", "votes": votes})
-    assert out3["score"] == pytest.approx(0.0)  # momentum + reversion cancel
+    assert out3["fusion_score"] == pytest.approx(0.0)  # momentum + reversion cancel
 
 
 # ------------------------------------------------------- risk guards
@@ -321,7 +326,8 @@ def test_regime_hints_cover_families():
     bus, config = make_bus_config()
     reg = RegimeAgent(bus, config)
     feats = {"vol_pct": 0.5, "sma50_slope": 0.002}
-    out = reg.process({"features": feats})
+    val = {"vol20": True, "sma50_slope": True}
+    out = reg.process({"features": feats, "feature_validity": val})
     for fam in ("momentum_family", "reversion_family", "flow_family"):
         assert fam in out["hints"]
     assert "anomaly" not in out["hints"]  # anomaly is a modifier, not a weight
@@ -853,13 +859,17 @@ def test_news_lexicon_scoring_is_deterministic():
 
 def test_sentiment_replay_mode_never_touches_network(engine):
     """v1.3: in replay/backtest the sentiment agent must NOT fetch news
-    (today's headlines on historical bars = look-ahead leak) and must say
-    explicitly that its output is NOT real sentiment."""
+    (today's headlines on historical bars = look-ahead leak).
+    v1.4 (review Section 12): without a real, timestamped news source the
+    agent ABSTAINS entirely instead of dressing a price return up as
+    sentiment - the old price fallback was a third momentum analyst."""
     sent = engine.agents["sentiment"]
     out = sent.process({"symbol": "TEST/USD", "bars_override": True,
                         "features": {"ret20": 0.05, "vol20": 0.01}})
-    assert out["source"] == "price_fallback"
-    assert "NOT real sentiment" in out["note"]
+    assert out["direction"] == "abstain"
+    assert out["source"] == "none"
+    assert "NOT sentiment" in out["note"]
+    assert out.get("abstain_reason")
 
 
 def test_sentiment_uses_real_headlines_when_available():
