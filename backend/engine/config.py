@@ -1,8 +1,16 @@
 """Engine configuration, loaded from config/config.json (with defaults).
 
-v1.2: per-asset-class trading costs (crypto/equity/fx - a single global
-commission was wrong three ways), the bar frequency used to annualize
-performance metrics, and the window requested from the real data feed.
+v1.3 (Research Integrity Release):
+- per-asset-CLASS trading calendar for metric annualization. The old
+  252*390 equity-session factor was applied to every symbol: on 1-minute
+  bars BTC actually trades ~525,600 bars/year and FX ~374,400, so BTC
+  volatility was understated by sqrt(525600/98280) ~ 2.31x and FX by
+  ~1.95x. Annualization now follows the instrument's own calendar.
+- stop-order slippage multiplier: a stop that triggers intrabar becomes
+  a market order and pays the spread - flat slippage on stop fills
+  flattered the risk model.
+- news feed settings for the real-news sentiment agent (independent
+  information source, no longer a second momentum reading).
 """
 import json
 import os
@@ -42,18 +50,43 @@ class EngineConfig:
         "BTC/USD": 64000.0, "AAPL": 225.0, "EUR/USD": 1.08})
     real_symbol_map: dict = field(default_factory=lambda: {
         "BTC/USD": "BTC-USD", "AAPL": "AAPL", "EUR/USD": "EURUSD=X"})
+    # v1.3: stop fills are market orders after an intrabar trigger; they
+    # pay the spread on top of normal slippage.
+    stop_slippage_mult: float = 2.0
+    # v1.3: real-news feed for the sentiment agent.
+    news_refresh_seconds: float = 300.0
+    news_max_headlines: int = 15
+    # v1.3: trading minutes per YEAR per asset class. Annualization must
+    # follow the instrument's calendar, not the equity session.
+    class_calendar: dict = field(default_factory=lambda: {
+        "crypto": 365 * 24 * 60,        # 525,600 1-min bars/year (24/7)
+        "equity": 252 * 390,            # 98,280 (US cash session)
+        "fx":     24 * 5 * 60 * 52,     # 374,400 (24/5)
+    })
 
     @property
     def bars_per_year(self):
-        """Annualization factor base for Sharpe/vol given the bar frequency.
-
-        Metrics computed on per-bar returns must be annualized with
-        sqrt(bars_per_year). The old code always used sqrt(252), i.e. it
-        treated every 1-minute equity point as a trading day - every
-        Sharpe it reported was wrong by sqrt(390) ~ 19.75x.
-        """
+        """DEFAULT annualization base (equity calendar) for backward
+        compatibility. New code should use bars_per_year_for(symbol) or
+        bars_per_year_portfolio() - a single factor across BTC/equity/FX
+        misstated BTC vol by ~2.31x and FX vol by ~1.95x."""
         minutes_per_day = 390.0 / max(self.bar_minutes, 1e-9)
         return 252.0 * minutes_per_day
+
+    def bars_per_year_for(self, symbol):
+        """Annualization base for ONE symbol, from its asset class calendar."""
+        mpy = float(self.class_calendar.get(
+            self.symbol_class.get(symbol, ""), 252 * 390))
+        return mpy / max(self.bar_minutes, 1e-9)
+
+    def bars_per_year_portfolio(self, symbols=None):
+        """Annualization base for a MIXED portfolio. The equity curve is
+        sampled on the COMMON timeline of all symbols (the intersection of
+        their sessions), so the most conservative (smallest) per-symbol
+        factor is the honest one."""
+        syms = list(symbols) if symbols else list(self.symbols)
+        vals = [self.bars_per_year_for(s) for s in syms]
+        return float(min(vals)) if vals else self.bars_per_year
 
     def cost_for(self, symbol):
         """(commission_bps, slippage_bps) for a symbol via its asset class,

@@ -2,6 +2,11 @@
 
 Fetches/appends OHLCV bars from the configured source: offline GBM
 simulator or real public data (yfinance).
+
+v1.3: the timestamp index is PRESERVED end to end. The old reset_index
+turned every candle into the same positional id ("399"), so the new
+candle guard could never distinguish candles - and each bar now reports
+its raw last-bar timestamp (last_bar_ts) for the engine's guard key.
 """
 from ..base_agent import BaseAgent
 from ..data.simulator import MarketSimulator
@@ -25,10 +30,14 @@ class DataFeedAgent(BaseAgent):
         if ctx.get("bars_override"):
             # Replay/injection mode (backtest, adversarial tests): use the
             # bars already placed in ctx, do not touch live feed state.
-            df = ctx["bars"].tail(self.config.history_bars).reset_index(drop=True)
+            # v1.3: the timestamp index is PRESERVED - the candle guard keys
+            # on it, and resetting it to a RangeIndex turned every candle
+            # into the same id "N-1", silently freezing the pipeline.
+            df = ctx["bars"].tail(self.config.history_bars)
             ctx["bars"] = df
             return {"agent": "data_feed", "symbol": sym, "source": "replay",
-                    "rows": int(len(df)), "price": float(df["close"].iloc[-1])}
+                    "rows": int(len(df)), "price": float(df["close"].iloc[-1]),
+                    "last_bar_ts": str(df.index[-1]) if len(df.index) else None}
         if self.config.source == "real":
             if self.real is None:
                 self.real = RealDataFeed(self.config)
@@ -37,7 +46,8 @@ class DataFeedAgent(BaseAgent):
         else:
             self.sim.step(sym)
             self.frames[sym] = self.sim.get_bars(sym)
-        df = self.frames[sym].tail(self.config.history_bars).reset_index(drop=True)
+        df = self.frames[sym].tail(self.config.history_bars)
         ctx["bars"] = df
         return {"agent": "data_feed", "symbol": sym, "source": self.config.source,
-                "rows": int(len(df)), "price": float(df["close"].iloc[-1])}
+                "rows": int(len(df)), "price": float(df["close"].iloc[-1]),
+                "last_bar_ts": str(df.index[-1]) if len(df.index) else None}
