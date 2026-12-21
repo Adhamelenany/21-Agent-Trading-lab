@@ -1,42 +1,78 @@
 """Agent 20/21 - Backtester (executive).
 
-Vectorized replay of a combined trend/momentum/mean-reversion strategy
-over historical bars. No lookahead: positions are shifted one bar.
+Replays the LIVE pipeline bar-by-bar over historical data (v1.1). The old
+version backtested a different, parallel indicator strategy - it validated
+a system nobody trades. Now the exact orchestrator chain used in real time
+(data -> quality -> features -> 9 analysts -> aggregator -> risk -> queued
+execution) runs on every historical bar, with execution at next-bar open.
+
+Also reports the buy-and-hold baseline over the same window: the simplest
+strategy any active system must beat after costs.
 """
 import numpy as np
-import pandas as pd
 
 from ..base_agent import BaseAgent
-from ..indicators import sma, macd, zscore
+from .agent_16_aggregator import SignalAggregatorAgent
+from .agent_18_portfolio import PortfolioAgent
+from .agent_19_execution import ExecutionAgent
 from .agent_21_report import compute_metrics
+
+WARMUP = 150  # bars needed before sma50/zscore100/macd features are valid
 
 
 class BacktestAgent(BaseAgent):
     id = "backtest"
     name = "Backtester"
     role = "executive"
-    description = "Vectorized historical replay -> equity curve + metrics."
+    description = "Live-pipeline replay -> equity curve + metrics + buy-and-hold baseline."
 
     def process(self, ctx):
         if ctx.get("mode") != "backtest":
             return {"agent": "backtest", "skipped": True}
         df = ctx["bars"].reset_index(drop=True)
-        close = df["close"]
-        s20, s50 = sma(close, 20), sma(close, 50)
-        hist = macd(close)[2]
-        z = zscore(close, 100)
-        score = ((s20 > s50).astype(int) + (hist > 0).astype(int) + (z < -1).astype(int)
-                 - (s20 < s50).astype(int) - (hist < 0).astype(int) - (z > 1).astype(int))
-        pos = np.where(score >= 2, 1.0, np.where(score <= -2, -1.0, 0.0))
-        pos = pd.Series(pos, index=df.index).shift(1).fillna(0.0)
-        rets = close.pct_change().fillna(0.0)
-        cost = (self.config.commission_bps + self.config.slippage_bps) / 10000.0
-        strat = pos * rets - pos.diff().abs().fillna(0.0) * cost
-        equity = self.config.initial_capital * (1.0 + strat).cumprod()
-        metrics = compute_metrics(list(equity.values), [])
-        out = {"agent": "backtest", "symbol": ctx["symbol"], "bars": int(len(df)),
-               "metrics": metrics,
-               "equity": [round(float(v), 2) for v in equity.tail(250).values],
-               "n_position_changes": int((pos.diff().abs() > 0).sum())}
+        base_agents = ctx["agents"]  # engine agents, with fresh state overrides
+
+        # Fresh state so the replay never pollutes the live portfolio /
+        # dashboard signals: own portfolio, execution queue, aggregator.
+        pf = PortfolioAgent(self.bus, self.config)
+        ex = ExecutionAgent(self.bus, self.config)
+        agg = SignalAggregatorAgent(self.bus, self.config)
+        agents = dict(base_agents)
+        agents.update({"portfolio": pf, "execution": ex, "aggregator": agg})
+
+        warmup = min(WARMUP, max(0, len(df) - 10))
+        directions = {"long": 0, "short": 0, "neutral": 0}
+        for i in range(warmup, len(df)):
+            window = df.iloc[max(0, i - 399):i + 1].reset_index(drop=True)
+            bctx = {"agents": agents, "cycle": i, "symbol": ctx["symbol"],
+                    "time": str(df.index[i]) if hasattr(df.index, "dtype") and
+                    len(df.index) > i else str(i),
+                    "bars": window, "bars_override": True,
+                    "votes": []}
+            agents["orchestrator"].run(bctx)
+            sig = bctx.get("signal") or {}
+            d = sig.get("direction")
+            if d in directions:
+                directions[d] += 1
+
+        equity = [p["equity"] for p in pf.equity_curve]
+        metrics = compute_metrics(equity, pf.trades)
+
+        # Buy-and-hold baseline over the exact same trading window.
+        bh_equity = list(self.config.initial_capital * np.asarray(
+            df["close"].iloc[warmup - 1:], dtype=float) / float(df["close"].iloc[warmup - 1]))
+        bh_metrics = compute_metrics(bh_equity, [])
+
+        out = {"agent": "backtest", "symbol": ctx["symbol"],
+               "bars": int(len(df)), "warmup": int(warmup),
+               "strategy": metrics, "buy_hold": bh_metrics,
+               "comparison": {
+                   "strategy_final_equity": round(float(equity[-1]), 2) if equity else None,
+                   "buy_hold_final_equity": round(float(bh_equity[-1]), 2) if bh_equity else None,
+                   "beats_buy_hold": bool(equity and bh_equity and equity[-1] > bh_equity[-1])},
+               "signal_mix": directions,
+               "n_trades": len(pf.trades),
+               "n_pending_at_end": len(ex.pending),
+               "equity": [round(float(v), 2) for v in equity[-250:]]}
         self.last_output = out
         return out

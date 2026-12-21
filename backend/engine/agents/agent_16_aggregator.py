@@ -1,19 +1,35 @@
 """Agent 16/21 - Signal Aggregator (analytical).
 
-Combines the 9 analytical votes into one consensus per symbol:
-regime-adjusted weighted vote -> direction + confidence. An anomaly
-halves the confidence.
+Combines the analytical votes into one consensus per symbol.
+
+Design note (v1.1): the old version averaged all 9 votes as if they were
+independent evidence. They are not: trend/momentum/sentiment all read the
+same price series, so correlated votes double-counted one signal, and
+permanently-neutral votes (regime, anomaly) diluted the score through the
+denominator. Now votes are grouped into three FAMILIES; each family yields
+one score, so repeated readers of the same information count once. Regime
+and anomaly act only as modifiers (weights / confidence), never as voters.
 """
 from ..base_agent import BaseAgent
 
 _VAL = {"long": 1.0, "short": -1.0, "neutral": 0.0}
+
+# Correlated voters grouped into families. Members within a family read the
+# same underlying information; the family contributes ONE score, not N.
+FAMILIES = {
+    "momentum_family": ["trend", "momentum", "sentiment"],
+    "reversion_family": ["mean_reversion", "pattern"],
+    "flow_family": ["volume", "volatility"],
+}
+# regime + anomaly are modifiers only and are never listed above.
+MODIFIERS = {"regime", "anomaly"}
 
 
 class SignalAggregatorAgent(BaseAgent):
     id = "aggregator"
     name = "Signal Aggregator"
     role = "analytical"
-    description = "Weighted consensus of all analytical votes, adapted by regime."
+    description = "Family-based consensus of analytical votes, adapted by regime."
 
     def __init__(self, bus, config):
         super().__init__(bus, config)
@@ -21,14 +37,30 @@ class SignalAggregatorAgent(BaseAgent):
 
     def process(self, ctx):
         votes = ctx.get("votes", [])
-        regime = next((v for v in votes if v.get("agent") == "regime"), {})
-        weights = regime.get("hints", {})
+        by_agent = {v.get("agent"): v for v in votes if isinstance(v, dict)}
+        regime = by_agent.get("regime", {})
+        hints = regime.get("hints", {})
         anomaly = any(bool(v.get("anomaly")) for v in votes)
+
         num = den = 0.0
-        for v in votes:
-            w = weights.get(v.get("agent", ""), 1.0)
-            num += w * _VAL.get(v.get("direction", "neutral"), 0.0) * float(v.get("strength", 0.0))
-            den += w
+        families = {}
+        for fam, members in FAMILIES.items():
+            fnum = fden = 0.0
+            for m in members:
+                v = by_agent.get(m)
+                if not v:
+                    continue
+                w = float(hints.get(m, 1.0))          # regime-adjusted weight
+                fnum += w * _VAL.get(v.get("direction", "neutral"), 0.0) * float(v.get("strength", 0.0))
+                fden += w
+            if fden <= 0:                              # no member voted this cycle
+                continue
+            fam_score = fnum / fden                    # in [-1, 1]
+            fam_weight = float(hints.get(fam, 1.0))
+            families[fam] = round(fam_score, 3)
+            num += fam_weight * fam_score
+            den += fam_weight
+
         score = num / den if den > 0 else 0.0
         confidence = min(1.0, abs(score))
         if anomaly:
@@ -42,7 +74,8 @@ class SignalAggregatorAgent(BaseAgent):
         out = {"agent": "aggregator", "symbol": ctx["symbol"], "direction": d,
                "confidence": round(confidence, 3), "score": round(score, 3),
                "anomaly": anomaly, "regime": regime.get("regime", "unknown"),
-               "n_votes": len(votes)}
+               "families": families,
+               "n_votes": len([a for a in by_agent if a not in MODIFIERS])}
         self.by_symbol[ctx["symbol"]] = out
         ctx["signal"] = out  # consumed by the risk manager agent
         return out

@@ -3,6 +3,8 @@
 Tracks cash, signed positions, realized/unrealized PnL, trade ledger
 and the equity curve.
 """
+from datetime import datetime, timezone
+
 from ..base_agent import BaseAgent
 
 
@@ -19,6 +21,25 @@ class PortfolioAgent(BaseAgent):
         self.trades = []
         self.equity_curve = []
         self.last_price = {}
+        self.peak_equity = float(config.initial_capital)
+        self.breaker_tripped = False   # drawdown circuit breaker latch
+
+    @property
+    def breaker_active(self):
+        """True while the drawdown circuit breaker blocks new orders.
+
+        Trips when equity falls config.max_drawdown_pct below its peak;
+        releases only after equity recovers half of that drawdown
+        (hysteresis, so one bad tick cannot re-arm trading).
+        """
+        max_dd = float(getattr(self.config, "max_drawdown_pct", 0.10))
+        eq = self.equity_value()
+        dd = eq / self.peak_equity - 1.0 if self.peak_equity > 0 else 0.0
+        if not self.breaker_tripped and dd <= -max_dd:
+            self.breaker_tripped = True
+        elif self.breaker_tripped and dd >= -max_dd / 2.0:
+            self.breaker_tripped = False
+        return self.breaker_tripped
 
     def apply_fill(self, fill):
         sym, side = fill["symbol"], fill["side"]
@@ -60,6 +81,8 @@ class PortfolioAgent(BaseAgent):
         sym = ctx["symbol"]
         self.last_price[sym] = float(ctx["bars"]["close"].iloc[-1])
         eq = self.equity_value()
+        if eq > self.peak_equity:
+            self.peak_equity = eq
         self.equity_curve.append({"t": ctx.get("time"), "equity": round(eq, 2)})
         if len(self.equity_curve) > 3000:
             self.equity_curve = self.equity_curve[-2000:]
