@@ -2,6 +2,11 @@
 
 Tracks cash, signed positions, realized/unrealized PnL, trade ledger
 and the equity curve.
+
+v1.2: positions carry a stop_price anchored at entry (fill price ± the
+risk manager's 2-sigma stop_dist). Without an enforced exit the per-trade
+risk budget was a sizing fiction: nothing stopped a position from losing
+5 sigma after being sized as if 2 sigma were the worst case.
 """
 from datetime import datetime, timezone
 
@@ -50,12 +55,20 @@ class PortfolioAgent(BaseAgent):
         if pos["qty"] * signed < 0:  # reducing / closing
             closed = min(abs(signed), abs(pos["qty"]))
             realized = (price - pos["avg"]) * closed * (1 if pos["qty"] > 0 else -1)
+        stop_dist = float(fill.get("stop_dist") or 0.0)
         new_qty = pos["qty"] + signed
         if pos["qty"] == 0 or pos["qty"] * signed > 0:  # opening / adding
             total = abs(pos["qty"]) + abs(signed)
             pos["avg"] = (pos["avg"] * abs(pos["qty"]) + price * abs(signed)) / total if total else price
+            # re-anchor the stop when exposure grows in the same direction
+            if stop_dist > 0:
+                pos["stop_price"] = price * (1 - stop_dist) if signed > 0 else price * (1 + stop_dist)
         elif new_qty != 0 and (new_qty > 0) != (pos["qty"] > 0):  # flipped side
             pos["avg"] = price
+            if stop_dist > 0:
+                pos["stop_price"] = price * (1 - stop_dist) if new_qty > 0 else price * (1 + stop_dist)
+            else:
+                pos.pop("stop_price", None)
         if abs(new_qty) < 1e-12:
             self.positions.pop(sym, None)
         else:
@@ -98,6 +111,7 @@ class PortfolioAgent(BaseAgent):
             lp = self.last_price.get(s, p["avg"])
             out.append({"symbol": s, "qty": round(p["qty"], 6),
                         "avg_price": round(p["avg"], 6),
+                        "stop_price": round(p["stop_price"], 6) if p.get("stop_price") else None,
                         "market_value": round(p["qty"] * lp, 2),
                         "unrealized_pnl": round(p["qty"] * (lp - p["avg"]), 2)})
         return out

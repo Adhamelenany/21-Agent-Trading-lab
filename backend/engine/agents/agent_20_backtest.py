@@ -8,6 +8,9 @@ execution) runs on every historical bar, with execution at next-bar open.
 
 Also reports the buy-and-hold baseline over the same window: the simplest
 strategy any active system must beat after costs.
+
+v1.2: metrics annualize with the configured bar frequency (bars_per_year)
+instead of the old hardcoded sqrt(252).
 """
 import numpy as np
 
@@ -56,12 +59,13 @@ class BacktestAgent(BaseAgent):
                 directions[d] += 1
 
         equity = [p["equity"] for p in pf.equity_curve]
-        metrics = compute_metrics(equity, pf.trades)
+        bpy = float(getattr(self.config, "bars_per_year", 98280.0))
+        metrics = compute_metrics(equity, pf.trades, bpy)
 
         # Buy-and-hold baseline over the exact same trading window.
         bh_equity = list(self.config.initial_capital * np.asarray(
             df["close"].iloc[warmup - 1:], dtype=float) / float(df["close"].iloc[warmup - 1]))
-        bh_metrics = compute_metrics(bh_equity, [])
+        bh_metrics = compute_metrics(bh_equity, [], bpy)
 
         out = {"agent": "backtest", "symbol": ctx["symbol"],
                "bars": int(len(df)), "warmup": int(warmup),

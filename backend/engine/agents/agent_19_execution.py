@@ -5,6 +5,17 @@ then updates the portfolio agent (v1.1). Filling at the same close that
 produced the signal was lookahead-biased: in reality you cannot trade the
 close you just measured. The signal (risk-manager order) is queued at this
 bar's close and executed at the open of the following bar.
+
+v1.2: costs come from the symbol's asset class (crypto/equity/fx) via
+config.cost_for instead of one global pair, and the risk manager's
+stop_dist travels with the fill so the portfolio can anchor a stop_price.
+
+Orders are reconciled at fill time (v1.2): close orders are re-derived
+from the CURRENT position (skip if flat, clamp to its size, side from its
+sign) and target orders recompute delta = target - current. Queued orders
+are stale by one fill by construction (the risk manager runs before the
+same cycle's fill), so filling them blindly once turned a stale stop-close
+into an unintended doubled position on the wrong side.
 """
 from ..base_agent import BaseAgent
 
@@ -13,7 +24,7 @@ class ExecutionAgent(BaseAgent):
     id = "execution"
     name = "Order Execution"
     role = "executive"
-    description = "Next-bar-open fills with slippage + commission; updates the portfolio."
+    description = "Next-bar-open fills, reconciled; asset-class costs; stops."
 
     def __init__(self, bus, config):
         super().__init__(bus, config)
@@ -21,38 +32,66 @@ class ExecutionAgent(BaseAgent):
 
     def process(self, ctx):
         sym = ctx["symbol"]
+        pf = ctx["agents"]["portfolio"]
         result = {"agent": "execution"}
 
-        # 1) Fill the order queued on the previous bar, at THIS bar's open.
+        # 1) Fill the order queued on the previous bar, at THIS bar's open,
+        #    reconciled against the CURRENT position (it may be stale by one
+        #    fill - see the risk manager's target-order note).
         order = self.pending.pop(sym, None)
         if order:
-            qty = float(order["qty"])
             price = float(ctx["bars"]["open"].iloc[-1])
-            slip = price * self.config.slippage_bps / 10000.0
-            fill = price + slip if order["side"] == "buy" else price - slip
-            commission = fill * qty * self.config.commission_bps / 10000.0
-            rec = {"symbol": order["symbol"], "side": order["side"], "qty": qty,
-                   "price": fill, "commission": commission, "time": ctx.get("time")}
-            ctx["agents"]["portfolio"].apply_fill(rec)
-            result.update({"filled": True, "symbol": order["symbol"],
-                           "side": order["side"], "qty": round(qty, 6),
-                           "fill_price": round(fill, 6),
-                           "commission": round(commission, 4),
-                           "fill_bar": "next_open"})
+            cur = float(pf.positions.get(sym, {}).get("qty", 0.0))
+            kind = order.get("kind", "target")
+            if kind == "close":
+                if abs(cur) < 1e-12:
+                    result.update({"filled": False,
+                                   "reason": "stale close order skipped - position already flat"})
+                    order = None
+                else:
+                    side = "sell" if cur > 0 else "buy"
+                    qty = abs(cur)
+                    stop_dist = None
+            else:
+                # target order: signed desired position -> delta vs current
+                delta = float(order["qty"]) - cur
+                if abs(delta) * price < pf.equity * 0.005:
+                    result.update({"filled": False,
+                                   "reason": "stale target order skipped - position already at target"})
+                    order = None
+                else:
+                    side = "buy" if delta > 0 else "sell"
+                    qty = abs(delta)
+                    stop_dist = order.get("stop_dist")
+            if order:
+                commission_bps, slippage_bps = self.config.cost_for(sym)
+                slip = price * slippage_bps / 10000.0
+                fill = price + slip if side == "buy" else price - slip
+                commission = fill * qty * commission_bps / 10000.0
+                rec = {"symbol": order["symbol"], "side": side, "qty": qty,
+                       "price": fill, "commission": commission, "time": ctx.get("time"),
+                       "stop_dist": stop_dist}
+                pf.apply_fill(rec)
+                result.update({"filled": True, "symbol": order["symbol"],
+                               "side": side, "qty": round(qty, 6),
+                               "fill_price": round(fill, 6),
+                               "commission": round(commission, 4),
+                               "commission_bps": commission_bps,
+                               "slippage_bps": slippage_bps,
+                               "order_kind": kind,
+                               "fill_bar": "next_open"})
         else:
             result.update({"filled": False, "reason": "no pending order"})
 
         # 2) Queue (do not fill) the fresh order produced at this bar's close.
-        #    If one is already pending for this symbol, keep it: the risk
-        #    manager ran on stale positions this cycle and would double-issue.
+        #    The newest order always wins: it reflects the freshest position
+        #    state, and fill-time reconciliation makes any staleness harmless.
         res = ctx.get("order_result") or {}
         new_order = res.get("order")
-        if sym in self.pending:
-            result["queued"] = "pending order kept (skip duplicate)"
-        elif new_order:
+        if new_order:
             self.pending[sym] = new_order
             result["queued"] = True
-            result["queued_side"] = new_order["side"]
+            result["queued_side"] = new_order.get("side")
         else:
             result["queued"] = False
         return result

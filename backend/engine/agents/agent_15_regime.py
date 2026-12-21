@@ -2,7 +2,14 @@
 
 Classifies the market regime (trending up/down, ranging, high
 volatility) from volatility percentile and SMA50 slope, and provides
-per-agent voting weights to the aggregator.
+voting weights to the aggregator.
+
+v1.2: hints now include FAMILY-level keys (momentum_family,
+reversion_family, flow_family). The old hints only carried agent-level
+keys, but the aggregator looks up family names - the family weights were
+silently always 1.0, so regime never actually re-weighted families. The
+dead "anomaly" hint is gone (anomaly is a confidence modifier, not a
+weight).
 """
 from ..base_agent import BaseAgent
 
@@ -17,17 +24,25 @@ class RegimeAgent(BaseAgent):
         f = ctx["features"]
         if f["vol_pct"] > 0.85:
             regime = "high_volatility"
-            hints = {"trend": 0.8, "momentum": 0.8, "mean_reversion": 1.0,
-                     "volatility": 1.2, "anomaly": 1.5}
+            hints = {"momentum_family": 0.8, "reversion_family": 1.1,
+                     "flow_family": 1.2,
+                     "trend": 0.8, "momentum": 0.8, "mean_reversion": 1.0,
+                     "volatility": 1.2}
         elif f["sma50_slope"] > 0.0008:
             regime = "trending_up"
-            hints = {"trend": 1.4, "momentum": 1.3, "mean_reversion": 0.5}
+            hints = {"momentum_family": 1.4, "reversion_family": 0.5,
+                     "flow_family": 1.0,
+                     "trend": 1.4, "momentum": 1.3, "mean_reversion": 0.5}
         elif f["sma50_slope"] < -0.0008:
             regime = "trending_down"
-            hints = {"trend": 1.4, "momentum": 1.3, "mean_reversion": 0.5}
+            hints = {"momentum_family": 1.4, "reversion_family": 0.5,
+                     "flow_family": 1.0,
+                     "trend": 1.4, "momentum": 1.3, "mean_reversion": 0.5}
         else:
             regime = "ranging"
-            hints = {"trend": 0.7, "momentum": 0.8, "mean_reversion": 1.4,
+            hints = {"momentum_family": 0.7, "reversion_family": 1.4,
+                     "flow_family": 1.2,
+                     "trend": 0.7, "momentum": 0.8, "mean_reversion": 1.4,
                      "volatility": 1.2}
         return {"agent": "regime", "direction": "neutral", "strength": 0.0,
                 "regime": regime, "hints": hints,
