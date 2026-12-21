@@ -1,4 +1,10 @@
-"""Wires all 21 agents into a running Engine instance."""
+"""Wires all 21 agents into a running Engine instance.
+
+v1.3: build_agents() is a standalone factory so the backtester can build
+a FULLY isolated 21-agent set (its own portfolio, execution queue,
+aggregator, memories) - the replay shares nothing with the live engine
+(R2 / P2 #2), and the engine lock is no longer needed for backtests.
+"""
 from .bus import EventBus
 from .config import EngineConfig
 from .engine import Engine
@@ -33,13 +39,20 @@ AGENT_CLASSES = [
 ]
 
 
-def build_engine(config=None):
-    """Create the Engine with exactly 21 registered agents."""
-    config = config or EngineConfig.load()
-    bus = EventBus()
+def build_agents(bus=None, config=None):
+    """Create the 21 agents dict (fresh state) on the given bus/config."""
+    bus = bus or EventBus()
     agents = {}
     for cls in AGENT_CLASSES:
         agents[cls.id] = cls(bus, config)
     if len(agents) != 21:
         raise RuntimeError(f"expected 21 agents, got {len(agents)}")
+    return agents
+
+
+def build_engine(config=None):
+    """Create the Engine with exactly 21 registered agents."""
+    config = config or EngineConfig.load()
+    bus = EventBus()
+    agents = build_agents(bus, config)
     return Engine(config, bus, agents)

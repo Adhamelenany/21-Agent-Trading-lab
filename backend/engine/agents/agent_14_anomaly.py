@@ -11,6 +11,7 @@ class AnomalyAgent(BaseAgent):
     name = "Anomaly Detection"
     role = "analytical"
     description = "Statistical anomaly detection on returns; dampens confidence."
+    hypothesis = "Bars whose return exceeds 3.5 rolling-vol sigmas are data-quality/liquidity events, not tradeable edges - signals formed on them should be trusted half as much."
 
     def process(self, ctx):
         f = ctx["features"]

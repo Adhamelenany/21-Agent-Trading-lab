@@ -2,7 +2,7 @@
 
 مختبر تداول كمي متكامل يعمل بـ **21 وكيل ذكي (Agent)**، لكل واحد وظيفة تحليلية أو تنفيذية، بلغة **Python** للمحرك و **JavaScript/Next.js** للوحة التحكم.
 
-A full quantitative-trading lab powered by **21 agents** (each with its own analytical or executive function): a **Python** engine + a **Next.js** dashboard.
+A full quantitative-trading lab powered by **21 agents** (each with its own analytical or executive function): a **Python** engine + a **Next.js dashboard**.
 
 > ⚠️ **للتعليم والبحث فقط — ليس نظام تداول حقيقي ولا نصيحة استثمارية** | **Education & research only — NOT a live-trading system and not investment advice.**
 >
@@ -10,47 +10,62 @@ A full quantitative-trading lab powered by **21 agents** (each with its own anal
 >
 > Run with paper money only. After the adversarial v1.2 review we state plainly: the 9 analysts all read the **same price series** (after family aggregation the true signal sources ≈ 2 correlated signals, not 21 independent ones), the free yfinance window is for exploration, not statistical validation, and every displayed metric is annualized on the configured bar frequency (`bar_minutes`).
 
+## ما الجديد في v1.3 | What's new in v1.3
+
+مراجعة تشغيلية ثالثة — R1..R6 + قائمة P2 كاملة، مع **44 اختباراً** (كانت 28):
+
+1. **مزامنة مسارات توليد الشموع الأربعة (R1)**: التاريخ الابتدائي للمحاكي وخطوة `step()` الحية كانت **مولّدين مختلفين** (فوائل عشوائية وحجم lognormal مقابل فوائل ثابتة 0.1%) — أي إحصاء معايَر على الـ bootstrap كان ينحرف فور بدء البارات الحية. الآن مسار توليد واحد (`_next_row`) يبني الاثنين، مع اختبار انحدار سريع يتحقق من تطابق schema/dtypes/الفوائل والحتمية عبر إعادة التشغيل.
+2. **إخلاء قفل المحرك من الـ backtest (R2)**: الـ replay كان يمسك `engine._lock` دقائق فيجمّد كل شيء. الآن يبني **طقم 21 وكيل معزولاً بالكامل** (`build_agents`) ولا يمس القفل أصلاً — قفل منفصل يمنع تشغيل اختبارين معاً فقط، والدورات الحية تستمر أثناء الاختبار. اختبار جديد يثبت عدم المساس بالنقد/المراكز/السجل/الإشارات الحية.
+3. **حارس الشمعة الجديدة (R3)**: المحرك كان يعمل كل 1.5 ثانية حتى في الوضع الحقيقي حيث تصل الشمعة الجديدة كل دقيقة — نفس الشمعة كانت تولّد إشارات وأوامر مكررة. الآن الـ orchestrator يقارن طابع آخر شمعة مع آخر شمعة معالَجة لكل رمز ويكبت الدورة إلا عند شمعة جديدة. **شمعة واحدة ← دورة واحدة ← إشارة واحدة**.
+4. **أفق الوقف + فترة احتفاظ دنيا (R4)**: الوقف كان 2σ لشمعة واحدة — يُضرب حتماً في الاحتفاظ المتعدد الشموع. الآن `stop_dist = max(2σ×√H, ATR%×المضاعف)` مع `H = stop_horizon_bars` (30 افتراضياً)، والتحجيم يتبعه تلقائياً. وتضيف `min_holding_bars` (10) حق النقض على الانقلابات الإجماعية لمرحلة شابة — الوقف والقاطع يعملان فوراً دائماً.
+5. **إعادة تسليح جرس العطل (R5)**: حلقة الجدولة كانت تموت صامتة عند أي استثناء خارج `BaseAgent.run` — الجرس يرن مرة والمحرك ميت. الآن `run.py` يلتقط الخطأ ويرنّ `note_fault()` ويكمل، وال latch يُمسح بأول دورة ناجحة، والمراقب يعيد إصدار الإنذار في كل snapshot ما دام نشطاً + إنذار توقف (stall) عند انعدام الدورات > 5×الفاصل.
+6. **سهم واحد لكل دورة (R6)**: الإشارة الآن مختومة بـ `bar_ts` الشمعة التي ولدتها، ولوحة الأسعار ترسم سهمها **مثبتاً على تلك الشمعة** — لا تكرار مهما تكرر الاستطلاع، ولا سهم للحالة المحايدة.
+7. **أخبار حقيقية لوكيل Sentiment (P2 #4)**: تغذية RSS حقيقية (Yahoo Finance، مكتبة قياسية فقط، كاش 5 دقائق) + معجم مالي للتحليل، مع fallback سعري صريح التسمية عند غياب الأخبار — لم يعد وكيل "الشعور" يتنكر في حركة السعر.
+8. **استقلالية الوكلاء + ذاكرة بحثية (P2 #3)**: كل محلل الآن يعلن **فرضيته القابلة للتكذيب** (`hypothesis`) ويحتفظ بـ **ذاكرة خاصة** (`memory`): أصواته لكل رمز، وعند كل إغلاق صفقة كاملة يصدر الـ portfolio حدث `trade.closed` على الـ bus فيقيّم كل وكيل صوته الأخير بنفسه — لا حالة مشتركة.
+9. **التحقق العميق (P2 #5)**: الـ backtest الآن يشغّل **Out-of-Sample** (تقسيم 70/30 بمقارنة IS/OOS)، **Walk-Forward** (4 طيات منفصلة بلا حمل حالة)، و**Monte Carlo** (bootstrap كتلي — نطاق p5..p95 لرأس المال النهائي واحتمال الخسارة) — إضافة إلى مقارنة buy-and-hold.
+10. **مقاييس الصفقات المكتملة صافيةً من التكاليف (P2 #6)**: Win Rate وProfit Factor كانا يُحسبان على الملء الفردي (تكرار الخروج الجزئي وتجاهل عمولة الدخول). الآن كل إغلاق كامل يولّد **round trip** (عمولة حياة المركز كاملة، PnL صافٍ، مدة الاحتفاظ) والمقاييس تُبنى عليه + **ملخص محفظة متعدد الأصول** للـ backtest.
+11. **السماح بتقليل المراكز عند حد التعرض (P2 #5-fix)**: سقف التعرض الإجمالي كان يرفض **أي** أمر — بما فيه الإغلاق/الانقلاب المقلّل للمخاطر فيحبس التعرض عند السقف. الآن الأوامر المقلّلة تمر دائماً، والسقف يعاقب الإضافة فقط.
+12. **سجل التجارب (P2 #8)**: كل backtest مكتمل يُوثَّق تلقائياً في `state/research.json` (فرضية، اختبار، نتيجة، قرار **accepted/rejected** مع السبب) ويُعرض عبر `GET /api/research` وفي الـ snapshot — الأساس الموثق لقبول أي فكرة أو رفضها.
+
+> تفاصيل مراجعتي v1.2 وv1.1 أدناه | v1.2 and v1.1 notes below.
+
 ## ما الجديد في v1.2 | What's new in v1.2
 
-مراجعة نقدية وعكسية ثانية (فحص الكود سطراً بسطر) — عشرة إصلاحات، بعضها أخطاء حقيقية اكتُشفت بالتتبع:
-
 1. **تصحيح التعويض السنوي للمقاييس (annualization)**: كان Sharpe يُحسب بـ `sqrt(252)` على عوائد شموع 1 دقيقة — رقم خاطئ بعامل ~19.75×. الآن يُعوّض حسب تردد الشموع (`bar_minutes` → `bars_per_year`)، ويُعرض `sharpe_per_bar` معه، و`volatility_pct` صارت سنوية فعلاً.
-2. **وقف خسارة مُنفَّذ فعلاً**: سابقاً كان تحجيم المخاطرة يَعِد بخسارة 2σ كحد أقصى دون أي أمر خروج — وعدٌ لا أحد يفي به. الآن كل أمر دخول يحمل `stop_dist`، المحفظة ترسّخ `stop_price` عند الملء، ومدير المخاطر يُصدر إغلاقاً كاملاً عند كسره.
-3. **قاطع التراجع يُسوّي المراكز**: كان يمنع الأوامر الجديدة فقط بينما المراكز القديمة تستمر في النزيف، وحالته غير محفوظة (إعادة التشغيل كانت تُعيد تسليحه أثناء الخسارة). الآن يُصدر أوامر تصفية و`breaker_tripped` يُحفظ في state.json.
-4. **الأوامر أهداف لا دلتا + إعادة تسوية وقت الملء**: خلل حقيقي اكتُشف بتتبع السجل — أمر close عتيق لدورة واحدة كان يقلب المركز ويفتح موقفاً مضاعفاً في الاتجاه الخطأ. الآن أوامر الإغلاق تُشتق من الموقع الحالي عند الملء، وأوامر الدخول أهداف موقّعة يُعاد حساب delta ضد الموقع الفعلي.
-5. **مفاتيح regime عائليّة فعلاً**: hints كانت تحمل أسماء Agents بينما المجمّع يقرأ أسماء العائلات — أوزان العائلات كانت 1.0 صامتة دائماً. أُضيفت مفاتيح العائلات وحُذف hint الشذوذ الميت.
-6. **محاكي بأذرع سمينة + تجمّع تذبذب**: GBM الغاوسي كان يجعل وكيل الشذوذ (|z|>3.5) ونظام high_volatility كوداً ميتاً لا يُفعّل أبداً. الآن ابتكارات Student-t(6) + GARCH(1,1) — وكلا المسارين محتبسان بالاختبارات.
-7. **تكاليف لكل فئة أصول**: عمولة/انزلاق عالمي واحد كان خاطئاً ثلاث مرات (BTC ~10bps، أسهم ~1bp، فوركس 0). الآن `symbol_class` + `class_costs` في config.
-8. **الـ Backtest يعمل كخلفية + واجهة كاملة**: كان endpoint متزامناً يجمّد الخادم دقائق، والواجهة لم تكن تستطيع الوصول إليه أصلاً (`runBacktest` معرّفة وغير مستخدمة). الآن `POST /api/backtest` يبدأ خيطاً خلفياً و`GET /api/backtest/status` للنتيجة، ولوحة Backtest تعرض الاستراتيجية مقابل buy-and-hold.
-9. **حظر تبديل المصدر مع مراكز مفتوحة**: كان زر واحد يخلط ملء محاكى بأسعار حقيقية فيفسد المحفظة — الآن 409 مع رسالة واضحة، والواجهة تعرض أخطاء الـ API.
-10. **بيانات حقيقية أطول + اختبارات**: نافذة `real` صارت 5 أيام من شموع الدقيقة (كانت يوماً واحداً ≈ 6.7 ساعة تداول)، والمجموعة الآن **28 اختباراً** شاملة إعادة التسوية، الوقف، حفظ القاطع، التكاليف، والتعويض السنوي.
-
-> تفاصيل مراجعة v1.1 أدناه | v1.1 notes below.
+2. **وقف خسارة مُنفّذ فعلاً**: كل أمر دخول يحمل `stop_dist`، المحفظة ترسّخ `stop_price` عند الملء، ومدير المخاطر يُصدر إغلاقاً كاملاً عند كسره.
+3. **قاطع التراجع يُسوّي المراكز**: يُصدر أوامر تصفية و`breaker_tripped` يُحفظ في state.json.
+4. **الأوامر أهداف لا دلتا + إعادة تسوية وقت الملء**: أوامر الإغلاق تُشتق من الموقع الحالي عند الملء، وأوامر الدخول أهداف موقّعة يُعاد حساب delta ضد الموقع الفعلي.
+5. **مفاتيح regime عائليّة فعلاً**: أوزان العائلات في المجمّع أصبحت مربوطة فعلاً.
+6. **محاكي بأذرع سمينة + تجمّع تذبذب**: ابتكارات Student-t(6) + GARCH(1,1) — مسارا الشذوذ والـ high_volatility صارا محتبسين بالاختبارات.
+7. **تكاليف لكل فئة أصول**: `symbol_class` + `class_costs` في config.
+8. **الـ Backtest يعمل كخلفية + واجهة كاملة**: `POST /api/backtest` يبدأ خيطاً خلفياً و`GET /api/backtest/status` للنتيجة.
+9. **حظر تبديل المصدر مع مراكز مفتوحة**: 409 مع رسالة واضحة.
+10. **بيانات حقيقية أطول + اختبارات**: نافذة `real` 5 أيام من شموع الدقيقة.
 
 ## ما الجديد في v1.1 | What's new in v1.1
 
-نتيجة مراجعة نقدية صارمة للكود، أُصلحت التسعة نقاط التالية (مع 20 اختبار وحدة/عكسي جديد في `backend/tests/`):
-
-1. **الاختبار العكسي (falsification test)**: المحرك الآن يُختبر على مشيئة عشوائية — لا يجوز أن يبدو رابحاً على ضوضاء، ويجب أن يصدر إشارات اتجاهية أكثر على سلسلة اتجاهية منها على عشوائية (`test_random_walk_does_not_print_money`).
-2. **الباك-تست يمرر نفس الـ pipeline الحي** شمعةً بشمعة (كان يختبر استراتيجية موازية مختلفة)، مع **مقارنة buy-and-hold** إلزامية لكل نتيجة.
-3. **تجميع الأصوات في عائلات إشارة**: الأصوات المرتبطة (trend/momentum/sentiment…) تُحتسب مرة واحدة كعائلة، و regime/anomaly أصبحا مُعدِّلين لا مصوّتين — أُصلح خلل تخفيف الناتج في المقام.
-4. **التنفيذ عند open الشمعة التالية** عبر طابور أوامر، لا عند close الشمعة التي أنتجت الإشارة (كان انحياز lookahead).
-5. **إدارة مخاطر حقيقية**: تفعيل `risk_per_trade` (تحجيم بمسافة 2σ)، سقف تعرض إجمالي عبر كل الرموز `gross_exposure_cap`، وقاطع تراجع تلقائي `max_drawdown_pct` (10%) بحالة رجوع (hysteresis).
-6. **حفظ الحالة (persistence)** إلى JSON + قفل تزامن `threading.Lock` حول كل نقاط دخول المحرك + API key اختياري (`api_key` في config، حماية نقاط POST عبر `X-API-Key`).
-7. **بذرة المحاكي حتمية فعلاً**: `zlib.crc32(symbol)` بدل `hash()` المعشوَن لكل عملية تشغيل.
-8. **إصلاح RSI الحقيقي**: سلسلة صاعدة بحتة كانت تُعيد 50 بدل 100 (NaN مُقنّع بـ `fillna`) — اكتشفه اختبار الوحدة الجديد.
-9. **20 اختباراً** للمؤشرات، وعقد المجمّع، وحواجز المخاطر، والتنفيذ المؤجل، والحفظ/الاستعادة.
+1. **الاختبار العكسي (falsification test)**: لا يجوز أن يبدو المحرك رابحاً على ضوضاء، ويجب أن يصدر إشارات اتجاهية أكثر على سلسلة اتجاهية منها على عشوائية.
+2. **الباك-تست يمرر نفس الـ pipeline الحي** شمعةً بشمعة، مع مقارنة buy-and-hold إلزامية.
+3. **تجميع الأصوات في عائلات إشارة** + regime/anomaly مُعدّلان لا مصوّتان.
+4. **التنفيذ عند open الشمعة التالية** عبر طابور أوامر.
+5. **إدارة مخاطر حقيقية**: تحجيم، سقف تعرض إجمالي، قاطع تراجع بحالة رجوع.
+6. **حفظ الحالة + قفل تزامن + API key اختياري**.
+7. **بذرة المحاكي حتمية فعلاً** (`zlib.crc32`).
+8. **إصلاح RSI الحقيقي**.
+9. **20 اختباراً** للمؤشرات وعقود المحرك.
 
 ---
 
 ## المميزات | Features
 
-- محرك بايثون بـ 21 Agent: تحليل فني، تذبذب، حجم، أنماط شموع، ارتداد للمتوسط، شعور، كشف شذوذ، كشف نظام السوق، تجميع إشارات، إدارة مخاطر، محفظة، تنفيذ، اختبار تاريخي، وتقارير.
-- مصدران للبيانات: **محاكي أسعار بأذرع سمينة (Student-t) وتجمّع تذبذب GARCH** يعمل دون إنترنت، و **بيانات حقيقية** عبر `yfinance` (زر تبديل في اللوحة، يُرفض إذا كانت هناك مراكز مفتوحة).
-- لوحة تحكم Next.js: شارت الأسعار، جدول الـ 21 Agent، إشارات التداول، المحفظة و PnL، منحنى رأس المال، **ولوحة Backtest (استراتيجية مقابل buy-and-hold)**.
-- اختبار تاريخي (Backtest) غير معطل للخادم + مقاييس أداء معلقة على تردد الشموع: Sharpe, Sortino, Max Drawdown, Win Rate, Profit Factor.
-- وقف خسارة مُنفَّذ + قاطع تراجع يُسوّي المراكز + تكاليف لكل فئة أصول.
-- REST API كامل عبر FastAPI (توثيق تفاعلي على `/docs`).
+- محرك بايثون بـ 21 Agent: تحليل فني، تذبذب، حجم، أنماط شموع، ارتداد للمتوسط، **شعور من أخبار حقيقية**، كشف شذوذ، كشف نظام السوق، تجميع إشارات، إدارة مخاطر، محفظة، تنفيذ، اختبار تاريخي، وتقارير — وكل وكيل يعلن **فرضيته** ويحتفظ **بذاكرة بحثية خاصة** تُقيّم على نتائج صفقاته.
+- **المحرك يعمل عند شمعة جديدة فقط** (حارس الشمعة الجديدة)، لا كل 1.5 ثانية — لا إشارات أو أوامر مكررة.
+- مصادر بيانات متنوعة: محاكي **Student-t + GARCH** بمسار توليد واحد موحّد، أسعار حقيقية عبر `yfinance`، و**عناوين أخبار RSS** لوكيل الشعور.
+- اختبار تاريخي **معزول تماماً عن المحرك الحي** بأنماط: replay + **Out-of-Sample + Walk-Forward + Monte Carlo**، مع ملخص محفظة متعدد الأصول، وسجل تجارب يقبل/يرفض تلقائياً.
+- وقف خسارة بأفق زمني (`σ×√H` أو ATR) + فترة احتفاظ دنيا + قاطع تراجع يُسوّي المراكز + تكاليف لكل فئة أصول + سماح دائم بتقليل المراكز عند حد التعرض.
+- مقاييس على **الصفقات المكتملة صافيةً من كل العمولات** + تعويض سنوي مضبوط على تردد الشموع.
+- جرس عطل يعيد تسليح نفسه (الإنذار النشط + إنذار التوقف + تاريخ الأعطال في `alarms`).
+- REST API كامل عبر FastAPI (توثيق تفاعلي على `/docs`) + لوحة Next.js.
 
 ## البدء السريع | Quickstart
 
@@ -62,6 +77,8 @@ pip install -r ../requirements.txt
 python run.py
 # API: http://localhost:8000  — Swagger: http://localhost:8000/docs
 ```
+
+> لبداية نظيفة تماماً (محفظة صفرية): احذف `backend/state/state.json` و`backend/state/research.json` قبل التشغيل.
 
 ### 2) لوحة التحكم (Next.js)
 
@@ -76,16 +93,17 @@ npm run dev
 
 - من اللوحة: أزرار `simulator` / `real` أعلى الصفحة.
 - من الملف: عدّل `config/config.json` → `"source": "simulator" | "real"`.
-- وضع `real` يحتاج تثبيت `yfinance` (موجود في requirements كحزمة اختيارية) واتصالاً بالإنترنت.
+- وضع `real` يحتاج تثبيت `yfinance` واتصالاً بالإنترنت.
+- الأخبار تعمل في الوضعين (`news_enabled` في config)، وعند غيابها يعود وكيل الشعور لوكيل السعر الصريح.
 
 ## الـ 21 Agent | The 21 Agents
 
 | # | Agent | الدور | الوظيفة |
 |---|-------|------|---------|
-| 01 | Master Orchestrator | Orchestration | تنسيق دورة التحليل→التنفيذ الكاملة لكل رمز |
+| 01 | Master Orchestrator | Orchestration | تنسيق دورة التحليل→التنفيذ لكل رمز **عند شمعة جديدة فقط** |
 | 02 | Scheduler | Orchestration | إطلاق دورة كاملة كل فاصل زمني محدد |
-| 03 | Health Monitor | Orchestration | مراقبة صحة وسرعة وأخطاء كل الـ Agents |
-| 04 | Data Feed | Executive | جلب/توليد بيانات OHLCV (محاكي أو حقيقي) |
+| 03 | Health Monitor | Orchestration | مراقبة الصحة والأخطاء + **جرس العطل والإنذارات** |
+| 04 | Data Feed | Executive | بيانات OHLCV (محاكي/حقيقي) + **عناوين الأخبار** + طابع `bar_ts` |
 | 05 | Data Quality | Analytical | فحص وتنظيف البيانات (NaN، فجوات، أسعار خاطئة) |
 | 06 | Feature Engineer | Analytical | بناء متجه المؤشرات (MA/RSI/MACD/ATR/ADX/...) |
 | 07 | Trend Analyst | Analytical | اتجاه السوق عبر تقاطع SMA + قوة ADX |
@@ -94,28 +112,31 @@ npm run dev
 | 10 | Volume Analyst | Analytical | تأكيد الحركة عبر OBV و VWAP |
 | 11 | Pattern Analyst | Analytical | أنماط الشموع (Engulfing/Hammer) وكسر المستويات |
 | 12 | Mean Reversion | Analytical | ارتداد السعر عند انحراف Z-Score متطرف |
-| 13 | Sentiment Analyst | Analytical | شعور السوق (وكيل أخبار جاهز للربط بـ API) |
+| 13 | Sentiment Analyst | Analytical | **تحليل عناوين الأخبار الفعلية** (معجم مالي) مع fallback سعري صريح |
 | 14 | Anomaly Detection | Analytical | كشف عوائد شاذة إحصائياً وخفض الثقة |
 | 15 | Regime Detection | Analytical | تصنيف نظام السوق وضبط أوزان التصويت |
-| 16 | Signal Aggregator | Analytical | دمج الأصوات التسعة في قرار نهائي + ثقة |
-| 17 | Risk Manager | Executive | تحجيم المراكز، VaR، حد أقصى للتعرض، رفض الصفقات |
-| 18 | Portfolio | Executive | النقد، المراكز، PnL، سجل الصفقات، منحنى رأس المال |
-| 19 | Order Execution | Executive | تنفيذ الأوامر بانزلاق سعري وعمولة |
-| 20 | Backtester | Executive | إعادة تشغيل تاريخية بدون lookahead + مقارنة buy-and-hold |
-| 21 | Reporting | Analytical | Sharpe/Sortino/Drawdown/Win Rate/Profit Factor |
+| 16 | Signal Aggregator | Analytical | دمج الأصوات في قرار نهائي + ثقة |
+| 17 | Risk Manager | Executive | تحجيم بأفق الوقف، فترة احتفاظ دنيا، سقف تعرض (يسمح بالتقليل)، رفض الصفقات |
+| 18 | Portfolio | Executive | النقد، المراكز، PnL، سجل الصفقات، **الصفقات المكتملة (round trips)** |
+| 19 | Order Execution | Executive | تنفيذ الأوامر بانزلاق سعري وعمولة عند open الشمعة التالية |
+| 20 | Backtester | Executive | replay معزول + **OOS / Walk-Forward / Monte Carlo** + توثيق القرار |
+| 21 | Reporting | Analytical | Sharpe/Sortino/Drawdown/Win Rate (مكتملة، صافية)/Profit Factor |
 
-التفاصيل الكاملة في [docs/AGENTS.md](docs/AGENTS.md) والبنية في [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+التفاصيل الكاملة في [docs/AGENTS.md](docs/AGENTS.md)، البنية في [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)، وسجل التجارب في [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md).
 
 ## REST API
 
 | Endpoint | Method | الوظيفة |
 |----------|--------|---------|
-| `/api/state` | GET | الحالة الكاملة (أسعار، إشارات، Agents، محفظة) |
+| `/api/state` | GET | الحالة الكاملة (أسعار، إشارات، Agents، محفظة، **alarms، research، last_bar_ts**) |
 | `/api/cycles/{n}` | POST | تشغيل n دورة يدوياً |
 | `/api/config` | POST | تبديل مصدر البيانات (يُرفض 409 مع مراكز مفتوحة) |
-| `/api/backtest` | POST | بدء اختبار تاريخي كخلفية غير معطلة |
+| `/api/backtest` | POST | بدء اختبار تاريخي كخلفية، مع `{bars, modes}` اختيارية |
 | `/api/backtest/status` | GET | حالة/نتيجة الـ Backtest |
-| `/api/health` | GET | فحص جاهزية المحرك |
+| `/api/research` | GET | **سجل التجارب** (الفرضيات المقبولة/المرفوضة) |
+| `/api/health` | GET | فحص جاهزية المحرك + الإنذارات النشطة |
+
+أنماط الـ backtest المقبولة: `replay`, `out_of_sample`, `walk_forward`, `monte_carlo` (الافتراضي: الأربعة من config).
 
 ## الإعدادات | Configuration
 
@@ -126,38 +147,54 @@ npm run dev
   "source": "simulator",
   "symbols": ["BTC/USD", "AAPL", "EUR/USD"],
   "initial_capital": 100000,
-  "symbol_class": {"BTC/USD": "crypto", "AAPL": "equity", "EUR/USD": "fx"},
-  "class_costs": {
-    "crypto": {"commission_bps": 10.0, "slippage_bps": 4.0},
-    "equity": {"commission_bps": 1.0, "slippage_bps": 2.0},
-    "fx": {"commission_bps": 0.0, "slippage_bps": 0.5}
-  },
   "bar_minutes": 1,
-  "real_period": "5d",
-  "real_interval": "1m",
   "cycle_seconds": 1.5,
-  "max_position_pct": 0.25
+  "max_position_pct": 0.25,
+  "risk_per_trade": 0.01,
+  "gross_exposure_cap": 0.75,
+  "max_drawdown_pct": 0.10,
+  "stop_horizon_bars": 30,
+  "atr_stop_mult": 2.0,
+  "min_holding_bars": 10,
+  "news_enabled": true,
+  "news_refresh_seconds": 300,
+  "research_path": "state/research.json",
+  "backtest_modes": ["replay", "out_of_sample", "walk_forward", "monte_carlo"],
+  "mc_paths": 200,
+  "mc_block": 5,
+  "wf_folds": 4,
+  "persist_path": "state/state.json"
 }
+```
+
+## الاختبارات | Tests
+
+```bash
+# من جذر المستودع، ببدء نظيف (لا state.json):
+rm -f backend/state/state.json backend/state/research.json
+python -m pytest backend/tests/test_engine_suite.py -v   # 44 اختباراً
 ```
 
 ## بنية المشروع | Project structure
 
 ```
-quantitative-engine/
+21-Agent-Trading-lab/
 ├── backend/
-│   ├── run.py               # نقطة التشغيل (مجدول + FastAPI)
-│   ├── api/server.py        # REST API
+│   ├── run.py               # نقطة التشغيل (مجدول بجرس عطل + FastAPI)
+│   ├── api/server.py        # REST API (+ /api/research)
+│   ├── state/               # state.json + research.json (runtime، غير مرفوع)
 │   └── engine/
-│       ├── engine.py        # حلقة الدورات + snapshot + backtest خلفي
-│       ├── pipeline.py      # تجميع الـ 21 Agent
-│       ├── bus.py           # EventBus داخلي
-│       ├── base_agent.py    # الصنف الأساسي لكل Agent
+│       ├── engine.py        # حلقة الدورات + حارس الشمعة + backtest معزول + جرس العطل
+│       ├── pipeline.py      # build_agents() / build_engine()
+│       ├── research.py      # سجل التجارب (قبول/رفض موثق)
+│       ├── bus.py           # EventBus داخلي (incl. trade.closed)
+│       ├── base_agent.py    # فرضية + ذاكرة بحثية لكل Agent
 │       ├── indicators.py    # مؤشرات فنية (pandas)
-│       ├── data/            # محاكي Student-t + GARCH + تغذية yfinance
+│       ├── data/            # محاكي موحد + yfinance + newsfeed RSS
 │       └── agents/          # 21 ملف: agent_01 ... agent_21
-├── frontend/                # لوحة تحكم Next.js + Recharts
+├── frontend/                # لوحة تحكم Next.js + Recharts (سهم لكل شمعة)
 ├── config/config.json       # إعدادات المحرك
-├── docs/                    # AGENTS.md + ARCHITECTURE.md
+├── docs/                    # AGENTS.md + ARCHITECTURE.md + EXPERIMENTS.md
 └── requirements.txt
 ```
 

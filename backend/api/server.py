@@ -10,7 +10,14 @@ it, GET /api/backtest/status polls it) - the old synchronous endpoint held
 the engine lock for minutes and froze every other request. Switching the
 data source is refused while positions are open: mixing simulated fills
 with real market prices turns equity and PnL into nonsense.
+
+v1.3: POST /api/backtest accepts optional {bars, modes} (replay,
+out_of_sample, walk_forward, monte_carlo); GET /api/research exposes the
+experiment ledger (accepted/rejected hypotheses); GET /api/state includes
+alarms and the last-processed bar timestamps.
 """
+from typing import List, Optional
+
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -21,8 +28,16 @@ class SourceBody(BaseModel):
     source: str
 
 
+class BacktestBody(BaseModel):
+    bars: int = 500
+    modes: Optional[List[str]] = None
+
+
+VALID_MODES = {"replay", "out_of_sample", "walk_forward", "monte_carlo"}
+
+
 def create_app(engine):
-    app = FastAPI(title="Quantitative Engine", version="1.2.0")
+    app = FastAPI(title="Quantitative Engine", version="1.3.0")
     app.add_middleware(
         CORSMiddleware, allow_origins=["*"],
         allow_methods=["*"], allow_headers=["*"])
@@ -64,8 +79,16 @@ def create_app(engine):
         return {"ok": True, "source": engine.config.source}
 
     @app.post("/api/backtest")
-    def backtest():
-        started = engine.start_backtest()
+    def backtest(body: BacktestBody = None):
+        payload = body or BacktestBody()
+        bars = max(100, min(int(payload.bars), 5000))
+        modes = payload.modes
+        if modes:
+            bad = [m for m in modes if m not in VALID_MODES]
+            if bad:
+                raise HTTPException(status_code=400,
+                                    detail=f"unknown modes {bad}; valid: {sorted(VALID_MODES)}")
+        started = engine.start_backtest(bars=bars, modes=modes)
         return {"ok": started, "running": True,
                 "detail": None if started else "a backtest is already running"}
 
@@ -73,8 +96,15 @@ def create_app(engine):
     def backtest_status():
         return engine.backtest_status()
 
+    @app.get("/api/research")
+    def research():
+        return {"entries": engine.research.list(100),
+                "accepted": engine.research.count("accepted"),
+                "rejected": engine.research.count("rejected")}
+
     @app.get("/api/health")
     def health():
-        return {"status": "ok", "cycle": engine.cycle}
+        return {"status": "ok", "cycle": engine.cycle,
+                "alarms": engine.agents["monitor"].alarms(engine)}
 
     return app

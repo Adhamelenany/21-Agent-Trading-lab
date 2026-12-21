@@ -11,6 +11,7 @@ class PatternAgent(BaseAgent):
     name = "Pattern Analyst"
     role = "analytical"
     description = "Candlestick patterns and support/resistance breakouts."
+    hypothesis = "Two-candle engulfing/hammer structures and 60-bar range breaks mark short-term initiative flips that survive at least the next few bars."
 
     def process(self, ctx):
         df = ctx["bars"]
@@ -32,7 +33,8 @@ class PatternAgent(BaseAgent):
         if lo60 is not None and c1 < lo60:
             found.append(("short", 0.6, "Breakdown below 60-bar low"))
         if not found:
-            return {"agent": "pattern", "direction": "neutral", "strength": 0.0,
-                    "note": "No pattern detected"}
-        d, s, note = max(found, key=lambda x: x[1])
+            d, s, note = "neutral", 0.0, "No pattern detected"
+        else:
+            d, s, note = max(found, key=lambda x: x[1])
+        self.remember_vote(ctx, d, s)
         return {"agent": "pattern", "direction": d, "strength": s, "note": note}

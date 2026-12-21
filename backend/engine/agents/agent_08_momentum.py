@@ -10,6 +10,7 @@ class MomentumAgent(BaseAgent):
     name = "Momentum Analyst"
     role = "analytical"
     description = "Scores momentum via RSI, MACD histogram and Stochastic."
+    hypothesis = "Recent-return persistence (MACD histogram sign, RSI vs 50) continues for a few bars before mean-reverting; stoch acts as a tie-breaker."
 
     def process(self, ctx):
         f = ctx["features"]
@@ -23,5 +24,6 @@ class MomentumAgent(BaseAgent):
             d = "short"
         else:
             d = "neutral"
+        self.remember_vote(ctx, d, min(1.0, abs(score)))
         return {"agent": "momentum", "direction": d, "strength": round(min(1.0, abs(score)), 3),
                 "note": f"RSI={f['rsi']:.1f}, MACD hist={f['macd_hist']:.5f}, Stoch={f['stoch']:.1f}"}

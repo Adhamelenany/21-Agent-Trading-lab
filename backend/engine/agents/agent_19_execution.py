@@ -16,6 +16,9 @@ sign) and target orders recompute delta = target - current. Queued orders
 are stale by one fill by construction (the risk manager runs before the
 same cycle's fill), so filling them blindly once turned a stale stop-close
 into an unintended doubled position on the wrong side.
+
+v1.3: fills carry `cycle` (queued cycle + 1 in live) so the portfolio can
+track bars-held per round trip (min-holding veto + completed-trade stats).
 """
 from ..base_agent import BaseAgent
 
@@ -70,6 +73,7 @@ class ExecutionAgent(BaseAgent):
                 commission = fill * qty * commission_bps / 10000.0
                 rec = {"symbol": order["symbol"], "side": side, "qty": qty,
                        "price": fill, "commission": commission, "time": ctx.get("time"),
+                       "cycle": ctx.get("cycle"),
                        "stop_dist": stop_dist}
                 pf.apply_fill(rec)
                 result.update({"filled": True, "symbol": order["symbol"],

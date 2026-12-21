@@ -3,10 +3,21 @@
 Tracks cash, signed positions, realized/unrealized PnL, trade ledger
 and the equity curve.
 
-v1.2: positions carry a stop_price anchored at entry (fill price ± the
-risk manager's 2-sigma stop_dist). Without an enforced exit the per-trade
-risk budget was a sizing fiction: nothing stopped a position from losing
+v1.2: positions carry a stop_price anchored at entry (fill price +/- the
+risk manager's stop_dist). Without an enforced exit the per-trade risk
+budget was a sizing fiction: nothing stopped a position from losing
 5 sigma after being sized as if 2 sigma were the worst case.
+
+v1.3 (P2 #6 - completed-trade metrics): the fill ledger alone cannot
+answer "what fraction of COMPLETED trades won, net of costs?" - wins
+were counted per reducing fill and entry commissions were never charged
+against them. Positions now accumulate commissions and realized PnL from
+open to full close, and every full close emits a ROUND TRIP
+(entry/closed cycle, bars held, gross PnL, commissions, NET PnL) into
+`round_trips`. Reporting uses round trips for win rate / profit factor.
+Each full close also publishes `trade.closed` on the bus so every
+analytical agent grades its own vote against the outcome (research
+memory). Positions additionally track entry_cycle (min-holding veto).
 """
 from datetime import datetime, timezone
 
@@ -17,13 +28,14 @@ class PortfolioAgent(BaseAgent):
     id = "portfolio"
     name = "Portfolio"
     role = "executive"
-    description = "Cash, positions, PnL, trade ledger and equity curve."
+    description = "Cash, positions, PnL, trade ledger, round trips, equity curve."
 
     def __init__(self, bus, config):
         super().__init__(bus, config)
         self.cash = float(config.initial_capital)
-        self.positions = {}     # symbol -> {"qty": signed, "avg": entry price}
-        self.trades = []
+        self.positions = {}     # symbol -> {"qty": signed, "avg": entry price, ...}
+        self.trades = []        # per-fill ledger (backward compatible)
+        self.round_trips = []   # v1.3: completed trades, net of costs
         self.equity_curve = []
         self.last_price = {}
         self.peak_equity = float(config.initial_capital)
@@ -49,6 +61,7 @@ class PortfolioAgent(BaseAgent):
     def apply_fill(self, fill):
         sym, side = fill["symbol"], fill["side"]
         qty, price = float(fill["qty"]), float(fill["price"])
+        fee = float(fill.get("commission", 0.0))
         signed = qty if side == "buy" else -qty
         pos = self.positions.setdefault(sym, {"qty": 0.0, "avg": 0.0})
         realized = 0.0
@@ -60,25 +73,57 @@ class PortfolioAgent(BaseAgent):
         if pos["qty"] == 0 or pos["qty"] * signed > 0:  # opening / adding
             total = abs(pos["qty"]) + abs(signed)
             pos["avg"] = (pos["avg"] * abs(pos["qty"]) + price * abs(signed)) / total if total else price
+            if pos["qty"] == 0:   # fresh open: reset the round-trip accumulators
+                pos["realized_acc"] = 0.0
+                pos["commissions_acc"] = 0.0
+                pos["entry_cycle"] = fill.get("cycle")
             # re-anchor the stop when exposure grows in the same direction
             if stop_dist > 0:
                 pos["stop_price"] = price * (1 - stop_dist) if signed > 0 else price * (1 + stop_dist)
         elif new_qty != 0 and (new_qty > 0) != (pos["qty"] > 0):  # flipped side
             pos["avg"] = price
+            pos["realized_acc"] = pos.get("realized_acc", 0.0)
+            pos["commissions_acc"] = pos.get("commissions_acc", 0.0)
+            pos["entry_cycle"] = fill.get("cycle")
             if stop_dist > 0:
                 pos["stop_price"] = price * (1 - stop_dist) if new_qty > 0 else price * (1 + stop_dist)
             else:
                 pos.pop("stop_price", None)
+        # accumulate round-trip economics over the whole life of the position
+        pos["realized_acc"] = pos.get("realized_acc", 0.0) + realized
+        pos["commissions_acc"] = pos.get("commissions_acc", 0.0) + fee
         if abs(new_qty) < 1e-12:
+            self._emit_round_trip(sym, pos, fill)
             self.positions.pop(sym, None)
         else:
             pos["qty"] = new_qty
-        fee = float(fill.get("commission", 0.0))
         self.cash -= signed * price + fee
         self.trades.append({"symbol": sym, "side": side, "qty": qty,
                             "price": round(price, 6), "commission": round(fee, 4),
                             "realized_pnl": round(realized, 4),
                             "time": fill.get("time")})
+
+    def _emit_round_trip(self, sym, pos, fill):
+        """v1.3: a position fully closed -> one completed trade, net of ALL
+        commissions paid over its life (entries + adds + exits)."""
+        gross = pos.get("realized_acc", 0.0)
+        commissions = pos.get("commissions_acc", 0.0)
+        entry_cycle = pos.get("entry_cycle")
+        closed_cycle = fill.get("cycle")
+        rt = {"symbol": sym,
+              "opened_cycle": entry_cycle,
+              "closed_cycle": closed_cycle,
+              "bars_held": (closed_cycle - entry_cycle) if (entry_cycle is not None
+                                                            and closed_cycle is not None) else None,
+              "gross_pnl": round(gross, 4),
+              "commissions": round(commissions, 4),
+              "net_pnl": round(gross - commissions, 4),
+              "time": fill.get("time")}
+        self.round_trips.append(rt)
+        if len(self.round_trips) > 1000:
+            self.round_trips = self.round_trips[-500:]
+        if self.bus is not None:
+            self.bus.publish("trade.closed", rt)   # agents grade their own votes
 
     def equity_value(self):
         total = self.cash
@@ -103,7 +148,8 @@ class PortfolioAgent(BaseAgent):
                      for s, p in self.positions.items())
         return {"agent": "portfolio", "cash": round(self.cash, 2),
                 "equity": round(eq, 2), "unrealized_pnl": round(unreal, 2),
-                "n_trades": len(self.trades)}
+                "n_trades": len(self.trades),
+                "n_round_trips": len(self.round_trips)}
 
     def positions_list(self):
         out = []
@@ -112,6 +158,7 @@ class PortfolioAgent(BaseAgent):
             out.append({"symbol": s, "qty": round(p["qty"], 6),
                         "avg_price": round(p["avg"], 6),
                         "stop_price": round(p["stop_price"], 6) if p.get("stop_price") else None,
+                        "entry_cycle": p.get("entry_cycle"),
                         "market_value": round(p["qty"] * lp, 2),
                         "unrealized_pnl": round(p["qty"] * (lp - p["avg"]), 2)})
         return out
@@ -121,4 +168,5 @@ class PortfolioAgent(BaseAgent):
         return {"cash": round(self.cash, 2), "equity": round(eq, 2),
                 "pnl": round(eq - self.config.initial_capital, 2),
                 "positions": self.positions_list(), "trades": self.trades[-50:],
+                "round_trips": self.round_trips[-50:],
                 "equity_curve": self.equity_curve[-400:]}
