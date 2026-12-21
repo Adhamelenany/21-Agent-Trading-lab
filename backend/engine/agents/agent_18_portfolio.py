@@ -7,6 +7,18 @@ v1.2: positions carry a stop_price anchored at entry (fill price ± the
 risk manager's 2-sigma stop_dist). Without an enforced exit the per-trade
 risk budget was a sizing fiction: nothing stopped a position from losing
 5 sigma after being sized as if 2 sigma were the worst case.
+
+v1.3 (Research Integrity Release):
+- mark_to_market(): run_cycle re-prices EVERY position at the freshest
+  closes BEFORE the risk stage runs. The old execution order
+  (risk -> execution -> portfolio) let the risk manager compute equity,
+  VaR, the exposure cap and the drawdown breaker against cycle-N-1
+  prices: a sharp drop in the current bar went undetected while new
+  exposure was being added.
+- ONE equity point per cycle: process() deduplicates on the cycle key.
+  The old code appended a point per SYMBOL per cycle - three
+  duplicate-timestamped points per bar - and compute_metrics treated
+  them as evenly spaced returns, corrupting Sharpe/volatility.
 """
 from datetime import datetime, timezone
 
@@ -28,6 +40,7 @@ class PortfolioAgent(BaseAgent):
         self.last_price = {}
         self.peak_equity = float(config.initial_capital)
         self.breaker_tripped = False   # drawdown circuit breaker latch
+        self._last_eq_key = None       # one equity point per cycle guard
 
     @property
     def breaker_active(self):
@@ -45,6 +58,19 @@ class PortfolioAgent(BaseAgent):
         elif self.breaker_tripped and dd >= -max_dd / 2.0:
             self.breaker_tripped = False
         return self.breaker_tripped
+
+    def mark_to_market(self, prices):
+        """Refresh last_price for ALL symbols and the peak-equity watermark.
+
+        Called by run_cycle ONCE per cycle, BEFORE any pipeline stage:
+        risk sizing, the gross exposure cap, VaR and the drawdown breaker
+        must all see the current bar's prices, not the previous cycle's."""
+        for s, p in prices.items():
+            self.last_price[s] = float(p)
+        eq = self.equity_value()
+        if eq > self.peak_equity:
+            self.peak_equity = eq
+        return eq
 
     def apply_fill(self, fill):
         sym, side = fill["symbol"], fill["side"]
@@ -78,7 +104,8 @@ class PortfolioAgent(BaseAgent):
         self.trades.append({"symbol": sym, "side": side, "qty": qty,
                             "price": round(price, 6), "commission": round(fee, 4),
                             "realized_pnl": round(realized, 4),
-                            "time": fill.get("time")})
+                            "time": fill.get("time"),
+                            "note": fill.get("note")})
 
     def equity_value(self):
         total = self.cash
@@ -96,9 +123,16 @@ class PortfolioAgent(BaseAgent):
         eq = self.equity_value()
         if eq > self.peak_equity:
             self.peak_equity = eq
-        self.equity_curve.append({"t": ctx.get("time"), "equity": round(eq, 2)})
-        if len(self.equity_curve) > 3000:
-            self.equity_curve = self.equity_curve[-2000:]
+        # ONE equity point per cycle: with 3 symbols the old code recorded
+        # 3 points carrying the same timestamp per cycle, and the metrics
+        # agent treated them as evenly spaced returns.
+        key = ctx.get("cycle", ctx.get("time"))
+        if key is None or key != self._last_eq_key:
+            self._last_eq_key = key
+            self.equity_curve.append({"t": ctx.get("time"), "cycle": ctx.get("cycle"),
+                                      "equity": round(eq, 2)})
+            if len(self.equity_curve) > 3000:
+                self.equity_curve = self.equity_curve[-2000:]
         unreal = sum(p["qty"] * (self.last_price.get(s, p["avg"]) - p["avg"])
                      for s, p in self.positions.items())
         return {"agent": "portfolio", "cash": round(self.cash, 2),
