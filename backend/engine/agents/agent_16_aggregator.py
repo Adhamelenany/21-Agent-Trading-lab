@@ -9,6 +9,12 @@ permanently-neutral votes (regime, anomaly) diluted the score through the
 denominator. Now votes are grouped into three FAMILIES; each family yields
 one score, so repeated readers of the same information count once. Regime
 and anomaly act only as modifiers (weights / confidence), never as voters.
+
+v1.3: enabled_families - the ablation study (research.py) builds the
+system up family by family (baseline -> +momentum -> +reversion -> +flow
+-> full) to prove whether each family adds out-of-sample, risk-adjusted
+value after costs. A family not in enabled_families does not vote; None
+(default) means all families vote.
 """
 from ..base_agent import BaseAgent
 
@@ -33,7 +39,8 @@ class SignalAggregatorAgent(BaseAgent):
 
     def __init__(self, bus, config):
         super().__init__(bus, config)
-        self.by_symbol = {}  # symbol -> latest consensus (shown in dashboard)
+        self.by_symbol = {}         # symbol -> latest consensus (shown in dashboard)
+        self.enabled_families = None  # None = all families vote (ablation sets subsets)
 
     def process(self, ctx):
         votes = ctx.get("votes", [])
@@ -45,6 +52,8 @@ class SignalAggregatorAgent(BaseAgent):
         num = den = 0.0
         families = {}
         for fam, members in FAMILIES.items():
+            if self.enabled_families is not None and fam not in self.enabled_families:
+                continue  # ablation: this family is switched off
             fnum = fden = 0.0
             for m in members:
                 v = by_agent.get(m)
@@ -75,6 +84,8 @@ class SignalAggregatorAgent(BaseAgent):
                "confidence": round(confidence, 3), "score": round(score, 3),
                "anomaly": anomaly, "regime": regime.get("regime", "unknown"),
                "families": families,
+               "families_enabled": ("all" if self.enabled_families is None
+                                    else sorted(self.enabled_families)),
                "n_votes": len([a for a in by_agent if a not in MODIFIERS])}
         self.by_symbol[ctx["symbol"]] = out
         ctx["signal"] = out  # consumed by the risk manager agent
