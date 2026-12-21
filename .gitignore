@@ -16,3 +16,6 @@ npm-debug.log*
 .DS_Store
 *.log
 .env
+
+# Engine runtime state (persisted portfolio, not source)
+backend/state/

@@ -1,8 +1,12 @@
 """Offline market simulator: GBM prices with slowly drifting drift (regimes).
 
 Used when config.source == "simulator" so the whole engine runs with zero
-network access. Prices are fully deterministic per symbol (seeded RNG).
+network access. Prices are fully deterministic per symbol AND per process:
+the seed is zlib.crc32(symbol), because Python's built-in hash() is
+randomized per interpreter run (PYTHONHASHSEED) and would break reproducibility.
 """
+import zlib
+
 from datetime import timedelta
 
 import numpy as np
@@ -15,7 +19,7 @@ class MarketSimulator:
         self.state = {}
         end = pd.Timestamp.now(tz="UTC").floor("min")
         for sym, start_price in config.sim_start_prices.items():
-            rng = np.random.default_rng(abs(hash(sym)) % (2 ** 32))
+            rng = np.random.default_rng(zlib.crc32(sym.encode("utf-8")))
             prices = [float(start_price)]
             drift = 0.0
             for _ in range(400):

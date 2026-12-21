@@ -15,12 +15,16 @@ class EngineConfig:
     cycle_seconds: float = 1.5         # scheduler interval
     history_bars: int = 400            # rolling window fed to agents
     max_position_pct: float = 0.25     # max fraction of equity per symbol
-    risk_per_trade: float = 0.01
+    risk_per_trade: float = 0.01       # equity fraction lost at a 2-sigma stop
     target_vol: float = 0.15
+    gross_exposure_cap: float = 0.75   # max sum(|notional|) across all symbols / equity
+    max_drawdown_pct: float = 0.10     # circuit breaker: trip at -10% from peak
+    api_key: str = None                # if set, POST endpoints need X-API-Key header
+    persist_path: str = ""             # e.g. "state/state.json"; empty = no persistence
     sim_start_prices: dict = field(default_factory=lambda: {
         "BTC/USD": 64000.0, "AAPL": 225.0, "EUR/USD": 1.08})
     real_symbol_map: dict = field(default_factory=lambda: {
-        "BTC/USD": "BTC-USD", "EUR/USD": "EURUSD=X"})
+        "BTC/USD": "BTC-USD", "AAPL": "AAPL", "EUR/USD": "EURUSD=X"})
 
     @staticmethod
     def load(path=None):

@@ -15,9 +15,16 @@ def rsi(close, n=14):
     d = close.diff()
     up = d.clip(lower=0.0)
     dn = -d.clip(upper=0.0)
-    rs = up.ewm(alpha=1 / n, adjust=False).mean() / dn.ewm(
-        alpha=1 / n, adjust=False).mean().replace(0, np.nan)
-    return (100 - 100 / (1 + rs)).fillna(50)
+    up_m = up.ewm(alpha=1 / n, adjust=False).mean()
+    dn_m = dn.ewm(alpha=1 / n, adjust=False).mean()
+    rs = up_m / dn_m.replace(0, np.nan)
+    r = 100 - 100 / (1 + rs)
+    # A series with only up-moves has a zero down-average: RSI is 100, not
+    # a NaN silently masked to 50 by fillna (found by the v1.1 unit tests).
+    r = r.where(~((dn_m == 0) & (up_m > 0)), 100.0)
+    # Fully flat series: no movement at all -> neutral 50.
+    r = r.where(~((dn_m == 0) & (up_m == 0)), 50.0)
+    return r.fillna(50)
 
 
 def macd(close, fast=12, slow=26, sig=9):

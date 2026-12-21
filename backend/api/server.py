@@ -1,6 +1,13 @@
-"""REST API: engine state, manual cycles, data-source switch, backtest."""
-from fastapi import FastAPI, HTTPException
+"""REST API: engine state, manual cycles, data-source switch, backtest.
+
+v1.1: engine entry points are lock-guarded inside Engine, and an optional
+API key (config.api_key) protects the mutating endpoints: when set, every
+POST under /api/ requires an X-API-Key header. /api/health stays open for
+probes. Leave api_key null for local development.
+"""
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 
@@ -9,10 +16,19 @@ class SourceBody(BaseModel):
 
 
 def create_app(engine):
-    app = FastAPI(title="Quantitative Engine", version="1.0.0")
+    app = FastAPI(title="Quantitative Engine", version="1.1.0")
     app.add_middleware(
         CORSMiddleware, allow_origins=["*"],
         allow_methods=["*"], allow_headers=["*"])
+
+    @app.middleware("http")
+    async def require_api_key(request: Request, call_next):
+        key = getattr(engine.config, "api_key", None)
+        if key and request.method == "POST" and request.url.path.startswith("/api/"):
+            if request.headers.get("X-API-Key") != key:
+                return JSONResponse(status_code=401,
+                                    content={"detail": "invalid or missing X-API-Key"})
+        return await call_next(request)
 
     @app.get("/api/state")
     def state():
