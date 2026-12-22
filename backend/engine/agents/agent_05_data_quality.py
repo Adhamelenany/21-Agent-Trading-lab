@@ -33,6 +33,19 @@ degrade confidence only; repairs are never silent (repaired_fields +
 rows_in/rows_out); the state reaches the risk manager and health via
 ctx["data_quality_state"] and persists across cycles until an explicit
 reset.
+
+v1.5.1 (spec P0-09/P1-02/P1-06):
+- a MISSING volume column is an explicit degraded finding
+  (volume_missing), never a crash and never a silent zero; the NaN
+  column stays NaN (absence is not converted), volume-dependent features
+  are marked invalid downstream and the flow agent abstains (T49/T50);
+- recovery is an explicit process: only after config.dq_recovery_bars
+  CONSECUTIVE clean bars does the severity step down one level, and
+  every recovery/reset is recorded (P1-02);
+- staleness is SESSION-AWARE (P1-06): a correctly closed market whose
+  last bar is consistent with the normal session close is reported as
+  market_closed, never stale (T54); only an open session can render a
+  staleness verdict.
 """
 from datetime import datetime, timezone
 
@@ -40,8 +53,13 @@ import pandas as pd
 
 from ..base_agent import BaseAgent
 from ..contracts import DataQualityState
+from ..sessions import session_context, last_expected_session_close
 
 CORE = ["open", "high", "low", "close"]
+
+
+def _ok_severity(st):
+    return st.severity if st.severity != "ok" else "warn"
 
 
 class DataQualityAgent(BaseAgent):
@@ -69,7 +87,17 @@ class DataQualityAgent(BaseAgent):
         st = self.state_for(ctx.get("symbol", "?"))
         issues = {"nan_rows": 0, "bad_prices": 0, "ohlc_violations": 0,
                   "bad_volume": 0, "duplicate_ts": 0, "non_monotonic": 0,
-                  "time_gaps": 0, "stale_bar": 0}
+                  "time_gaps": 0, "stale_bar": 0, "volume_column_missing": 0,
+                  "market_closed": 0}
+        # v1.5.1 (spec P0-09): volume is an OPTIONAL column - an asset or
+        # provider may not offer it. Its ABSENCE is an explicit degraded
+        # finding (volume_missing), never an exception and never a silent
+        # zero; the price analyses continue, the flow vote abstains.
+        volume_column_present = "volume" in df.columns
+        if not volume_column_present and rows_in > 0 and \
+                all(c in df.columns for c in CORE):
+            issues["volume_column_missing"] = 1
+            df = df.assign(volume=float("nan"))
         if rows_in == 0 or not all(c in df.columns for c in CORE):
             ctx["bars"] = df
             st.raise_severity("blocked", "empty_frame_or_missing_columns",
@@ -92,12 +120,19 @@ class DataQualityAgent(BaseAgent):
         issues["ohlc_violations"] = int(bad_ohlc.sum())
 
         # --- volume (counted on the ORIGINAL frame: it is diagnostic, and
-        #     rows dropped for price violations may also carry bad volume) --
+        #     rows dropped for price violations may also carry bad volume).
+        #     v1.5.1 (P0-09): a missing COLUMN stays NaN - absence is never
+        #     converted to a silent zero; only bad VALUES are repaired.
         vol_bad = df["volume"].isna() | (df["volume"] < 0)
         issues["bad_volume"] = int(vol_bad.sum())
 
         df = df[~(nan_mask | bad_price_mask | bad_ohlc)]
-        df = df.assign(volume=df["volume"].fillna(0.0).clip(lower=0.0))
+        if issues["volume_column_missing"]:
+            # keep NaN (absence is explicit); the volume-dependent features
+            # are marked invalid and the flow agent abstains
+            df = df.assign(volume=df["volume"])
+        else:
+            df = df.assign(volume=df["volume"].fillna(0.0).clip(lower=0.0))
 
         # --- timestamp integrity ------------------------------------------
         idx = df.index
@@ -112,17 +147,31 @@ class DataQualityAgent(BaseAgent):
             if len(diffs) and diffs.median() > pd.Timedelta(0):
                 issues["time_gaps"] = int((diffs > 5 * diffs.median()).sum())
             # staleness: only meaningful in live mode - replay/backtest
-            # contexts set ctx["replay"] (their timestamps are historical)
+            # contexts set ctx["replay"] (their timestamps are historical).
+            # v1.5.1 (spec P1-06): SESSION-AWARE - a correctly closed market
+            # (weekend / overnight) whose last bar is consistent with the
+            # normal session close is reported as market_closed, NEVER as
+            # stale data (T54); only an open session can render a staleness
+            # verdict.
             if not ctx.get("replay"):
                 try:
                     last = df.index[-1]
                     if last.tzinfo is None:
                         last = last.tz_localize(timezone.utc)
-                    now = datetime.now(timezone.utc)
-                    median = diffs.median() if len(diffs) else pd.Timedelta(minutes=1)
-                    grace = max(5 * median, pd.Timedelta(minutes=5))
-                    if now - last > grace:
-                        issues["stale_bar"] = 1
+                    asset_class = self.config.symbol_class.get(ctx.get("symbol", ""), "")
+                    state, note = session_context(asset_class)
+                    if state != "open":
+                        expected = last_expected_session_close(asset_class)
+                        if last >= expected - pd.Timedelta(minutes=15):
+                            issues["market_closed"] = 1
+                        else:
+                            issues["stale_bar"] = 1   # closed, but the last bar predates the close
+                    else:
+                        now = datetime.now(timezone.utc)
+                        median = diffs.median() if len(diffs) else pd.Timedelta(minutes=1)
+                        grace = max(5 * median, pd.Timedelta(minutes=5))
+                        if now - last > grace:
+                            issues["stale_bar"] = 1
                 except (TypeError, ValueError, IndexError):
                     pass  # exotic index -> skip staleness, never crash the pipeline
 
@@ -137,6 +186,8 @@ class DataQualityAgent(BaseAgent):
         severe = (issues["ohlc_violations"] + issues["bad_prices"]
                   + issues["duplicate_ts"] + issues["non_monotonic"]
                   + issues["stale_bar"])
+        # v1.5.1 (P1-06): a market-closed finding is REPORTED but is not a
+        # data-quality fault - it never degrades or blocks (T54).
         status = "ok" if rows_in == len(df) and severe == 0 else (
             "degraded" if severe else "cleaned")
 
@@ -147,22 +198,36 @@ class DataQualityAgent(BaseAgent):
         repairs = []
         if rows_in != len(df):
             repairs.append("rows_dropped")
-        if issues["bad_volume"]:
+        if issues["bad_volume"] and not issues["volume_column_missing"]:
             repairs.append("volume_repaired_to_zero")
         if issues["ohlc_violations"] or issues["bad_prices"] or issues["duplicate_ts"] \
                 or issues["non_monotonic"] or issues["stale_bar"]:
             st.raise_severity("blocked", "corrupt_ohlc",
                               affected_features=["all"], status="blocked")
-        if issues["bad_volume"]:
+        if issues["volume_column_missing"]:
+            # v1.5.1 (spec P0-09): explicit degraded finding - features that
+            # read volume are ineligible this cycle, the flow agent abstains,
+            # price analysis is unaffected (T49). No silent zero conversion.
+            st.raise_severity("degraded", "volume_missing",
+                              affected_features=["volume", "vwap", "obv"],
+                              status="degraded")
+        elif issues["bad_volume"]:
             st.raise_severity("degraded", "volume_missing",
                               affected_features=["volume", "vwap", "obv"],
                               status="degraded")
         if issues["time_gaps"]:
             st.raise_severity("warn", "time_gap", status="cleaned_usable")
         if repairs:
-            st.raise_severity(st.severity if st.severity != "ok" else "warn",
-                              "repaired_rows", status=st.status)
+            st.raise_severity(_ok_severity(st), "repaired_rows", status=st.status)
         st.repaired_fields.extend(r for r in repairs if r not in st.repaired_fields)
+
+        # v1.5.1 (spec P1-02): a fully clean pass counts toward the explicit
+        # consecutive-clean-bars recovery; anything severe resets the count.
+        if severe == 0 and issues["bad_volume"] == 0 and issues["volume_column_missing"] == 0:
+            st.note_clean_bar()
+            st.try_recover(int(getattr(self.config, "dq_recovery_bars", 20)))
+        else:
+            st.consecutive_good_bars = 0
 
         ctx["data_quality"] = {"ok": status == "ok" and st.severity == "ok",
                                "issues": issues,

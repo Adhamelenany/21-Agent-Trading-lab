@@ -12,6 +12,15 @@ provide base volume. When the provider table lacks it, an all-NaN volume
 column is added (an explicit absence the quality gate reports as
 volume_missing), instead of a KeyError that crashed the feed and looked
 like a total price-data outage.
+
+v1.5.1 (spec P1-05): FINALITY ENVELOPE - the provider adapter reports
+an explicit finality contract next to the bars: is_final,
+completed_through (last bar the policy considers FINAL),
+provider_timestamp, received_at and revision_id (cache generation).
+yfinance does NOT declare finality, so the supersession rule (a bar is
+final once a newer bar exists) is served as a DOCUMENTED CONSERVATIVE
+INFERENCE - finality_policy names it honestly instead of claiming
+provider certainty.
 """
 import time
 
@@ -24,6 +33,23 @@ class RealDataFeed:
     def __init__(self, config):
         self.config = config
         self._cache = {}  # symbol -> {"df": DataFrame, "ts": epoch seconds}
+        self._revisions = {}  # symbol -> cache generation counter
+
+    def finality(self, symbol, df):
+        """Spec P1-05 finality envelope for the CURRENT frame.
+
+        Supersession is an INFERENCE (the provider does not declare it):
+        every bar older than the last one is treated as final, the last
+        row is possibly-forming. The policy string keeps that honesty
+        visible to every consumer."""
+        self._revisions[symbol] = self._revisions.get(symbol, 0) + 1
+        completed_through = df.index[-2] if len(df) > 1 else None
+        return {"is_final": bool(len(df) > 1),
+                "completed_through": str(completed_through) if completed_through is not None else None,
+                "provider_timestamp": str(df.index[-1]) if len(df) else None,
+                "received_at": time.time(),
+                "revision_id": f"{symbol}@rev{self._revisions[symbol]}",
+                "finality_policy": "supersession (inferred - provider does not declare finality)"}
 
     def _ticker(self, symbol):
         if symbol in self.config.real_symbol_map:
@@ -64,4 +90,6 @@ class RealDataFeed:
             cached = {"df": df, "ts": now}
             self._cache[symbol] = cached
         df = cached["df"]
-        return df.tail(n) if n else df
+        out = df.tail(n) if n else df
+        out.attrs["finality"] = self.finality(symbol, df)
+        return out

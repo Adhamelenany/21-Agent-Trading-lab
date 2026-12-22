@@ -20,6 +20,12 @@ v1.4 (review Sections 9.1/9.2 + the invalid-feature P1 finding):
   would leak information, so it is dropped. The structural context comes
   from H1/H4-equivalent bars, timing and execution stay on the 1m bar
   (review Section 9.2), with htf15_valid / htf1h_valid flags.
+
+v1.5.1 (spec P0-09): features that READ volume (vwap, obv_slope) are
+eligibility-gated per finding - when the quality gate reports
+volume_missing (absent column or corrupted values), they are INVALID for
+this cycle even when the price data is healthy, so the flow agent
+abstains instead of voting on fabricated values.
 """
 import math
 
@@ -126,6 +132,18 @@ class FeatureEngineerAgent(BaseAgent):
             "htf15": n15 >= 22, "htf1h": n1h >= 22,
         }
         ctx["features"] = feats
+        # v1.5.1 (spec P0-09): features that READ volume are eligibility-
+        # gated per finding - when the quality gate reports volume_missing
+        # (absent column or corrupted values), vwap/obv_slope are INVALID
+        # for this cycle even when the price data is healthy, so the flow
+        # agent abstains instead of voting on fabricated values.
+        dq = ctx.get("data_quality") or {}
+        dq_state = ctx.get("data_quality_state") or {}
+        volume_missing = ("volume_missing" in (dq.get("reason_codes") or [])
+                          or "volume_missing" in (dq_state.get("reason_codes") or []))
+        if volume_missing:
+            validity["vwap"] = False
+            validity["obv_slope"] = False
         ctx["feature_validity"] = validity
         return {"agent": "feature_engineer", "n_features": len(feats),
                 "price": feats["close"],
