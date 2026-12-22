@@ -25,12 +25,21 @@ reset_index silently broke every session-aware feature downstream
 multi-timeframe context impossible. ctx["data_quality"] is now also
 enforced downstream: the risk manager blocks NEW orders on degraded
 input (acceptance #2), while risk-reducing orders still pass.
+
+v1.5 (spec 4.6/5.1): findings land in ONE accumulating, monotonic
+DataQualityState per symbol (contracts.DataQualityState): corrupt OHLC /
+duplicate timestamps / staleness BLOCK new entries; volume problems
+degrade confidence only; repairs are never silent (repaired_fields +
+rows_in/rows_out); the state reaches the risk manager and health via
+ctx["data_quality_state"] and persists across cycles until an explicit
+reset.
 """
 from datetime import datetime, timezone
 
 import pandas as pd
 
 from ..base_agent import BaseAgent
+from ..contracts import DataQualityState
 
 CORE = ["open", "high", "low", "close"]
 
@@ -41,16 +50,34 @@ class DataQualityAgent(BaseAgent):
     role = "analytical"
     description = "Validates OHLCV data (structure, duplicates, gaps, staleness) before analysis."
 
+    def __init__(self, bus, config):
+        super().__init__(bus, config)
+        self.states = {}   # symbol -> DataQualityState (persists across cycles)
+
+    def state_for(self, symbol):
+        if symbol not in self.states:
+            self.states[symbol] = DataQualityState(symbol)
+        return self.states[symbol]
+
+    def reset_symbol(self, symbol):
+        """Explicit re-validation (never called implicitly)."""
+        self.states[symbol] = DataQualityState(symbol)
+
     def process(self, ctx):
         df = ctx["bars"]
         rows_in = len(df)
+        st = self.state_for(ctx.get("symbol", "?"))
         issues = {"nan_rows": 0, "bad_prices": 0, "ohlc_violations": 0,
                   "bad_volume": 0, "duplicate_ts": 0, "non_monotonic": 0,
                   "time_gaps": 0, "stale_bar": 0}
         if rows_in == 0 or not all(c in df.columns for c in CORE):
             ctx["bars"] = df
+            st.raise_severity("blocked", "empty_frame_or_missing_columns",
+                              status="blocked")
             ctx["data_quality"] = {"ok": False, "issues": issues,
-                                   "reason": "empty frame or missing columns"}
+                                   "reason": "empty frame or missing columns",
+                                   "severity": "blocked"}
+            ctx["data_quality_state"] = st.to_dict()
             return {"agent": "data_quality", "rows_in": int(rows_in),
                     "rows_out": 0, "issues": issues, "status": "empty"}
 
@@ -112,8 +139,41 @@ class DataQualityAgent(BaseAgent):
                   + issues["stale_bar"])
         status = "ok" if rows_in == len(df) and severe == 0 else (
             "degraded" if severe else "cleaned")
-        ctx["data_quality"] = {"ok": status == "ok", "issues": issues,
-                               "status": status}
+
+        # v1.5 (spec 4.6/5.1): findings land in ONE accumulating, monotonic
+        # DataQualityState per symbol. Corrupt OHLC / duplicate timestamps /
+        # staleness BLOCK new entries; volume problems degrade confidence
+        # only (volume-dependent features are flagged for eligibility).
+        repairs = []
+        if rows_in != len(df):
+            repairs.append("rows_dropped")
+        if issues["bad_volume"]:
+            repairs.append("volume_repaired_to_zero")
+        if issues["ohlc_violations"] or issues["bad_prices"] or issues["duplicate_ts"] \
+                or issues["non_monotonic"] or issues["stale_bar"]:
+            st.raise_severity("blocked", "corrupt_ohlc",
+                              affected_features=["all"], status="blocked")
+        if issues["bad_volume"]:
+            st.raise_severity("degraded", "volume_missing",
+                              affected_features=["volume", "vwap", "obv"],
+                              status="degraded")
+        if issues["time_gaps"]:
+            st.raise_severity("warn", "time_gap", status="cleaned_usable")
+        if repairs:
+            st.raise_severity(st.severity if st.severity != "ok" else "warn",
+                              "repaired_rows", status=st.status)
+        st.repaired_fields.extend(r for r in repairs if r not in st.repaired_fields)
+
+        ctx["data_quality"] = {"ok": status == "ok" and st.severity == "ok",
+                               "issues": issues,
+                               "status": status,
+                               "severity": st.severity,
+                               "reason_codes": list(st.reason_codes),
+                               "repaired_fields": list(st.repaired_fields),
+                               "affected_features": list(st.affected_features),
+                               "blocks_new_entries": st.blocks_new_entries(),
+                               "confidence_factor": st.confidence_factor()}
+        ctx["data_quality_state"] = st.to_dict()
         return {"agent": "data_quality", "rows_in": int(rows_in),
                 "rows_out": int(len(df)), "issues": issues,
-                "status": status}
+                "status": status, "severity": st.severity}
