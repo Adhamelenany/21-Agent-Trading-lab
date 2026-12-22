@@ -3,37 +3,27 @@
 Tracks cash, signed positions, realized/unrealized PnL, trade ledger
 and the equity curve.
 
-v1.2: positions carry a stop_price anchored at entry (fill price ± the
-risk manager's 2-sigma stop_dist). Without an enforced exit the per-trade
-risk budget was a sizing fiction: nothing stopped a position from losing
-5 sigma after being sized as if 2 sigma were the worst case.
+v1.2: positions carry a stop_price anchored at entry (fill price +/- the
+risk manager's 2-sigma stop_dist).
 
-v1.3 (Research Integrity Release):
-- mark_to_market(): run_cycle re-prices EVERY position at the freshest
-  closes BEFORE the risk stage runs. The old execution order
-  (risk -> execution -> portfolio) let the risk manager compute equity,
-  VaR, the exposure cap and the drawdown breaker against cycle-N-1
-  prices: a sharp drop in the current bar went undetected while new
-  exposure was being added.
-- ONE equity point per cycle: process() deduplicates on the cycle key.
-  The old code appended a point per SYMBOL per cycle - three
-  duplicate-timestamped points per bar - and compute_metrics treated
-  them as evenly spaced returns, corrupting Sharpe/volatility.
+v1.3: mark_to_market() re-prices EVERY position before the risk stage;
+ONE equity point per cycle (dedup on the cycle key).
 
-v1.4 (review Sections 7.2 + 8.1 - trade lifecycle):
-- UNIFIED TRADE ID: every position carries trade_id, entry_time and
-  entry_cycle; the closing fill's ledger record carries the whole round
-  trip (entry price/time, exit time, duration in bars, MAE/MFE, closed
-  flag). Win rate / expectancy can now be measured on COMPLETED trades
-  (review acceptance #5), not on individual fills.
-- MAE/MFE are tracked per position against the average entry price,
-  from the bar's high/low (worst adverse / best favourable excursion) -
-  so "planned vs realised risk" is measurable.
-- The equity point records the portfolio's GROSS exposure, so
-  exposure_time (%) is computable from the curve.
+v1.4: UNIFIED TRADE ID - every position carries trade_id, entry_time and
+entry_cycle; MAE/MFE tracked per position from the bar's high/low; the
+equity point records gross exposure.
+
+v1.5 (spec 4.3): the zero-crossing FILL is SPLIT into two ledger records -
+a "close" record for min(|position|, |fill|) units against the CURRENT
+trade id (realized P&L, allocated fees, full round-trip lifecycle,
+MAE/MFE, duration), then an "open" record for the overflow under a NEW
+trade id with the remaining fees allocated pro rata. The old single-record
+flip overwrote the trade id BEFORE writing the ledger record, attributing
+the old trade's realized P&L to the new trade id and corrupting win rate /
+expectancy / profit factor. Partial closes keep the SAME trade id; only
+an overflow past zero opens a new trade. Cash moves once per fill; only
+the ledger is split.
 """
-from datetime import datetime, timezone
-
 from ..base_agent import BaseAgent
 
 
@@ -41,7 +31,7 @@ class PortfolioAgent(BaseAgent):
     id = "portfolio"
     name = "Portfolio"
     role = "executive"
-    description = "Cash, positions, PnL, trade lifecycle ledger and equity curve."
+    description = "Cash, positions, split-flip trade lifecycle ledger, equity curve."
 
     def __init__(self, bus, config):
         super().__init__(bus, config)
@@ -53,7 +43,7 @@ class PortfolioAgent(BaseAgent):
         self.peak_equity = float(config.initial_capital)
         self.breaker_tripped = False   # drawdown circuit breaker latch
         self._last_eq_key = None       # one equity point per cycle guard
-        self._trade_seq = 0            # unified Trade ID counter
+        self._trade_seq = 0            # unified Trade ID counter (persisted)
 
     @property
     def breaker_active(self):
@@ -73,11 +63,12 @@ class PortfolioAgent(BaseAgent):
         return self.breaker_tripped
 
     def mark_to_market(self, prices):
-        """Refresh last_price for ALL symbols and the peak-equity watermark.
+        """Refresh last_price for the given symbols + the peak watermark.
 
-        Called by run_cycle ONCE per cycle, BEFORE any pipeline stage:
-        risk sizing, the gross exposure cap, VaR and the drawdown breaker
-        must all see the current bar's prices, not the previous cycle's."""
+        Called by run_cycle/backtest ONCE per step, AFTER all fills and
+        BEFORE any decision stage: risk sizing, the gross exposure cap,
+        VaR and the drawdown breaker must all see the current bar's
+        prices for every symbol - a synchronized portfolio (spec 4.1)."""
         for s, p in prices.items():
             self.last_price[s] = float(p)
         eq = self.equity_value()
@@ -90,70 +81,132 @@ class PortfolioAgent(BaseAgent):
         return f"T{self._trade_seq:04d}"
 
     def apply_fill(self, fill):
+        """Apply one execution event. v1.5 (spec 4.3): a zero-crossing fill
+        is split into TWO ledger records - (a) a "close" record for
+        min(|position|, |fill|) units against the CURRENT trade id with its
+        realized P&L, allocated fees and full round-trip lifecycle, then
+        (b) an "open" record for the overflow under a NEW trade id with the
+        remaining fees. The old single-record flip attributed the old
+        trade's realized P&L to the NEW trade id (the id was overwritten
+        before the record was written), corrupting win rate / expectancy /
+        profit factor. Fees are allocated pro rata to each leg's quantity;
+        cash moves once for the whole fill. Partial closes keep the SAME
+        trade id - only an overflow past zero opens a new trade.
+
+        Cases:
+        1. flat            -> single "open" record, new trade id.
+        2. same direction  -> "add" record under the existing trade id.
+        3. opposite direction:
+           a. "close" record for the closing leg (old trade id);
+           b. full close ends there; partial close keeps the same id;
+              flip overflow opens a new trade under a new id.
+        """
         sym, side = fill["symbol"], fill["side"]
         qty, price = float(fill["qty"]), float(fill["price"])
         signed = qty if side == "buy" else -qty
         pos = self.positions.setdefault(sym, {"qty": 0.0, "avg": 0.0})
-        realized = 0.0
-        if pos["qty"] * signed < 0:  # reducing / closing
-            closed = min(abs(signed), abs(pos["qty"]))
-            realized = (price - pos["avg"]) * closed * (1 if pos["qty"] > 0 else -1)
-        opening_or_adding = pos["qty"] == 0 or pos["qty"] * signed > 0
-        if opening_or_adding:
-            total = abs(pos["qty"]) + abs(signed)
-            pos["avg"] = (pos["avg"] * abs(pos["qty"]) + price * abs(signed)) / total if total else price
-            if pos.get("trade_id") is None:  # fresh round trip
-                pos["trade_id"] = self._new_trade_id()
-                pos["entry_time"] = fill.get("time")
-                pos["entry_cycle"] = fill.get("cycle")
-                pos["mae"] = 0.0
-                pos["mfe"] = 0.0
-            # re-anchor the stop when exposure grows in the same direction
-            stop_dist = float(fill.get("stop_dist") or 0.0)
-            if stop_dist > 0:
-                pos["stop_price"] = price * (1 - stop_dist) if signed > 0 else price * (1 + stop_dist)
-        elif new_qty := pos["qty"] + signed:
-            if (new_qty > 0) != (pos["qty"] > 0):  # flipped side
+        fee_total = float(fill.get("commission", 0.0))
+        stop_dist = float(fill.get("stop_dist") or 0.0)
+        cur = pos["qty"]
+        fill_ts = fill.get("time")
+        fill_cycle = fill.get("cycle")
+
+        def _lifecycle(trade_id, entry_time, entry_cycle, closed):
+            return {"trade_id": trade_id,
+                    "entry_time": entry_time,
+                    "entry_cycle": entry_cycle,
+                    "exit_time": fill_ts,
+                    "exit_cycle": fill_cycle,
+                    "duration_bars": (None if fill_cycle is None or entry_cycle is None
+                                      else int(fill_cycle - entry_cycle)),
+                    "closed": closed}
+
+        if cur * signed < 0:
+            # ---- closing leg ----
+            closed = min(abs(signed), abs(cur))
+            frac_closed = closed / abs(signed) if abs(signed) > 0 else 1.0
+            realized = (price - pos["avg"]) * closed * (1 if cur > 0 else -1)
+            tid = pos.get("trade_id")
+            rec = {"kind": "close", "symbol": sym,
+                   "side": "sell" if cur > 0 else "buy",
+                   "qty": round(closed, 6), "price": round(price, 6),
+                   "commission": round(fee_total * frac_closed, 6),
+                   "realized_pnl": round(realized, 4),
+                   "time": fill_ts, "cycle": fill_cycle,
+                   "note": fill.get("note"),
+                   "entry_price": round(float(pos.get("avg", 0.0)), 6),
+                   "mae_pct": round(float(pos.get("mae", 0.0)), 6),
+                   "mfe_pct": round(float(pos.get("mfe", 0.0)), 6),
+                   **_lifecycle(tid, pos.get("entry_time"),
+                                pos.get("entry_cycle"), True)}
+            self.trades.append(rec)
+            new_qty = cur + signed
+            if abs(new_qty) < 1e-12:
+                # full close
+                self.positions.pop(sym, None)
+                self.cash -= signed * price + fee_total
+                return {"closed": True, "opened": False, "realized_pnl": realized}
+            if abs(signed) > abs(cur):
+                # ---- flip: the overflow opens a NEW trade ----
+                pos["qty"] = 0.0
                 pos["avg"] = price
-                pos["trade_id"] = self._new_trade_id()
-                pos["entry_time"] = fill.get("time")
-                pos["entry_cycle"] = fill.get("cycle")
+                tid2 = self._new_trade_id()
+                pos["trade_id"] = tid2
+                pos["entry_time"] = fill_ts
+                pos["entry_cycle"] = fill_cycle
                 pos["mae"] = 0.0
                 pos["mfe"] = 0.0
-                stop_dist = float(fill.get("stop_dist") or 0.0)
+                self.trades.append({
+                    "kind": "open", "symbol": sym, "side": side,
+                    "qty": round(abs(new_qty), 6), "price": round(price, 6),
+                    "commission": round(fee_total * (1.0 - frac_closed), 6),
+                    "realized_pnl": 0.0, "time": fill_ts, "cycle": fill_cycle,
+                    "note": fill.get("note"),
+                    **_lifecycle(tid2, fill_ts, fill_cycle, False)})
+                pos["qty"] = new_qty
                 if stop_dist > 0:
-                    pos["stop_price"] = price * (1 - stop_dist) if new_qty > 0 else price * (1 + stop_dist)
+                    pos["stop_price"] = price * (1 - stop_dist) if signed > 0 else price * (1 + stop_dist)
                 else:
                     pos.pop("stop_price", None)
-        new_qty = pos["qty"] + signed
-        trade_meta = {}
-        if abs(new_qty) < 1e-12:
-            # full close: attach the round-trip lifecycle to the ledger
-            trade_meta = {"trade_id": pos.get("trade_id"),
-                          "entry_time": pos.get("entry_time"),
-                          "entry_cycle": pos.get("entry_cycle"),
-                          "entry_price": round(float(pos.get("avg", 0.0)), 6),
-                          "exit_time": fill.get("time"),
-                          "exit_cycle": fill.get("cycle"),
-                          "duration_bars": (None if fill.get("cycle") is None
-                                            or pos.get("entry_cycle") is None
-                                            else int(fill["cycle"] - pos["entry_cycle"])),
-                          "mae_pct": round(float(pos.get("mae", 0.0)), 6),
-                          "mfe_pct": round(float(pos.get("mfe", 0.0)), 6),
-                          "closed": True}
-            self.positions.pop(sym, None)
-        else:
+                self.cash -= signed * price + fee_total
+                return {"closed": True, "opened": True, "realized_pnl": realized,
+                        "new_trade_id": tid2}
+            # ---- partial close: the position stays under the SAME trade id
             pos["qty"] = new_qty
-            trade_meta = {"trade_id": pos.get("trade_id"), "closed": False}
-        fee = float(fill.get("commission", 0.0))
-        self.cash -= signed * price + fee
-        self.trades.append({"symbol": sym, "side": side, "qty": qty,
-                            "price": round(price, 6), "commission": round(fee, 4),
-                            "realized_pnl": round(realized, 4),
-                            "time": fill.get("time"),
-                            "cycle": fill.get("cycle"),
-                            "note": fill.get("note"),
-                            **trade_meta})
+            self.cash -= signed * price + fee_total
+            return {"closed": True, "opened": False, "realized_pnl": realized}
+
+        if cur == 0 or cur * signed > 0:
+            # ---- opening / adding in the same direction ----
+            if cur == 0:
+                tid = self._new_trade_id()
+                pos["trade_id"] = tid
+                pos["entry_time"] = fill_ts
+                pos["entry_cycle"] = fill_cycle
+                pos["mae"] = 0.0
+                pos["mfe"] = 0.0
+                kind = "open"
+            else:
+                tid = pos.get("trade_id")
+                kind = "add"
+            total = abs(cur) + abs(signed)
+            pos["avg"] = (pos["avg"] * abs(cur) + price * abs(signed)) / total if total else price
+            pos["qty"] = cur + signed
+            self.trades.append({
+                "kind": kind, "symbol": sym, "side": side,
+                "qty": round(abs(signed), 6), "price": round(price, 6),
+                "commission": round(fee_total, 6), "realized_pnl": 0.0,
+                "time": fill_ts, "cycle": fill_cycle, "note": fill.get("note"),
+                "closed": False,
+                "trade_id": tid,
+                **({"entry_time": fill_ts, "entry_cycle": fill_cycle} if cur == 0 else {})})
+            # re-anchor the stop when exposure grows in the same direction
+            if stop_dist > 0:
+                pos["stop_price"] = price * (1 - stop_dist) if signed > 0 else price * (1 + stop_dist)
+            self.cash -= signed * price + fee_total
+            return {"closed": False, "opened": cur == 0}
+
+        raise ValueError(f"unhandled fill state: cur={cur} signed={signed}")
 
     def _update_excursions(self, sym, bar):
         """Track MAE/MFE of the open position against its average entry,
@@ -189,9 +242,9 @@ class PortfolioAgent(BaseAgent):
         eq = self.equity_value()
         if eq > self.peak_equity:
             self.peak_equity = eq
-        # ONE equity point per cycle: with 3 symbols the old code recorded
-        # 3 points carrying the same timestamp per cycle, and the metrics
-        # agent treated them as evenly spaced returns.
+        # ONE equity point per cycle (dedup on the cycle key): with 3 symbols
+        # the old code recorded 3 duplicate-timestamped points per bar, and
+        # compute_metrics treated them as evenly spaced returns.
         key = ctx.get("cycle", ctx.get("time"))
         if key is None or key != self._last_eq_key:
             self._last_eq_key = key

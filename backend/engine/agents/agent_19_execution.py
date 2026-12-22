@@ -1,40 +1,37 @@
 """Agent 19/21 - Execution (executive).
 
 Fills queued orders at the NEXT bar's open with slippage and commission,
-then updates the portfolio agent (v1.1). Filling at the same close that
-produced the signal was lookahead-biased: in reality you cannot trade the
-close you just measured. The signal (risk-manager order) is queued at this
-bar's close and executed at the open of the following bar.
+then updates the portfolio agent. Filling at the same close that
+produced the signal was lookahead-biased (v1.1); the strict signal_ts
+guard (v1.3) refuses a fill on the signal bar itself.
 
-v1.2: costs come from the symbol's asset class (crypto/equity/fx) via
-config.cost_for instead of one global pair, and the risk manager's
-stop_dist travels with the fill so the portfolio can anchor a stop_price.
+v1.3: costs from the symbol's asset class; stop orders pay the spread
+(config.stop_slippage_mult) - a triggered stop is a market order.
 
-Orders are reconciled at fill time (v1.2): close orders are re-derived
-from the CURRENT position (skip if flat, clamp to its size, side from its
-sign) and target orders recompute delta = target - current. Queued orders
-are stale by one fill by construction (the risk manager runs before the
-same cycle's fill), so filling them blindly once turned a stale stop-close
-into an unintended doubled position on the wrong side.
+v1.5 (spec 4.7) - the per-bar timeline is explicit and separable so the
+live engine and the backtester drive it identically:
 
-v1.3 (Research Integrity Release):
-- STRICT next-bar semantics: every queued order carries the timestamp of
-  the bar that produced it (signal_ts) and the engine passes the current
-  bar's timestamp (bar_ts). If both match, the fill is REFUSED and the
-  order stays queued: the old engine ran ~40 cycles per 1-minute candle,
-  so an order queued on candle N could be filled at candle N's own open -
-  a price that existed BEFORE the signal. With the new-candle guard, a
-  fill now only happens on a genuinely NEW candle's open.
-- STOP ORDERS PAY THE SPREAD: a stop that triggered intrabar is executed
-  as a market order; slippage is multiplied by config.stop_slippage_mult
-  (default 2x). Flat slippage on stop fills flattered the risk model.
-- Gap handling: when the position's bar OPENED through the stop level
-  (stop_gap on the close order), the reason line records it - the fill
-  happens at the (worse) next open, honestly reflecting slippage through
-  the gap instead of pretending the stop filled at its level.
+1. fill_phase(ctx) - called BEFORE decisions at every bar:
+   a. fills the order queued on a PREVIOUS bar at THIS bar's open,
+      reconciled against the CURRENT position (stale by one fill by
+      construction; the signal_ts guard keeps same-bar fills refused);
+   b. evaluates the anchored stop INSIDE the current bar's range:
+      long: open <= stop -> gap-through, fill at the open (the worst
+      executable price); elif low <= stop -> fill AT the stop. Short:
+      mirrored. Stop fills pay the stop slippage multiplier. A stop
+      touched intrabar and rebounded fills AT the stop, never better
+      (T12); a gap-through never fills at the fictive stop level.
+      Same-bar stop evaluation replaces the v1.3 trigger-then-fill-
+      next-open path, which left a full bar of extra exposure between
+      the trigger and the fill.
+2. queue_phase(ctx) - called AFTER decisions: queues the fresh order
+   for the next bar's open (the newest order always wins).
 
-v1.4: fills carry the engine cycle + bar timestamp so the portfolio can
-compute each trade's lifecycle (entry cycle -> exit cycle = duration).
+Execution model note (spec 4.7): this is an OHLC approximation - fills
+use bar opens and stop fills use the stop level / bar open; no tick or
+lower-timeframe data is assumed.
+
+process(ctx) = fill_phase + queue_phase for single-call callers.
 """
 from ..base_agent import BaseAgent
 
@@ -43,95 +40,160 @@ class ExecutionAgent(BaseAgent):
     id = "execution"
     name = "Order Execution"
     role = "executive"
-    description = "Next-NEW-candle open fills with slippage + commission; updates the portfolio."
+    description = "Next-NEW-candle open fills + conservative same-bar stop model."
 
     def __init__(self, bus, config):
         super().__init__(bus, config)
         self.pending = {}  # symbol -> queued order (fills at next NEW bar open)
 
-    def process(self, ctx):
+    # ------------------------------------------------------------ helpers
+
+    def _execute_fill(self, pf, sym, side, qty, price, ts, stop_dist=None,
+                      is_stop=False, note=None, ctx=None):
+        ctx = ctx or {}
+        commission_bps, slippage_bps = self.config.cost_for(sym)
+        if is_stop:
+            slippage_bps = slippage_bps * float(
+                getattr(self.config, "stop_slippage_mult", 2.0))
+        slip = price * slippage_bps / 10000.0
+        fill = price + slip if side == "buy" else price - slip
+        commission = fill * qty * commission_bps / 10000.0
+        rec = {"symbol": sym, "side": side, "qty": qty, "price": fill,
+               "commission": commission, "time": ts,
+               "cycle": ctx.get("cycle"), "bar_ts": ctx.get("bar_ts"),
+               "stop_dist": stop_dist}
+        if note:
+            rec["note"] = note
+        pf.apply_fill(rec)
+        return {"filled": True, "symbol": sym, "side": side,
+                "qty": round(qty, 6), "fill_price": round(fill, 6),
+                "commission": round(commission, 4),
+                "commission_bps": round(commission_bps, 3),
+                "slippage_bps": round(slippage_bps, 3),
+                "stop_order": is_stop,
+                "fill_bar": "next_open"}
+
+    # ------------------------------------------------------------ phase 1
+
+    def fill_phase(self, ctx):
+        """Called before decisions: pending fills at this bar's open, then
+        the conservative intrabar stop evaluation."""
         sym = ctx["symbol"]
         pf = ctx["agents"]["portfolio"]
         result = {"agent": "execution"}
         bar_ts = ctx.get("bar_ts")
+        bars = ctx.get("bars")
 
-        # 1) Fill the order queued on the previous bar, at THIS bar's open,
-        #    reconciled against the CURRENT position (it may be stale by one
-        #    fill - see the risk manager's target-order note).
+        # 1a) fill the order queued on a previous bar, at THIS bar's open.
         order = self.pending.pop(sym, None)
         if order:
             sig_ts = order.get("signal_ts")
             if sig_ts is not None and bar_ts is not None and sig_ts == bar_ts:
                 # The signal was produced on THIS bar: filling at this bar's
-                # open would use a price that existed BEFORE the signal
-                # (lookahead). Keep it queued for the next NEW candle.
+                # open would use a price that existed BEFORE the signal.
                 self.pending[sym] = order
                 result.update({"filled": False,
                                "reason": "signal bar == fill bar - awaiting a NEW candle"})
                 order = None
         if order:
-            price = float(ctx["bars"]["open"].iloc[-1])
-            cur = float(pf.positions.get(sym, {}).get("qty", 0.0))
-            kind = order.get("kind", "target")
-            is_stop = kind == "close" and bool(order.get("stop"))
-            if kind == "close":
-                if abs(cur) < 1e-12:
-                    result.update({"filled": False,
-                                   "reason": "stale close order skipped - position already flat"})
-                    order = None
-                else:
-                    side = "sell" if cur > 0 else "buy"
-                    qty = abs(cur)
-                    stop_dist = None
+            if bars is None or len(bars) == 0:
+                self.pending[sym] = order
+                result.update({"filled": False,
+                               "reason": "no price available - order stays queued"})
+                order = None
             else:
-                # target order: signed desired position -> delta vs current
-                delta = float(order["qty"]) - cur
-                if abs(delta) * price < pf.equity * 0.005:
-                    result.update({"filled": False,
-                                   "reason": "stale target order skipped - position already at target"})
-                    order = None
+                price = float(bars["open"].iloc[-1])
+                cur = float(pf.positions.get(sym, {}).get("qty", 0.0))
+                kind = order.get("kind", "target")
+                is_stop_order = kind == "close" and bool(order.get("stop"))
+                if kind == "close":
+                    if abs(cur) < 1e-12:
+                        result.update({"filled": False,
+                                       "reason": "stale close order skipped - position already flat"})
+                        order = None
+                    else:
+                        side = "sell" if cur > 0 else "buy"
+                        qty = abs(cur)
+                        stop_dist = None
                 else:
-                    side = "buy" if delta > 0 else "sell"
-                    qty = abs(delta)
-                    stop_dist = order.get("stop_dist")
-            if order:
-                commission_bps, slippage_bps = self.config.cost_for(sym)
-                if is_stop:
-                    slippage_bps = slippage_bps * float(
-                        getattr(self.config, "stop_slippage_mult", 2.0))
-                slip = price * slippage_bps / 10000.0
-                fill = price + slip if side == "buy" else price - slip
-                commission = fill * qty * commission_bps / 10000.0
-                rec = {"symbol": order["symbol"], "side": side, "qty": qty,
-                       "price": fill, "commission": commission, "time": ctx.get("time"),
-                       "cycle": ctx.get("cycle"), "bar_ts": ctx.get("bar_ts"),
-                       "stop_dist": stop_dist}
-                if is_stop and order.get("stop_gap"):
-                    rec["note"] = "stop filled after open gapped through the level"
-                pf.apply_fill(rec)
-                result.update({"filled": True, "symbol": order["symbol"],
-                               "side": side, "qty": round(qty, 6),
-                               "fill_price": round(fill, 6),
-                               "commission": round(commission, 4),
-                               "commission_bps": commission_bps,
-                               "slippage_bps": slippage_bps,
-                               "stop_order": is_stop,
-                               "order_kind": kind,
-                               "fill_bar": "next_open"})
-        elif sym not in self.pending:
-            result.update({"filled": False, "reason": "no pending order"})
+                    delta = float(order["qty"]) - cur
+                    if abs(delta) * price < pf.equity * 0.005:
+                        result.update({"filled": False,
+                                       "reason": "stale target order skipped - position already at target"})
+                        order = None
+                    else:
+                        side = "buy" if delta > 0 else "sell"
+                        qty = abs(delta)
+                        stop_dist = order.get("stop_dist")
+                if order:
+                    result.update(self._execute_fill(
+                        pf, sym, side, qty, price, ctx.get("time"),
+                        stop_dist, is_stop=is_stop_order,
+                        note="stop filled after open gapped through the level"
+                             if kind == "close" and order.get("stop_gap") else None,
+                        ctx=ctx))
 
-        # 2) Queue (do not fill) the fresh order produced at this bar's close.
-        #    The newest order always wins: it reflects the freshest position
-        #    state, and fill-time reconciliation makes any staleness harmless.
+        # 1b) conservative intrabar stop evaluation on the current bar.
+        pos = pf.positions.get(sym)
+        if pos and pos.get("qty") and pos.get("stop_price") is not None \
+                and bars is not None and len(bars) > 0:
+            o = float(bars["open"].iloc[-1])
+            h = float(bars["high"].iloc[-1])
+            lo = float(bars["low"].iloc[-1])
+            stop = float(pos["stop_price"])
+            hit = None
+            if pos["qty"] > 0:
+                if o <= stop:
+                    hit = ("gap_through", o)
+                elif lo <= stop:
+                    hit = ("stop", stop)
+            else:
+                if o >= stop:
+                    hit = ("gap_through", o)
+                elif h >= stop:
+                    hit = ("stop", stop)
+            if hit:
+                trig, px = hit
+                side = "sell" if pos["qty"] > 0 else "buy"
+                out = self._execute_fill(pf, sym, side, abs(pos["qty"]), px,
+                                         ctx.get("time"), None, is_stop=True,
+                                         note=("stop gapped through at the open - "
+                                               "filled at the open (worst executable price)"
+                                               if trig == "gap_through" else
+                                               "stop touched intrabar - filled at the stop level"),
+                                         ctx=ctx)
+                out["intrabar_stop"] = trig
+                out["stop_price"] = round(stop, 6)
+                result["intrabar_stop"] = out
+                result["filled"] = True
+        if "filled" not in result:
+            result.update({"filled": False, "reason": "no pending order"})
+        return result
+
+    # ------------------------------------------------------------ phase 2
+
+    def queue_phase(self, ctx):
+        """Called after decisions: queue the fresh order from this bar's
+        close for the next bar's open. The newest order always wins."""
+        sym = ctx["symbol"]
+        result = {"agent": "execution"}
         res = ctx.get("order_result") or {}
         new_order = res.get("order")
         if new_order:
             queued = dict(new_order)
-            queued["signal_ts"] = bar_ts
+            queued["signal_ts"] = ctx.get("bar_ts")
             self.pending[sym] = queued
             result["queued"] = True
             result["queued_side"] = new_order.get("side")
         else:
             result["queued"] = False
         return result
+
+    # ------------------------------------------------------------ compat
+
+    def process(self, ctx):
+        out1 = self.fill_phase(ctx)
+        out2 = self.queue_phase(ctx)
+        merged = dict(out1)
+        merged.update({k: v for k, v in out2.items() if k != "agent"})
+        return merged
