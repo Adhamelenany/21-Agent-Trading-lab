@@ -1,6 +1,10 @@
 {
   "source": "simulator",
-  "symbols": ["BTC/USD", "AAPL", "EUR/USD"],
+  "symbols": [
+    "BTC/USD",
+    "AAPL",
+    "EUR/USD"
+  ],
   "initial_capital": 100000,
   "symbol_class": {
     "BTC/USD": "crypto",
@@ -8,9 +12,18 @@
     "EUR/USD": "fx"
   },
   "class_costs": {
-    "crypto": {"commission_bps": 10.0, "slippage_bps": 4.0},
-    "equity": {"commission_bps": 1.0, "slippage_bps": 2.0},
-    "fx": {"commission_bps": 0.0, "slippage_bps": 0.5}
+    "crypto": {
+      "commission_bps": 10.0,
+      "slippage_bps": 4.0
+    },
+    "equity": {
+      "commission_bps": 1.0,
+      "slippage_bps": 2.0
+    },
+    "fx": {
+      "commission_bps": 0.0,
+      "slippage_bps": 0.5
+    }
   },
   "bar_minutes": 1,
   "real_period": "5d",
@@ -21,7 +34,17 @@
   "risk_per_trade": 0.01,
   "target_vol": 0.15,
   "gross_exposure_cap": 0.75,
-  "max_drawdown_pct": 0.10,
+  "max_drawdown_pct": 0.1,
+  "news_refresh_seconds": 300,
+  "backtest_modes": [
+    "replay",
+    "out_of_sample",
+    "walk_forward",
+    "monte_carlo"
+  ],
+  "mc_paths": 200,
+  "mc_block": 5,
+  "wf_folds": 4,
   "api_key": null,
   "persist_path": "state/state.json",
   "sim_start_prices": {
