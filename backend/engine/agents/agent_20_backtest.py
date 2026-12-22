@@ -27,11 +27,26 @@ v1.4: a REGIME LOG (regime label per symbol per cycle) is recorded so the
 research lab can produce a per-regime, per-symbol breakdown (Table 7),
 and forced liquidations carry the position's Trade ID so the round trip
 keeps its lifecycle in the ledger.
+
+v1.5 (spec 4.1/4.2/4.8):
+- TWO-PHASE step on the SAME bar: fills for EVERY symbol at this bar's
+  open first (windows keep their DatetimeIndex - the reset_index that
+  used to break session-aware features is gone), then the portfolio is
+  marked with ALL symbols' fresh closes, and only then do decisions run.
+  The old sequential loop let symbol A's risk decision see cycle-N-1
+  marks for symbols B/C depending on dict order - order-dependent (T05).
+- A FINAL equity point is appended AFTER the forced liquidation; metrics
+  are computed from the settled curve, never from a pre-liquidation one
+  (spec 4.2/T07).
+- ctx["vote_allow"] restricts which ANALYSTS vote (used by the ablation
+  ladder for a REAL trend-only baseline; spec 4.8 - the zero-family
+  baseline could not trade and was a no-trade control).
 """
 import numpy as np
 import pandas as pd
 
 from ..base_agent import BaseAgent
+from ..config import SEMANTICS_VERSION
 from .agent_18_portfolio import PortfolioAgent
 from .agent_19_execution import ExecutionAgent
 from .agent_21_report import compute_metrics
@@ -41,8 +56,10 @@ WARMUP = 150  # bars needed before sma50/zscore100/macd features are valid
 
 def _align(frames):
     """Align symbols on their COMMON timestamps (intersection) so each step
-    processes every asset at the same moment. Falls back to positional
-    alignment when indexes are not timestamps."""
+    processes every asset at the same moment - the strictest form of the
+    spec 4.1 freshness rule: a symbol without a bar at T never contributes
+    a stale mark at all. Falls back to positional alignment when indexes
+    are not timestamps."""
     dts = all(isinstance(df.index, pd.DatetimeIndex) for df in frames.values())
     if dts:
         common = None
@@ -95,14 +112,34 @@ class BacktestAgent(BaseAgent):
             for i in range(warmup, len(common)):
                 ts = str(common[i])
                 regimes = {}
+                # v1.5 (spec 4.1/T05/T06) TWO-PHASE step on the SAME bar:
+                # phase 1 - fill for EVERY symbol at this bar's open (the
+                # window keeps its DatetimeIndex; no reset_index), then
+                # phase 2 - decisions, after the portfolio has been marked
+                # with ALL symbols' fresh closes. The old sequential loop
+                # let symbol A's risk decision see cycle-N-1 marks for
+                # symbols B/C depending on dict order - order-dependent.
+                bctxs = {}
                 for s in symbols:
-                    window = aligned[s].iloc[max(0, i - 399):i + 1].reset_index(drop=True)
+                    window = aligned[s].iloc[max(0, i - 399):i + 1]
                     bctx = {"agents": agents, "cycle": i, "symbol": s,
                             "time": ts, "bars": window, "bars_override": True,
-                            "bar_ts": ts, "replay": True, "votes": []}
+                            "meta_source": "replay",
+                            "bar_ts": ts, "replay": True, "votes": [],
+                            "agent_failures": [],
+                            "vote_allow": ctx.get("vote_allow"),
+                            "phase": "fill"}
                     agents["orchestrator"].run(bctx)
-                    d = (bctx.get("signal") or {}).get("direction", "neutral")
-                    regimes[s] = (bctx.get("signal") or {}).get("regime", "unknown")
+                    bctxs[s] = bctx
+                for s in symbols:
+                    pf.mark_to_market({s: float(bctxs[s]["bars"]["close"].iloc[-1])})
+                for s in symbols:
+                    bctx = bctxs[s]
+                    bctx["phase"] = "decide"
+                    agents["orchestrator"].run(bctx)
+                    sig = bctx.get("signal") or {}
+                    d = sig.get("direction", "neutral")
+                    regimes[s] = sig.get("regime", "unknown")
                     if d in directions:
                         directions[d] += 1
                     if d in per_symbol[s]:
@@ -131,6 +168,15 @@ class BacktestAgent(BaseAgent):
                            "note": "forced liquidation at backtest end"})
             forced += 1
 
+        # v1.5 (spec 4.2): a FINAL equity point AFTER the liquidation - the
+        # old metrics were computed from a pre-liquidation curve, so the
+        # reported total return never reflected the settlement costs.
+        pf._last_eq_key = None
+        final_eq = pf.equity_value()
+        pf.equity_curve.append({"t": str(common[-1]) + " (terminal)",
+                                "cycle": "terminal",
+                                "equity": round(final_eq, 2), "gross": 0.0})
+
         equity = [p["equity"] for p in pf.equity_curve]
         # Mixed portfolio: equity is sampled on the COMMON timeline, so the
         # conservative (smallest) per-symbol calendar is the honest factor.
@@ -141,6 +187,7 @@ class BacktestAgent(BaseAgent):
         bh = self._buy_hold(aligned, warmup, bpy)
 
         out = {"agent": "backtest", "shared_portfolio": True,
+               "semantics": SEMANTICS_VERSION,
                "symbols": symbols,
                "bars": int(len(common)), "warmup": int(warmup),
                "strategy": metrics, "buy_hold": bh["metrics"],
@@ -152,6 +199,7 @@ class BacktestAgent(BaseAgent):
                "per_symbol_signals": per_symbol,
                "regime_log": regime_log,
                "n_trades": len(pf.trades),
+               "trades_full": pf.trades[-1000:],
                "forced_liquidations": forced,
                "n_pending_at_end": len(ex.pending),
                "equity": [round(float(v), 2) for v in equity[-250:]],

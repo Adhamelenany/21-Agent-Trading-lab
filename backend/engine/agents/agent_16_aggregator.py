@@ -24,6 +24,14 @@ v1.4 (review Sections 6.1/6.3 - evidence fusion):
 - CONFLICT IS SHOWN: when voting families strongly disagree in sign the
   output flags conflict=true - the review's requirement that the fusion
   layer surface disagreement rather than hide it in one average.
+- v1.5 (spec 4.4/4.5): the conflict flag becomes a 3-LEVEL gate input
+  (low/medium/high from opposing family evidence with code-constant
+  thresholds frozen before any OOS evaluation), the output carries
+  families_agreeing (independent families supporting the consensus
+  direction) for the risk manager's family-quorum gate, and error/abstain
+  votes are counted but NEVER enter any denominator (spec 4.5: failure
+  is not neutrality - the old path let an error dict dilute its family
+  with a phantom neutral).
 - THE SCORE IS A FUSION SCORE, NOT A PROBABILITY: confidence = abs(score)
   is agreement strength, so the field is now named signal_strength (the
   old "confidence" key is mirrored for API compatibility and explicitly
@@ -58,7 +66,15 @@ class SignalAggregatorAgent(BaseAgent):
 
     def process(self, ctx):
         votes = ctx.get("votes", [])
-        by_agent = {v.get("agent"): v for v in votes if isinstance(v, dict)}
+        by_agent = {}
+        error_count = 0
+        for v in votes:
+            if not isinstance(v, dict):
+                continue
+            if v.get("status") == "error":
+                error_count += 1
+                continue                     # failure is not a neutral vote
+            by_agent[v.get("agent")] = v
         regime = by_agent.get("regime", {})
         hints = regime.get("hints", {})
         # An anomaly dampens confidence only when it is a MARKET shock; a
@@ -109,10 +125,24 @@ class SignalAggregatorAgent(BaseAgent):
             d = "short"
         else:
             d = "neutral"
-        # Conflict: voting families pull in opposite directions with real
-        # strength - surface it instead of hiding it in the average.
-        strong = [v for v in families.values() if abs(v) >= 0.15]
-        conflict = any(v > 0.15 for v in strong) and any(v < -0.15 for v in strong)
+        # Conflict (v1.5 spec 4.4): voting families pull in opposite
+        # directions - surfaced as a 3-LEVEL gate input, not just a flag.
+        # Thresholds are code constants, frozen before OOS evaluation.
+        positive = [v for v in families.values() if v > 0]
+        negative = [v for v in families.values() if v < 0]
+        conflict = False
+        conflict_level = "low"
+        if positive and negative:
+            strong_side = min(max(positive), -min(negative))
+            if strong_side >= 0.30:
+                conflict = True
+                conflict_level = "high"
+            elif strong_side >= 0.15:
+                conflict = True
+                conflict_level = "medium"
+        sign = 1.0 if d == "long" else -1.0 if d == "short" else 0.0
+        families_agreeing = 0 if sign == 0 else \
+            sum(1 for v in families.values() if v * sign > 0 and abs(v) >= 0.10)
         out = {"agent": "aggregator", "symbol": ctx["symbol"], "direction": d,
                # v1.4: the consensus record carries the bar timestamp it was
                # computed on (None in backtest contexts that don't stamp one)
@@ -123,6 +153,11 @@ class SignalAggregatorAgent(BaseAgent):
                "confidence": round(signal_strength, 3),
                "fusion_score": round(score, 3),
                "conflict": conflict,
+               "conflict_level": conflict_level,
+               "families_agreeing": families_agreeing,
+               "quorum_count": families_agreeing,
+               "error_count": error_count,
+               "abstain_count": len(abstained),
                "anomaly": anomaly, "regime": regime.get("regime", "unknown"),
                "families": families,
                "families_enabled": ("all" if self.enabled_families is None
