@@ -6,6 +6,11 @@ Usage:
     python run.py            # API on http://localhost:8000
 Then (in another terminal):
     cd frontend && npm install && npm run dev   # dashboard on http://localhost:3000
+
+v1.5 (spec 5.7): the server binds 127.0.0.1 by default (config.api_host);
+binding a non-loopback interface requires an explicit config change and
+prints a warning - the old 0.0.0.0 default exposed the engine to the
+local network.
 """
 import threading
 import time
@@ -25,8 +30,11 @@ def main():
             time.sleep(engine.config.cycle_seconds)
 
     threading.Thread(target=loop, daemon=True).start()
-    print("Quantitative Engine API -> http://localhost:8000  (docs at /docs)")
-    uvicorn.run(create_app(engine), host="0.0.0.0", port=8000, log_level="warning")
+    host = getattr(engine.config, "api_host", "127.0.0.1")
+    print(f"Quantitative Engine API -> http://{host}:8000  (docs at /docs)")
+    if host not in ("127.0.0.1", "localhost"):
+        print("WARNING: binding to a non-loopback interface - make sure this is intended (spec 5.7)")
+    uvicorn.run(create_app(engine), host=host, port=8000, log_level="warning")
 
 
 if __name__ == "__main__":

@@ -23,6 +23,17 @@ Research Validation Lab suite (walk-forward folds, Monte Carlo block
 bootstrap, ablation, cost stress, regime breakdown), which is started in
 its own thread - the backtest agent stays a pure replay and the heavy
 validation is never duplicated in two code paths.
+
+v1.5 (spec 5.6/5.7/5.8):
+- /api/health reflects the DERIVED engine status (healthy / degraded /
+  critical with reason codes) instead of a constant ok, and exposes no
+  secrets or account data.
+- CORS restricted to the configured dashboard origins - no wildcard; the
+  server binds 127.0.0.1 by default (run.py / config.api_host).
+- research modes have an explicit contract: each mode runs ONLY the
+  experiment its name states; the full suite is the explicit
+  'research_suite' mode; unknown modes get 400 with the mode list and
+  descriptions; the response announces what will run BEFORE starting.
 """
 from typing import List, Optional
 
@@ -30,6 +41,13 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+
+try:
+    from ..engine import research as research_mod
+    from ..engine.config import SEMANTICS_VERSION
+except ImportError:  # 'backend' as the sys.path root
+    from engine import research as research_mod
+    from engine.config import SEMANTICS_VERSION
 
 
 class SourceBody(BaseModel):
@@ -41,14 +59,22 @@ class BacktestBody(BaseModel):
     modes: Optional[List[str]] = None
 
 
-VALID_MODES = {"replay", "out_of_sample", "walk_forward", "monte_carlo"}
+# v1.5 (spec 5.8): explicit mode contract - each research mode runs ONLY
+# the experiment its name states; the full suite is the explicit
+# "research_suite" mode. Unknown modes get 400 with the descriptions.
+VALID_MODES = {"replay", "out_of_sample", "walk_forward", "monte_carlo",
+               "ablation", "cost_stress", "regime_breakdown",
+               "asset_attribution", "research_suite"}
 
 
 def create_app(engine):
-    app = FastAPI(title="Quantitative Engine", version="1.4.0")
+    app = FastAPI(title="Quantitative Engine", version="1.5.0")
+    # v1.5 (spec 5.7): CORS restricted to the configured dashboard origins -
+    # the wildcard allowed any website to call the local engine.
+    origins = list(getattr(engine.config, "cors_origins", None) or ["http://localhost:3000"])
     app.add_middleware(
-        CORSMiddleware, allow_origins=["*"],
-        allow_methods=["*"], allow_headers=["*"])
+        CORSMiddleware, allow_origins=origins,
+        allow_methods=["GET", "POST"], allow_headers=["X-API-Key", "Content-Type"])
 
     @app.middleware("http")
     async def require_api_key(request: Request, call_next):
@@ -95,18 +121,20 @@ def create_app(engine):
             bad = [m for m in modes if m not in VALID_MODES]
             if bad:
                 raise HTTPException(status_code=400,
-                                    detail=f"unknown modes {bad}; valid: {sorted(VALID_MODES)}")
+                                    detail={"error": f"unknown modes {bad}",
+                                            "known_modes": research_mod.MODE_DESCRIPTIONS})
         started = engine.start_backtest(bars=bars)
-        # Non-replay modes map onto the Research Validation Lab: it already
-        # implements walk-forward, Monte Carlo, ablation, cost stress and
-        # regime breakdown on an isolated agent copy - no second copy of
-        # that logic lives in the backtest agent.
+        # v1.5 (spec 5.8): every requested mode runs ONLY the experiment
+        # its name states (research.run_mode dispatch); "replay" stays a
+        # pure replay in the backtest thread. All requested research modes
+        # run sequentially in ONE research thread.
         non_replay = [m for m in (modes or []) if m != "replay"]
         research_started = None
         if non_replay:
-            research_started = engine.start_research(bars=bars)
+            research_started = engine.start_research(bars=bars, modes=non_replay)
         return {"ok": started, "running": True,
                 "modes": modes or ["replay"],
+                "will_run": {m: research_mod.MODE_DESCRIPTIONS[m] for m in non_replay},
                 "research_started": research_started,
                 "detail": None if started else "a backtest is already running"}
 
@@ -115,9 +143,17 @@ def create_app(engine):
         return engine.backtest_status()
 
     @app.post("/api/research")
-    def research():
-        started = engine.start_research()
-        return {"ok": started, "running": True,
+    @app.post("/api/research/{mode}")
+    def research(mode: str = "research_suite"):
+        # v1.5 (spec 5.8): the named mode runs only its own experiment;
+        # unknown modes return 400 with the full descriptions.
+        if mode not in research_mod.MODE_DESCRIPTIONS:
+            raise HTTPException(status_code=400,
+                                detail={"error": f"unknown research mode '{mode}'",
+                                        "known_modes": research_mod.MODE_DESCRIPTIONS})
+        started = engine.start_research(modes=[mode])
+        return {"ok": started, "running": True, "mode": mode,
+                "will_run": research_mod.MODE_DESCRIPTIONS[mode],
                 "detail": None if started else "research is already running"}
 
     @app.get("/api/research/status")
@@ -126,10 +162,10 @@ def create_app(engine):
 
     @app.get("/api/health")
     def health():
-        mon = engine.agents["monitor"].last_output or {}
-        return {"status": "ok", "cycle": engine.cycle,
-                "agents_ok": mon.get("agents_ok"),
-                "agents_error": mon.get("agents_error"),
-                "slowest": mon.get("slowest")}
+        # v1.5 (spec 5.6): DERIVED status - healthy / degraded / critical
+        # with reason codes, from agent errors, data freshness, DQ
+        # severity, persistence state and the breaker. Never a constant ok;
+        # exposes no secrets or account data.
+        return engine.health_status()
 
     return app

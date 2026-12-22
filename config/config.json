@@ -32,7 +32,6 @@
   "history_bars": 400,
   "max_position_pct": 0.25,
   "risk_per_trade": 0.01,
-  "target_vol": 0.15,
   "gross_exposure_cap": 0.75,
   "max_drawdown_pct": 0.1,
   "news_refresh_seconds": 300,
@@ -45,6 +44,15 @@
   "mc_paths": 200,
   "mc_block": 5,
   "wf_folds": 4,
+  "min_families_agree": 2,
+  "conflict_block_level": "high",
+  "conflict_size_factor": 0.5,
+  "allow_simulator_fallback": false,
+  "regime_hold_bars": 2,
+  "api_host": "127.0.0.1",
+  "cors_origins": [
+    "http://localhost:3000"
+  ],
   "api_key": null,
   "persist_path": "state/state.json",
   "sim_start_prices": {
