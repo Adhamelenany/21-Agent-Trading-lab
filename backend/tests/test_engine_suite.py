@@ -15,6 +15,13 @@ keys (fusion_score), the regime test passes feature_validity, and the
 sentiment replay test asserts the new v1.4 ABSTAIN behaviour (no more
 price-proxy votes dressed up as sentiment).
 
+v1.5 updates (spec 4.7/4.8/4.2): stop-loss tests now assert the SAME-BAR
+intrabar stop fill by the execution agent (touched -> stop level, gap ->
+open, with the stop slippage multiplier); the backtest equity curve gains
+the terminal liquidation point; the candle guard runs the two-phase cycle
+(fill + decide per symbol); and the ablation baseline_trend_only stage is
+a REAL trading policy (spec 4.8).
+
 Run (from repo root):  python -m pytest backend/tests/test_engine_suite.py -v
 """
 import os
@@ -255,69 +262,80 @@ def test_drawdown_circuit_breaker_flattens():
 
 
 def test_stop_loss_closes_position():
-    """v1.2: the 2-sigma promise is enforced - when price crosses the stop
-    anchored at entry, the risk manager emits a full close order."""
+    """v1.5 (spec 4.7): the 2-sigma promise is enforced INSIDE the bar -
+    when the bar touches the stop anchored at entry, the execution agent
+    closes the position the SAME bar at the stop (with stop slippage).
+    The old trigger-at-close/fill-next-open path left a full bar of extra
+    exposure and could fill optimistically after a rebound."""
     bus, config = make_bus_config()
     pf = PortfolioAgent(bus, config)
     pf.cash = 0.0
     pf.positions["X"] = {"qty": 50.0, "avg": 100.0, "stop_price": 96.0}
-    pf.last_price["X"] = 95.0           # below the stop
+    pf.last_price["X"] = 95.0           # below the stop at the close
     pf.peak_equity = pf.equity_value()
-    rm = RiskManagerAgent(bus, config)
-    ctx = {"agents": {"portfolio": pf}, "symbol": "X",
-           "bars": bars_frame([95.0]),
-           "features": {"vol20": 0.01},
-           "signal": {"direction": "long", "confidence": 0.9}}  # consensus still long!
-    out = rm.process(ctx)
-    assert out.get("stop") is True
-    assert out["order"]["side"] == "sell"
-    assert out["order"]["qty"] == pytest.approx(50.0)
+    ex = ExecutionAgent(bus, config)
+    idx = pd.date_range("2026-01-01", periods=1, freq="1min", tz="UTC")
+    bar = pd.DataFrame({"open": [96.5], "high": [96.8], "low": [95.0],
+                        "close": [95.0], "volume": [1000.0]}, index=idx)
+    out = ex.fill_phase({"agents": {"portfolio": pf}, "symbol": "X",
+                         "bars": bar, "time": "t"})
+    stop = out.get("intrabar_stop")
+    assert stop is not None and stop["filled"] is True
+    assert stop["intrabar_stop"] == "stop"      # touched below the open
+    assert stop["side"] == "sell"
+    assert stop["qty"] == pytest.approx(50.0)
+    _, slip_bps = config.cost_for("X")
+    expected = 96.0 * (1 - slip_bps * config.stop_slippage_mult / 10000.0)
+    assert stop["fill_price"] == pytest.approx(expected)
+    assert pf.positions.get("X") is None        # closed the SAME bar
 
 
 def test_stop_triggers_on_intrabar_low_not_only_close():
-    """v1.3: the stop must trigger on the bar's OPEN/LOW/HIGH, not only its
-    close. Close 97 > stop 96: the old close-only check missed this fill;
-    the bar's low (95.5) breached the stop intrabar."""
+    """v1.5: a stop touched on the bar's LOW is filled even when the bar
+    CLOSED back above the stop - the close-only check missed it entirely,
+    and the v1.3 trigger path filled it a bar later at a rebound price."""
     bus, config = make_bus_config()
     pf = PortfolioAgent(bus, config)
     pf.cash = 0.0
     pf.positions["X"] = {"qty": 50.0, "avg": 100.0, "stop_price": 96.0}
     pf.last_price["X"] = 97.0
     pf.peak_equity = pf.equity_value()
-    rm = RiskManagerAgent(bus, config)
+    ex = ExecutionAgent(bus, config)
     idx = pd.date_range("2026-01-01", periods=1, freq="1min", tz="UTC")
     bar = pd.DataFrame({"open": [97.0], "high": [98.0], "low": [95.5],
                         "close": [97.0], "volume": [1000.0]}, index=idx)
-    ctx = {"agents": {"portfolio": pf}, "symbol": "X", "bars": bar,
-           "features": {"vol20": 0.01},
-           "signal": {"direction": "long", "confidence": 0.9}}
-    out = rm.process(ctx)
-    assert out.get("stop") is True
-    assert out["order"]["side"] == "sell"
-    assert out["order"]["qty"] == pytest.approx(50.0)
-    assert out["order"].get("stop_gap") is False   # wick trigger, not a gap
+    out = ex.fill_phase({"agents": {"portfolio": pf}, "symbol": "X",
+                         "bars": bar, "time": "t"})
+    stop = out.get("intrabar_stop")
+    assert stop is not None
+    assert stop["side"] == "sell" and stop["qty"] == pytest.approx(50.0)
+    assert stop["intrabar_stop"] == "stop"      # wick trigger, not a gap
+    assert stop["fill_price"] <= 96.0           # never better than the stop
+    assert pf.positions.get("X") is None
 
 
 def test_stop_gap_flag_when_open_breaches_stop():
-    """v1.3: an open gapped straight through the stop is flagged so the
-    fill can be recorded honestly (worse execution)."""
+    """v1.5: an open gapped straight through the stop fills at the OPEN
+    (the worst executable price), never at the fictive stop level."""
     bus, config = make_bus_config()
     pf = PortfolioAgent(bus, config)
     pf.cash = 0.0
     pf.positions["X"] = {"qty": 50.0, "avg": 100.0, "stop_price": 96.0}
     pf.last_price["X"] = 90.0
     pf.peak_equity = pf.equity_value()
-    rm = RiskManagerAgent(bus, config)
+    ex = ExecutionAgent(bus, config)
     idx = pd.date_range("2026-01-01", periods=1, freq="1min", tz="UTC")
     bar = pd.DataFrame({"open": [90.0], "high": [91.0], "low": [89.0],
                         "close": [90.0], "volume": [1000.0]}, index=idx)
-    ctx = {"agents": {"portfolio": pf}, "symbol": "X", "bars": bar,
-           "features": {"vol20": 0.01},
-           "signal": {"direction": "long", "confidence": 0.9}}
-    out = rm.process(ctx)
-    assert out.get("stop") is True
-    assert out["order"].get("stop_gap") is True
-    assert "gapped" in out["reason"]
+    out = ex.fill_phase({"agents": {"portfolio": pf}, "symbol": "X",
+                         "bars": bar, "time": "t"})
+    stop = out.get("intrabar_stop")
+    assert stop is not None
+    assert stop["intrabar_stop"] == "gap_through"
+    assert stop["fill_price"] == pytest.approx(
+        90.0 * (1 - config.cost_for("X")[1] * config.stop_slippage_mult / 10000.0))
+    assert stop["fill_price"] < 96.0
+    assert pf.positions.get("X") is None
 
 
 def test_regime_hints_cover_families():
@@ -647,7 +665,9 @@ def test_portfolio_backtest_uses_one_shared_capital(engine):
     assert out["symbols"] == ["AAA", "BBB"]
     assert set(out["per_symbol_signals"]) == {"AAA", "BBB"}
     steps = out["bars"] - out["warmup"]
-    assert len(out["equity_full"]) == steps   # ONE point per timestamp
+    # ONE point per timestamp + the v1.5 TERMINAL point after the forced
+    # liquidation (spec 4.2: metrics must reflect the settlement)
+    assert len(out["equity_full"]) == steps + 1
     assert "forced_liquidations" in out
 
 
@@ -771,9 +791,12 @@ def test_candle_guard_runs_pipeline_once_per_candle():
     feed.process = fixed
     runs0 = eng.agents["orchestrator"].runs
     eng.run_cycle()
-    assert eng.agents["orchestrator"].runs == runs0 + len(eng.config.symbols)
+    # v1.5: the orchestrator runs TWICE per symbol (fill phase at the open
+    # + decide phase at the close) - spec 4.7's separable timeline
+    assert eng.agents["orchestrator"].runs == runs0 + 2 * len(eng.config.symbols)
+    runs1 = eng.agents["orchestrator"].runs   # after the first cycle
     eng.run_cycle()   # SAME candle timestamps -> nothing re-analysed
-    assert eng.agents["orchestrator"].runs == runs0 + len(eng.config.symbols)
+    assert eng.agents["orchestrator"].runs == runs1   # guard skipped everything
     assert eng.cycles_skipped == 1
     assert eng.cycles_run == 1
 
@@ -803,8 +826,10 @@ def test_ablation_builds_system_up_family_by_family(engine):
     assert [r["stage"] for r in results] == [
         "baseline_trend_only", "plus_momentum_family", "plus_reversion_family",
         "plus_flow_family", "full_system"]
-    # baseline has zero families -> no trades at all
-    assert results[0]["n_trades"] == 0
+    # v1.5 (spec 4.8): the baseline is a REAL trend-only policy that
+    # trades - the old zero-family "baseline" was a no-trade control
+    assert results[0]["n_trades"] > 0
+    assert results[0]["classification"] == "baseline"
     # the aggregator's families setting must be restored afterwards
     assert engine.agents["aggregator"].enabled_families is None
 
