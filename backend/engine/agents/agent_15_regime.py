@@ -15,6 +15,12 @@ v1.4: the regime agent is a DESCRIPTIVE CLASSIFIER - it emits
 direction="abstain" (Section 5 contract: a classifier may abstain) and
 reports the higher-timeframe context in its evidence. It abstains when
 its inputs are invalid instead of classifying from synthetic zeros.
+
+v1.5 (spec 6.4): regime transitions use HYSTERESIS - a new candidate
+regime must persist for config.regime_hold_bars consecutive cycles
+before the label switches (high_volatility switches immediately, for
+safety). Crossing a single threshold used to flip the label cycle by
+cycle in ranging markets, which made any downstream adaptation noisy.
 """
 from ..base_agent import BaseAgent
 
@@ -26,6 +32,10 @@ class RegimeAgent(BaseAgent):
     horizon = "session"
     invalidation = "The regime label flips on the next classification"
     description = "Classifies market regime and adapts the aggregator weights."
+
+    def __init__(self, bus, config):
+        super().__init__(bus, config)
+        self._state = {}   # v1.5 hysteresis: symbol -> {"current", "candidate", "since"}
 
     def process(self, ctx):
         f = ctx["features"]
@@ -58,6 +68,27 @@ class RegimeAgent(BaseAgent):
                      "flow_family": 1.2,
                      "trend": 0.7, "momentum": 0.8, "mean_reversion": 1.4,
                      "volatility": 1.2}
+        # v1.5 (spec 6.4): HYSTERESIS - a new candidate label must persist
+        # config.regime_hold_bars consecutive classifications before the
+        # regime switches (high_volatility switches immediately for
+        # safety). Crossing a single threshold used to flip the label
+        # cycle by cycle in ranging markets.
+        key = ctx.get("symbol", "_")
+        st = self._state.setdefault(key, {"current": "ranging",
+                                          "candidate": None, "since": 0})
+        hold = max(int(getattr(self.config, "regime_hold_bars", 2)), 1)
+        if regime != st["current"]:
+            if regime == "high_volatility":
+                st.update(current=regime, candidate=None, since=0)
+            elif st["candidate"] == regime:
+                st["since"] += 1
+                if st["since"] >= hold:
+                    st.update(current=regime, candidate=None, since=0)
+            else:
+                st.update(candidate=regime, since=1)
+        else:
+            st.update(candidate=None, since=0)
+        regime = st["current"]
         return {"agent": "regime", "direction": "abstain", "strength": 0.0,
                 "abstain_reason": "descriptive classifier - modifier role, never a directional vote",
                 "regime": regime, "hints": hints,

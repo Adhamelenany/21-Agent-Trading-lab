@@ -13,6 +13,16 @@ high_volatility regime, so those paths were never exercised in any demo
 or backtest. Now per-bar innovations are standardized Student-t(6) (fat
 tails, kurtosis ~ 6) and per-bar sigma follows a GARCH(1,1) (volatility
 clustering, alpha+beta = 0.98).
+
+v1.5 (spec 6.9 / T28): the wick/volume generators were seeded by the
+series LENGTH alone, so two symbols with equal-length history shared
+IDENTICAL wick/volume patterns - an artificial cross-asset correlation.
+Each stream is now seeded from crc32(symbol|stream) mixed with the
+length, and running the simulator twice reproduces the exact same bars.
+The bars frame is trimmed to a bounded rolling window (the old concat
+appended forever). NOTE: timestamps advance one 1-minute bar per engine
+cycle (~1.5 s) - this is disclosed accelerated time, not real market
+time (bar_meta carries the same disclosure).
 """
 import zlib
 
@@ -50,7 +60,7 @@ class MarketSimulator:
                 "drift": drift,
                 "vol": vol,
                 "price": prices[-1],
-                "bars": self._to_frame(prices, end - timedelta(minutes=len(prices))),
+                "bars": self._to_frame(prices, end - timedelta(minutes=len(prices)), sym),
             }
 
     @staticmethod
@@ -75,14 +85,25 @@ class MarketSimulator:
         return st["drift"] + shock
 
     @staticmethod
-    def _to_frame(prices, start):
+    def _seed_for(symbol, stream, n):
+        """v1.5 (spec 6.9/T28): per-symbol, per-stream seed mixed with the
+        length. The old seeds were the series LENGTH alone, so two symbols
+        with equal-length history shared IDENTICAL wick/volume patterns -
+        an artificial cross-asset correlation."""
+        base = zlib.crc32(f"{symbol}|{stream}".encode("utf-8"))
+        return int((base ^ (n * 2654435761)) % (2 ** 32))
+
+    @staticmethod
+    def _to_frame(prices, start, symbol):
         n = len(prices)
         closes = np.array(prices)
         opens = np.concatenate([[closes[0]], closes[:-1]])
-        wick = np.abs(np.random.default_rng(n).normal(0, 0.0015, n)) + 1e-4
+        wick = np.abs(np.random.default_rng(
+            MarketSimulator._seed_for(symbol, "wick", n)).normal(0, 0.0015, n)) + 1e-4
         highs = np.maximum(opens, closes) * (1 + wick)
         lows = np.minimum(opens, closes) * (1 - wick)
-        vols = np.exp(np.random.default_rng(n + 1).normal(11.0, 0.4, n))
+        vols = np.exp(np.random.default_rng(
+            MarketSimulator._seed_for(symbol, "volume", n)).normal(11.0, 0.4, n))
         idx = pd.date_range(start=start, periods=n, freq="1min")
         return pd.DataFrame({"open": opens, "high": highs, "low": lows,
                              "close": closes, "volume": vols}, index=idx)
@@ -102,6 +123,11 @@ class MarketSimulator:
             "volume": [float(np.exp(st["rng"].normal(11.0, 0.4)))],
         }, index=[ts])
         st["bars"] = pd.concat([st["bars"], row])
+        # v1.5: bounded rolling window - the old concat appended forever,
+        # O(n) copy per step on an unbounded frame
+        keep = max(int(getattr(self.config, "history_bars", 400)) + 200, 600)
+        if len(st["bars"]) > keep * 2:
+            st["bars"] = st["bars"].tail(keep)
 
     def get_bars(self, symbol):
         return self.state[symbol]["bars"]

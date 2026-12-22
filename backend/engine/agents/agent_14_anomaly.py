@@ -10,6 +10,11 @@ the bar's own range - a feed problem) from a MARKET SHOCK (a huge return
 with a matching candle range). Only a market shock halves the fusion
 strength; a data anomaly is routed to the data-quality gate instead.
 Abstains when the volatility history is too short.
+
+v1.5 (spec 4.6): a DATA anomaly now actually RAISES the shared monotonic
+DataQualityState (severity blocked + reason code) - the v1.4 routing was
+a note in transit, and the risk manager's gate never saw it. The same
+state reaches health and the dashboard.
 """
 from ..base_agent import BaseAgent
 
@@ -48,6 +53,20 @@ class AnomalyAgent(BaseAgent):
         if rng < 2.0 * f["vol20"]:
             a_type, note, damp = "data", \
                 "impossible return for the bar's range - likely a data event (routed to the quality gate)", False
+            # v1.5 (spec 4.6): a DATA anomaly must actually RAISE the data
+            # quality state - the v1.4 routing was a note in transit, and
+            # the risk manager's gate never saw it.
+            try:
+                dq_agent = ctx["agents"]["data_quality"]
+                st = dq_agent.state_for(ctx.get("symbol", "?"))
+                st.raise_severity("blocked", "data_anomaly_impossible_return",
+                                  affected_features=["ret1", "zscore"])
+                ctx["data_quality_state"] = st.to_dict()
+                dq = ctx.setdefault("data_quality", {})
+                dq["severity"] = st.severity
+                dq["blocks_new_entries"] = st.blocks_new_entries()
+            except (KeyError, AttributeError):
+                pass  # isolation contexts without the shared agent - the note stays
         else:
             a_type, note, damp = "market_shock", \
                 "market shock flagged - confidence halved", True

@@ -14,11 +14,21 @@ Design constraints (deterministic, offline-safe):
 - scoring is a fixed word lexicon: reproducible, auditable, unit-testable
   (a "real" LLM sentiment API can be plugged in behind get_headlines
   later without touching the agent).
+
+v1.5 (spec 6.1): RECENCY + DEDUP - headlines older than MAX_AGE_HOURS
+(48h) or without a parseable recent date are REJECTED (stale news must
+never weight a live decision), and duplicate normalized titles are
+dropped so a repeated headline cannot double its lexicon weight. Each
+kept item carries age_hours as an evidence trace. Full event
+classification / negation handling stays out of scope until a proper
+point-in-time historical news source exists (the spec's own P2 gate:
+prove out-of-sample value or keep it disabled).
 """
 import re
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 
 POSITIVE_WORDS = {
     "record", "profit", "profits", "surge", "surges", "soar", "soars",
@@ -41,6 +51,9 @@ NEGATIVE_WORDS = {
 
 class NewsFeed:
     FAILURE_TTL = 60.0  # seconds to remember a failed fetch
+    # v1.5 (spec 6.1): headlines older than this are REJECTED - stale news
+    # must never weight a live decision. None disables the filter.
+    MAX_AGE_HOURS = 48.0
 
     def __init__(self, config):
         self.config = config
@@ -80,12 +93,37 @@ class NewsFeed:
                 data = resp.read()
             root = ET.fromstring(data)
             max_items = int(getattr(self.config, "news_max_headlines", 15))
+            seen_titles = set()
+            now_dt = datetime.now(timezone.utc)
             for item in root.iter("item"):
                 title = (item.findtext("title") or "").strip()
                 pub = (item.findtext("pubDate") or "").strip()
-                if title:
-                    items.append({"title": re.sub(r"\s+", " ", title),
-                                  "published": pub})
+                if not title:
+                    continue
+                title = re.sub(r"\s+", " ", title)
+                # v1.5 spec 6.1: dedup by normalized title - a repeated
+                # headline must not double its lexicon weight
+                key = title.lower()
+                if key in seen_titles:
+                    continue
+                seen_titles.add(key)
+                # recency: parse the pub date; undated or stale items are
+                # rejected (stale news must not weight a live decision)
+                age_h = None
+                try:
+                    from email.utils import parsedate_to_datetime
+                    dt = parsedate_to_datetime(pub)
+                    if dt is not None:
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                        age_h = (now_dt - dt.astimezone(timezone.utc)).total_seconds() / 3600.0
+                except (TypeError, ValueError):
+                    age_h = None
+                if self.MAX_AGE_HOURS is not None and \
+                        (age_h is None or age_h > self.MAX_AGE_HOURS):
+                    continue
+                items.append({"title": title, "published": pub,
+                              "age_hours": round(age_h, 1) if age_h is not None else None})
                 if len(items) >= max_items:
                     break
             self._cache[symbol] = {"items": items, "ts": now,
