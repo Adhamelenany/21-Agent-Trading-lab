@@ -1,24 +1,119 @@
 """Agent 05/21 - Data Quality (analytical).
 
-Validates and cleans the bars: drops NaN rows, removes non-positive
-prices, reports how many rows were removed.
+v1.3: full OHLCV integrity gate. The old version only dropped NaN/non-
+positive closes, so an analyst could vote with high confidence on bars
+that were structurally impossible (high < close), duplicated, out of
+order, or stale. Checks now cover:
+- NaN rows / non-positive prices in open/high/low/close (dropped);
+- OHLC structure: high >= max(open, close), low <= min(open, close),
+  high >= low (violations dropped - impossible bars);
+- volume missing or negative (repaired to 0.0, counted);
+- duplicate timestamps (deduplicated, keep last) and a non-monotonic
+  index (counted);
+- unexpected time gaps (> 5x the median bar interval - REPORTED only:
+  sessions genuinely gap, dropping bars would silently misalign);
+- staleness of the last bar vs wall clock (live mode only; replay /
+  backtest contexts are exempt - their timestamps are historical).
+Violating price rows are dropped, duplicates deduplicated; the remaining
+findings are REPORTED via ctx["data_quality"] so downstream agents and
+the dashboard can see when an input is degraded instead of silently
+trusting it.
+
+v1.4: a DatetimeIndex is PRESERVED end to end - the old unconditional
+reset_index silently broke every session-aware feature downstream
+(vwap_session fell back to a rolling window) and made the new
+multi-timeframe context impossible. ctx["data_quality"] is now also
+enforced downstream: the risk manager blocks NEW orders on degraded
+input (acceptance #2), while risk-reducing orders still pass.
 """
+from datetime import datetime, timezone
+
+import pandas as pd
+
 from ..base_agent import BaseAgent
+
+CORE = ["open", "high", "low", "close"]
 
 
 class DataQualityAgent(BaseAgent):
     id = "data_quality"
     name = "Data Quality"
     role = "analytical"
-    description = "Validates OHLCV data (NaNs, gaps, bad prices) before analysis."
+    description = "Validates OHLCV data (structure, duplicates, gaps, staleness) before analysis."
 
     def process(self, ctx):
         df = ctx["bars"]
         rows_in = len(df)
-        bad = int(df["close"].isna().sum() + (df["close"] <= 0).sum())
-        df = df.dropna()
-        df = df[df["close"] > 0].reset_index(drop=True)
+        issues = {"nan_rows": 0, "bad_prices": 0, "ohlc_violations": 0,
+                  "bad_volume": 0, "duplicate_ts": 0, "non_monotonic": 0,
+                  "time_gaps": 0, "stale_bar": 0}
+        if rows_in == 0 or not all(c in df.columns for c in CORE):
+            ctx["bars"] = df
+            ctx["data_quality"] = {"ok": False, "issues": issues,
+                                   "reason": "empty frame or missing columns"}
+            return {"agent": "data_quality", "rows_in": int(rows_in),
+                    "rows_out": 0, "issues": issues, "status": "empty"}
+
+        # --- price sanity -------------------------------------------------
+        nan_mask = df[CORE].isna().any(axis=1)
+        issues["nan_rows"] = int(nan_mask.sum())
+        bad_price_mask = (df[CORE] <= 0).any(axis=1)
+        issues["bad_prices"] = int(bad_price_mask.sum())
+        bad_ohlc = ((df["high"] < df[["open", "close"]].max(axis=1))
+                    | (df["low"] > df[["open", "close"]].min(axis=1))
+                    | (df["high"] < df["low"]))
+        issues["ohlc_violations"] = int(bad_ohlc.sum())
+
+        # --- volume (counted on the ORIGINAL frame: it is diagnostic, and
+        #     rows dropped for price violations may also carry bad volume) --
+        vol_bad = df["volume"].isna() | (df["volume"] < 0)
+        issues["bad_volume"] = int(vol_bad.sum())
+
+        df = df[~(nan_mask | bad_price_mask | bad_ohlc)]
+        df = df.assign(volume=df["volume"].fillna(0.0).clip(lower=0.0))
+
+        # --- timestamp integrity ------------------------------------------
+        idx = df.index
+        if hasattr(idx, "duplicated"):
+            issues["duplicate_ts"] = int(idx.duplicated().sum())
+            df = df[~idx.duplicated(keep="last")]
+        if isinstance(df.index, pd.DatetimeIndex):
+            diffs = df.index.to_series().diff().dropna()
+            issues["non_monotonic"] = int((diffs < pd.Timedelta(0)).sum())
+            df = df[df.index.to_series().diff().fillna(pd.Timedelta(0)) >= pd.Timedelta(0)]
+            diffs = df.index.to_series().diff().dropna()
+            if len(diffs) and diffs.median() > pd.Timedelta(0):
+                issues["time_gaps"] = int((diffs > 5 * diffs.median()).sum())
+            # staleness: only meaningful in live mode - replay/backtest
+            # contexts set ctx["replay"] (their timestamps are historical)
+            if not ctx.get("replay"):
+                try:
+                    last = df.index[-1]
+                    if last.tzinfo is None:
+                        last = last.tz_localize(timezone.utc)
+                    now = datetime.now(timezone.utc)
+                    median = diffs.median() if len(diffs) else pd.Timedelta(minutes=1)
+                    grace = max(5 * median, pd.Timedelta(minutes=5))
+                    if now - last > grace:
+                        issues["stale_bar"] = 1
+                except (TypeError, ValueError, IndexError):
+                    pass  # exotic index -> skip staleness, never crash the pipeline
+
+        # v1.4: a DatetimeIndex is PRESERVED end to end. The unconditional
+        # reset_index silently broke every session-aware feature downstream
+        # (vwap_session fell back to a rolling window) and made the new
+        # multi-timeframe context impossible.
+        if not isinstance(df.index, pd.DatetimeIndex):
+            df = df.reset_index(drop=True)
         ctx["bars"] = df
+
+        severe = (issues["ohlc_violations"] + issues["bad_prices"]
+                  + issues["duplicate_ts"] + issues["non_monotonic"]
+                  + issues["stale_bar"])
+        status = "ok" if rows_in == len(df) and severe == 0 else (
+            "degraded" if severe else "cleaned")
+        ctx["data_quality"] = {"ok": status == "ok", "issues": issues,
+                               "status": status}
         return {"agent": "data_quality", "rows_in": int(rows_in),
-                "rows_out": int(len(df)), "bad_values": bad,
-                "status": "ok" if rows_in == len(df) else "cleaned"}
+                "rows_out": int(len(df)), "issues": issues,
+                "status": status}

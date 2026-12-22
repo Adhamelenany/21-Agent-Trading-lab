@@ -1,6 +1,10 @@
 """Agent 10/21 - Volume (analytical).
 
 Confirms (or rejects) price moves with OBV slope and VWAP deviation.
+
+v1.4 (review Section 5 + Section 9.1): abstains when the session-anchored
+VWAP is unavailable or OBV history is too short, and reports the volume
+type so tick volume is never read as base volume.
 """
 from ..base_agent import BaseAgent
 
@@ -9,16 +13,24 @@ class VolumeAgent(BaseAgent):
     id = "volume"
     name = "Volume Analyst"
     role = "analytical"
-    description = "Volume/price confirmation via OBV slope and VWAP deviation."
+    horizon = "intraday"
+    invalidation = "OBV slope flips sign against the vote"
+    description = "Volume/price confirmation via OBV slope and session VWAP deviation."
 
     def process(self, ctx):
         f = ctx["features"]
-        if f["vwap"] <= 0:
-            return {"agent": "volume", "direction": "neutral", "strength": 0.0,
-                    "note": "VWAP unavailable"}
+        val = ctx.get("feature_validity", {})
+        vtype = self.config.volume_type_for(ctx["symbol"])
+        if not (val.get("vwap") and val.get("obv_slope")):
+            return {"agent": "volume", "direction": "abstain", "strength": 0.0,
+                    "abstain_reason": "VWAP/OBV unavailable for this session",
+                    "volume_type": vtype, "evidence": []}
         dev = f["close"] / f["vwap"] - 1.0
         obv_up = f["obv_slope"] > 0
         above = dev > 0
+        evidence = [{"metric": "obv_slope", "value": f["obv_slope"]},
+                    {"metric": "vwap_dev", "value": round(dev, 6)},
+                    {"metric": "volume_type", "value": vtype}]
         if obv_up and above:
             d, s = "long", min(1.0, abs(dev) * 40)
         elif (not obv_up) and (not above):
@@ -26,4 +38,5 @@ class VolumeAgent(BaseAgent):
         else:
             d, s = "neutral", 0.0
         return {"agent": "volume", "direction": d, "strength": round(s, 3),
-                "note": f"OBV slope {f['obv_slope']:.0f}, VWAP dev {dev:.2%}"}
+                "note": f"OBV slope {f['obv_slope']:.0f}, VWAP dev {dev:.2%}, volume={vtype}",
+                "volume_type": vtype, "evidence": evidence}

@@ -1,12 +1,20 @@
 """Engine configuration, loaded from config/config.json (with defaults).
 
-v1.2: per-asset-class trading costs (crypto/equity/fx - a single global
-commission was wrong three ways), the bar frequency used to annualize
-performance metrics, and the window requested from the real data feed.
+v1.3 (Research Integrity Release):
+- per-asset-CLASS trading calendar for metric annualization. The old
+  252*390 equity-session factor was applied to every symbol: on 1-minute
+  bars BTC actually trades ~525,600 bars/year and FX ~374,400, so BTC
+  volatility was understated by sqrt(525600/98280) ~ 2.31x and FX by
+  ~1.95x. Annualization now follows the instrument's own calendar.
+- stop-order slippage multiplier: a stop that triggers intrabar becomes
+  a market order and pays the spread - flat slippage on stop fills
+  flattered the risk model.
+- news feed settings for the real-news sentiment agent (independent
+  information source, no longer a second momentum reading).
 """
 import json
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as dataclass_fields
 
 
 @dataclass
@@ -42,25 +50,72 @@ class EngineConfig:
         "BTC/USD": 64000.0, "AAPL": 225.0, "EUR/USD": 1.08})
     real_symbol_map: dict = field(default_factory=lambda: {
         "BTC/USD": "BTC-USD", "AAPL": "AAPL", "EUR/USD": "EURUSD=X"})
+    # v1.3: stop fills are market orders after an intrabar trigger; they
+    # pay the spread on top of normal slippage.
+    stop_slippage_mult: float = 2.0
+    # v1.3: real-news feed for the sentiment agent.
+    news_refresh_seconds: float = 300.0
+    news_max_headlines: int = 15
+    # v1.3: trading minutes per YEAR per asset class. Annualization must
+    # follow the instrument's calendar, not the equity session.
+    class_calendar: dict = field(default_factory=lambda: {
+        "crypto": 365 * 24 * 60,        # 525,600 1-min bars/year (24/7)
+        "equity": 252 * 390,            # 98,280 (US cash session)
+        "fx":     24 * 5 * 60 * 52,     # 374,400 (24/5)
+    })
+    # v1.4 (review Table 7 - Cost Stress): multiplier applied to every
+    # commission/slippage. The research lab sweeps 1x / 1.5x / 2x to show
+    # whether the strategy survives realistic or worse execution costs.
+    cost_multiplier: float = 1.0
+    # v1.4 (review Section 9.1): what the volume column MEANS per asset
+    # class - treating tick volume as base volume misleads flow analysis.
+    class_volume_type: dict = field(default_factory=lambda: {
+        "crypto": "base_volume", "equity": "base_volume", "fx": "tick_volume"})
+    # v1.4 (API-surface merge): validation knobs. backtest_modes lists the
+    # modes POST /api/backtest runs when the request body omits them
+    # (non-replay modes map onto the Research Validation Lab); wf_folds /
+    # mc_paths / mc_block parameterize the walk-forward and Monte Carlo runs.
+    backtest_modes: list = field(default_factory=lambda: ["replay"])
+    wf_folds: int = 4
+    mc_paths: int = 1000
+    mc_block: int = 20
 
     @property
     def bars_per_year(self):
-        """Annualization factor base for Sharpe/vol given the bar frequency.
-
-        Metrics computed on per-bar returns must be annualized with
-        sqrt(bars_per_year). The old code always used sqrt(252), i.e. it
-        treated every 1-minute equity point as a trading day - every
-        Sharpe it reported was wrong by sqrt(390) ~ 19.75x.
-        """
+        """DEFAULT annualization base (equity calendar) for backward
+        compatibility. New code should use bars_per_year_for(symbol) or
+        bars_per_year_portfolio() - a single factor across BTC/equity/FX
+        misstated BTC vol by ~2.31x and FX vol by ~1.95x."""
         minutes_per_day = 390.0 / max(self.bar_minutes, 1e-9)
         return 252.0 * minutes_per_day
 
+    def bars_per_year_for(self, symbol):
+        """Annualization base for ONE symbol, from its asset class calendar."""
+        mpy = float(self.class_calendar.get(
+            self.symbol_class.get(symbol, ""), 252 * 390))
+        return mpy / max(self.bar_minutes, 1e-9)
+
+    def bars_per_year_portfolio(self, symbols=None):
+        """Annualization base for a MIXED portfolio. The equity curve is
+        sampled on the COMMON timeline of all symbols (the intersection of
+        their sessions), so the most conservative (smallest) per-symbol
+        factor is the honest one."""
+        syms = list(symbols) if symbols else list(self.symbols)
+        vals = [self.bars_per_year_for(s) for s in syms]
+        return float(min(vals)) if vals else self.bars_per_year
+
     def cost_for(self, symbol):
         """(commission_bps, slippage_bps) for a symbol via its asset class,
-        falling back to the global commission_bps / slippage_bps."""
+        falling back to the global commission_bps / slippage_bps. v1.4: both
+        are scaled by cost_multiplier (the Cost Stress sweep sets 1.5 / 2.0)."""
         costs = self.class_costs.get(self.symbol_class.get(symbol, "")) or {}
-        return (float(costs.get("commission_bps", self.commission_bps)),
-                float(costs.get("slippage_bps", self.slippage_bps)))
+        m = max(float(getattr(self, "cost_multiplier", 1.0)), 0.0)
+        return (float(costs.get("commission_bps", self.commission_bps)) * m,
+                float(costs.get("slippage_bps", self.slippage_bps)) * m)
+
+    def volume_type_for(self, symbol):
+        """What the volume column means for this symbol (base vs tick volume)."""
+        return self.class_volume_type.get(self.symbol_class.get(symbol, ""), "unknown")
 
     @staticmethod
     def load(path=None):
@@ -73,5 +128,14 @@ class EngineConfig:
             if c and os.path.exists(c):
                 with open(c) as f:
                     data = json.load(f)
-                return EngineConfig(**data)
+                # v1.4: unknown keys in the config file must never crash the
+                # engine (a stale extra key from an older deployment used to
+                # raise TypeError before any cycle could run). They are
+                # dropped loudly - printed, not silently swallowed.
+                known = {f.name for f in dataclass_fields(EngineConfig)}
+                unknown = sorted(set(data) - known)
+                if unknown:
+                    print(f"[config] ignoring unknown keys: {', '.join(unknown)}")
+                return EngineConfig(**{k: v for k, v in data.items()
+                                       if k in known})
         return EngineConfig()

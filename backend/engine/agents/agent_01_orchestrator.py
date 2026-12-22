@@ -22,6 +22,14 @@ class OrchestratorAgent(BaseAgent):
 
     def process(self, ctx):
         agents = ctx["agents"]
+        # v1.4: seed the previous cycle's regime label so every analyst's
+        # contract output carries regime_context (Section 5) without any
+        # look-ahead - it is the LAST completed cycle's classification.
+        agg = agents.get("aggregator")
+        if agg is not None and hasattr(agg, "by_symbol"):
+            prev = agg.by_symbol.get(ctx.get("symbol")) or {}
+            if prev.get("regime"):
+                ctx.setdefault("regime_ctx", prev.get("regime"))
         votes = []
         ctx["votes"] = votes  # shared with the aggregator agent
         for aid in self.ORDER:
