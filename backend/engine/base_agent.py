@@ -16,11 +16,18 @@ external review requires, so outputs are comparable and auditable:
   (self-evidence, never derived from vote agreement) until it is
   calibrated out-of-sample; agents may override it.
 - version pins the rule version so every decision is reproducible.
+
+v1.5 status contract (spec 4.5): every output ALSO carries
+status = success | abstain | error | skipped. The error branch now tags
+"error" WITH an error_code - the old error dict {"agent", "error"} had no
+status, so the orchestrator appended it to votes and the aggregator
+diluted its family score with a phantom neutral. Errors and abstentions
+are the ABSENCE of evidence, never a neutral vote.
 """
 import time
 import traceback
 
-CONTRACT_VERSION = "1.4"
+CONTRACT_VERSION = "1.5"
 
 
 class BaseAgent:
@@ -51,13 +58,17 @@ class BaseAgent:
             self.last_output = out
             self.status = "ok"
             if isinstance(out, dict):
+                if "status" not in out:
+                    out["status"] = "abstain" if out.get("direction") == "abstain" \
+                        else "success"
                 if self.role == "analytical":
                     self._decorate(out, ctx)
                 self.bus.publish(f"agent.{self.id}", out)
         except Exception as exc:
             self.status = "error"
             self.last_error = f"{type(exc).__name__}: {exc}"
-            out = {"agent": self.id, "error": self.last_error}
+            out = {"agent": self.id, "status": "error",
+                   "error_code": type(exc).__name__, "error": self.last_error}
             traceback.print_exc()
         finally:
             self.last_run_ts = time.time()

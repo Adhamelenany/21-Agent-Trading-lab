@@ -11,10 +11,24 @@ v1.3 (Research Integrity Release):
   flattered the risk model.
 - news feed settings for the real-news sentiment agent (independent
   information source, no longer a second momentum reading).
+
+v1.5 (spec 4.4/5.3/6.4/6.5/5.7):
+- safety gates: min_families_agree (family quorum before any new entry),
+  conflict thresholds with an explicit size factor at medium conflict;
+- explicit source policy: allow_simulator_fallback must be true to permit
+  the old silent real->simulator fallback; the default is a hard failure;
+- regime_hold_bars: regime hysteresis (6.4);
+- target_vol REMOVED (6.5): it had no consumer, so it only implied a
+  volatility control that did not exist;
+- local-safe API defaults: api_host 127.0.0.1, restricted CORS (5.7).
 """
 import json
 import os
 from dataclasses import dataclass, field, fields as dataclass_fields
+
+# Bumped whenever execution/stop/liquidation semantics change, so results
+# produced by different engines are never compared silently (spec 12).
+SEMANTICS_VERSION = "v1.5-intrabar-stop-fill-unified-clock-conflict-gates"
 
 
 @dataclass
@@ -41,9 +55,21 @@ class EngineConfig:
     history_bars: int = 400            # rolling window fed to agents
     max_position_pct: float = 0.25     # max fraction of equity per symbol
     risk_per_trade: float = 0.01       # equity fraction lost at a 2-sigma stop
-    target_vol: float = 0.15
     gross_exposure_cap: float = 0.75   # max sum(|notional|) across all symbols / equity
     max_drawdown_pct: float = 0.10     # circuit breaker: trip at -10% from peak
+    # v1.5 (spec 4.4) safety gates on NEW entries:
+    min_families_agree: int = 2        # family quorum before any new entry
+    conflict_block_level: str = "high"      # conflict level that blocks new entries
+    conflict_size_factor: float = 0.5       # size multiplier at medium conflict
+    # v1.5 (spec 5.3) explicit source policy: a missing real feed is a hard
+    # error unless this is set; any fallback is announced in bar_meta.
+    allow_simulator_fallback: bool = False
+    # v1.5 (spec 6.4) regime hysteresis: a new label must persist this many
+    # consecutive classifications before the regime switches.
+    regime_hold_bars: int = 2
+    # v1.5 (spec 5.7) local-safe API defaults.
+    api_host: str = "127.0.0.1"
+    cors_origins: list = field(default_factory=lambda: ["http://localhost:3000"])
     api_key: str = None                # if set, POST endpoints need X-API-Key header
     persist_path: str = ""             # e.g. "state/state.json"; empty = no persistence
     sim_start_prices: dict = field(default_factory=lambda: {
