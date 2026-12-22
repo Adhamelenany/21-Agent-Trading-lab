@@ -24,13 +24,41 @@ v1.3 (Research Integrity Release):
   isolation.
 - RESEARCH SUITE: ablation + walk-forward + Monte Carlo on the same
   isolated copy (POST /api/research, GET /api/research/status).
+
+v1.5 (spec 4.1/4.7/5.3/5.5/5.6/5.8):
+- TWO-PHASE cycle: fills happen for ALL symbols at their bar OPEN first,
+  the portfolio is marked with all fresh closes, and only then do
+  decisions run - every risk decision sees a synchronized portfolio
+  (T05), never cycle-N-1 marks depending on symbol order.
+- Persistence v2 (spec 5.5): schema version, the execution queue,
+  per-symbol last FINAL timestamps, the equity curve, the trade-id
+  sequence and every position field survive a restart; writes are atomic
+  with fsync; the loaded state is consistency-checked and restore errors
+  surface in health instead of being swallowed (T18/T19).
+- health_status() (spec 5.6): /api/health derives healthy/degraded/
+  critical from real indicators - agent errors, data freshness, DQ
+  severity, persistence errors, the breaker - never a constant ok.
+- No silent real->simulator fallback (spec 5.3/T16): _fetch_frames
+  refuses to substitute simulator bars when source='real' unless the
+  explicit allow_simulator_fallback flag is set; the per-symbol source
+  travels in the result manifest.
+- Named research modes (spec 5.8): start_research(modes=[...]) runs ONLY
+  the named experiments via research.run_mode; the full suite is the
+  explicit research_suite mode.
+- snapshot() carries semantics_version so results from different engines
+  are never compared silently (spec 12).
 """
 import copy
 import json
+import math
 import os
 import threading
 import time
 from datetime import datetime, timezone
+
+from .config import SEMANTICS_VERSION
+
+STATE_SCHEMA_VERSION = 2
 
 
 class Engine:
@@ -47,6 +75,8 @@ class Engine:
         self.backtest_running = False
         self.backtest_result = None
         self.backtest_error = None
+        self.last_persist_error = None
+        self.state_restored_ok = True
         self.research_running = False
         self.research_result = None
         self.research_error = None
@@ -67,40 +97,83 @@ class Engine:
             with open(path) as f:
                 st = json.load(f)
         except (OSError, ValueError):
-            return  # corrupt state file -> start fresh, never crash the engine
-        self.cycle = int(st.get("cycle", 0))
-        pf = self.agents["portfolio"]
-        pf.cash = float(st.get("cash", pf.cash))
-        pf.positions = {s: {"qty": float(p["qty"]), "avg": float(p["avg"]),
-                            "stop_price": p.get("stop_price")}
-                        for s, p in st.get("positions", {}).items()}
-        pf.trades = list(st.get("trades", []))
-        pf.peak_equity = float(st.get("peak_equity", pf.peak_equity))
-        pf.last_price = {s: float(v) for s, v in st.get("last_price", {}).items()}
-        pf.breaker_tripped = bool(st.get("breaker_tripped", False))
-
-    def save_state(self):
-        path = self._state_file
-        if not path:
+            self.state_restored_ok = False
+            self.last_persist_error = "state file corrupt - starting fresh"
             return
+        try:
+            self.cycle = int(st.get("cycle", 0))
+            pf = self.agents["portfolio"]
+            pf.cash = float(st.get("cash", pf.cash))
+            pf.positions = st.get("positions", {})
+            pf.trades = list(st.get("trades", []))
+            pf.peak_equity = float(st.get("peak_equity", pf.peak_equity))
+            pf.last_price = {s: float(v) for s, v in st.get("last_price", {}).items()}
+            pf.breaker_tripped = bool(st.get("breaker_tripped", False))
+            pf._trade_seq = int(st.get("trade_seq", 0))
+            pf.equity_curve = list(st.get("equity_curve", []))
+            self.agents["execution"].pending = st.get("pending_orders", {})
+            for s, t in st.get("last_final_ts", {}).items():
+                self.agents["data_feed"].last_final_ts[s] = t
+        except (ValueError, TypeError, KeyError) as exc:
+            # inconsistent state: refuse to resume trading from it (5.5)
+            self.state_restored_ok = False
+            self.last_persist_error = f"inconsistent state discarded: {exc}"
+            return
+        # consistency check: every quantity must be finite
+        vals = [pf.cash, pf.peak_equity] + \
+            [float(p.get("qty", 0.0)) for p in pf.positions.values()] + \
+            [float(p.get("avg", 0.0)) for p in pf.positions.values()]
+        if not all(math.isfinite(v) for v in vals):
+            self.state_restored_ok = False
+            self.last_persist_error = "non-finite quantities in state - discarded"
+            self.cycle = 0
+            pf.cash = float(self.config.initial_capital)
+            pf.positions = {}
+            pf.trades = []
+            pf.peak_equity = float(self.config.initial_capital)
+            pf.last_price = {}
+            pf.breaker_tripped = False
+
+    def _save_dict(self):
         pf = self.agents["portfolio"]
-        st = {
+        feed = self.agents["data_feed"]
+        return {
+            "schema_version": STATE_SCHEMA_VERSION,
+            "semantics_version": SEMANTICS_VERSION,
             "cycle": self.cycle,
             "cash": pf.cash,
             "positions": pf.positions,
-            "trades": pf.trades[-200:],
+            "trades": pf.trades[-500:],
             "peak_equity": pf.peak_equity,
             "last_price": pf.last_price,
             "breaker_tripped": pf.breaker_tripped,
+            "trade_seq": pf._trade_seq,
+            "equity_curve": pf.equity_curve[-1000:],
+            "pending_orders": self.agents["execution"].pending,
+            "last_final_ts": {s: str(t) for s, t in feed.last_final_ts.items()},
+            "saved_at": datetime.now(timezone.utc).isoformat(),
         }
+
+    def save_state(self):
+        """v1.5 (spec 5.5): full-state persistence with schema version -
+        the execution queue, per-symbol last FINAL timestamps, the equity
+        curve, the trade-id sequence and every position field survive a
+        restart; writes are atomic with fsync; failures are surfaced in
+        health instead of being swallowed (T19)."""
+        path = self._state_file
+        if not path:
+            return
         try:
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
             tmp = path + ".tmp"
             with open(tmp, "w") as f:
-                json.dump(st, f)
+                json.dump(self._save_dict(), f)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, path)  # atomic swap
-        except OSError:
-            pass  # persistence is best-effort; trading continues in memory
+            self.last_persist_error = None
+        except OSError as exc:
+            self.last_persist_error = f"{type(exc).__name__}: {exc}"
 
     # ---------------- engine loop ----------------
 
@@ -109,7 +182,11 @@ class Engine:
 
         v1.3: candles are fetched once up front, ALL positions are marked
         to market, and a symbol's pipeline runs ONLY on a bar timestamp
-        the engine has never processed (candle guard)."""
+        the engine has never processed (candle guard).
+
+        v1.5 (spec 4.1/4.7): the guard keys on the last FINAL timestamp,
+        and every cycle is TWO-PHASE - fills for ALL symbols at their bar
+        open first, synchronized portfolio marking, then decisions."""
         with self._lock:
             self.cycle += 1
             now = datetime.now(timezone.utc).isoformat()
@@ -126,7 +203,7 @@ class Engine:
                 if df is None or len(df) == 0:
                     continue
                 bars_by_sym[sym] = df
-                # the feed reports the RAW last-bar timestamp (never a
+                # the feed reports the last FINAL-bar timestamp (never a
                 # positional index) - this is the candle guard's key
                 raw_ts = out.get("last_bar_ts") if isinstance(out, dict) else None
                 ts_by_sym[sym] = raw_ts or (str(df.index[-1]) if len(df.index) else str(len(df)))
@@ -137,8 +214,13 @@ class Engine:
             if closes:
                 pf.mark_to_market(closes)
 
-            # 3) candle guard: analyse each unique bar timestamp once.
-            processed_any = False
+            # 3) candle guard + v1.5 TWO-PHASE cycle (spec 4.1/4.7):
+            #    a unique FINAL bar timestamp is analysed once; fills happen
+            #    for ALL symbols at their bar open first, the portfolio is
+            #    marked with all fresh closes, and only then do decisions
+            #    run - every risk decision sees a synchronized portfolio
+            #    (T05), never cycle-N-1 marks depending on symbol order.
+            fresh = {}
             for sym in self.config.symbols:
                 if sym not in bars_by_sym:
                     continue
@@ -149,11 +231,21 @@ class Engine:
                     # fills at a stale "next open".
                     continue
                 self.last_bar_ts[sym] = ts
-                ctx = {"agents": self.agents, "cycle": self.cycle,
-                       "symbol": sym, "time": now, "bars": bars_by_sym[sym],
-                       "bars_override": True, "bar_ts": ts}
-                self.agents["orchestrator"].run(ctx)
-                processed_any = True
+                fresh[sym] = {"bars": bars_by_sym[sym], "ts": ts}
+            processed_any = bool(fresh)
+            ctxs = {}
+            for sym, info in fresh.items():
+                ctxs[sym] = {"agents": self.agents, "cycle": self.cycle,
+                             "symbol": sym, "time": now, "bars": info["bars"],
+                             "bars_override": True, "bar_ts": info["ts"],
+                             "phase": "fill"}
+            for sym, ctx in ctxs.items():
+                self.agents["orchestrator"].run(ctx)          # fill phase
+            for sym, ctx in ctxs.items():
+                pf.mark_to_market({sym: float(ctx["bars"]["close"].iloc[-1])})
+            for sym, ctx in ctxs.items():
+                ctx["phase"] = "decide"
+                self.agents["orchestrator"].run(ctx)          # decide phase
             if processed_any:
                 self.cycles_run += 1
             else:
@@ -180,14 +272,32 @@ class Engine:
 
     def _fetch_frames(self, feed, bars):
         """Historical frames per symbol, timestamps PRESERVED (the portfolio
-        backtest aligns symbols on their common candle timeline)."""
-        frames = {}
+        backtest aligns symbols on their common candle timeline).
+
+        v1.5 (spec 5.3): source='real' with a missing feed is a HARD error -
+        the old `or feed.real is None` silently substituted simulator bars,
+        producing backtests that looked real but were simulated. A fallback
+        needs the explicit config.allow_simulator_fallback flag, and it is
+        announced in the result manifest."""
+        frames, sources = {}, {}
         for sym in self.config.symbols:
-            if self.config.source == "simulator" or feed.real is None:
-                df = feed.sim.get_bars(sym).tail(bars)
+            if self.config.source == "real":
+                if feed.real is None:
+                    if self.config.allow_simulator_fallback:
+                        frames[sym] = feed.sim.get_bars(sym).tail(bars)
+                        sources[sym] = "simulator (fallback)"
+                    else:
+                        raise RuntimeError(
+                            "source='real' but no real feed is initialized; "
+                            "refusing a silent simulator fallback "
+                            "(set allow_simulator_fallback=true to permit)")
+                else:
+                    frames[sym] = feed.real.get_bars(sym, n=bars)
+                    sources[sym] = "real"
             else:
-                df = feed.real.get_bars(sym, n=bars)
-            frames[sym] = df
+                frames[sym] = feed.sim.get_bars(sym).tail(bars)
+                sources[sym] = "simulator"
+        self._last_fetch_sources = sources
         return frames
 
     def run_backtest(self, bars=500):
@@ -202,7 +312,9 @@ class Engine:
         frames = self._fetch_frames(feed, bars)
         out = agents_copy["backtest"].run(
             {"mode": "backtest", "symbols": frames, "agents": agents_copy})
-        return {"portfolio": out, "symbols": list(frames.keys())}
+        return {"portfolio": out, "symbols": list(frames.keys()),
+                "semantics_version": SEMANTICS_VERSION,
+                "sources": getattr(self, "_last_fetch_sources", {})}
 
     def start_backtest(self, bars=500):
         """Kick off a backtest in a daemon thread; returns False if one is
@@ -229,30 +341,36 @@ class Engine:
                 "error": self.backtest_error,
                 "result": self.backtest_result}
 
-    def run_research(self, bars=500):
-        """Ablation + walk-forward + Monte Carlo on an isolated copy of the
-        agents (never touches live state, never blocks the live loop)."""
-        from .research import run_research_suite
+    def run_research(self, bars=500, modes=None):
+        """Named research modes (spec 5.8) on an isolated copy of the
+        agents (never touches live state, never blocks the live loop).
+        modes=None runs the full explicit research_suite."""
+        from .research import run_mode, run_research_suite
         agents_copy = self._isolated_agents()
         feed = agents_copy["data_feed"]
         frames = self._fetch_frames(feed, bars)
-        return run_research_suite(self.config, agents_copy, frames)
+        if not modes or modes == ["research_suite"]:
+            return run_research_suite(self.config, agents_copy, frames)
+        out = {}
+        for m in modes:
+            out[m] = run_mode(m, self.config, agents_copy, frames)
+        return {"mode": modes, **out}
 
-    def start_research(self, bars=500):
-        """Kick off the research suite in a daemon thread (like the
+    def start_research(self, bars=500, modes=None):
+        """Kick off the named research modes in a daemon thread (like the
         backtest). Poll research_status() for progress/result."""
         with self._lock:
             if self.research_running:
                 return False
             self.research_running = True
             self.research_error = None
-        threading.Thread(target=self._research_job, args=(bars,),
+        threading.Thread(target=self._research_job, args=(bars, modes),
                          daemon=True).start()
         return True
 
-    def _research_job(self, bars):
+    def _research_job(self, bars, modes=None):
         try:
-            self.research_result = self.run_research(bars)
+            self.research_result = self.run_research(bars, modes)
         except Exception as exc:
             self.research_error = f"{type(exc).__name__}: {exc}"
         finally:
@@ -262,6 +380,62 @@ class Engine:
         return {"running": self.research_running,
                 "error": self.research_error,
                 "result": self.research_result}
+
+    def health_status(self):
+        """v1.5 (spec 5.6): derived from real indicators - agent errors,
+        data freshness, DQ severity, persistence state, the breaker. Never
+        a constant ok; exposes no secrets or account data."""
+        reasons, checks = [], {}
+        agents = self.agents
+        err_agents = [a.id for a in agents.values() if a.status == "error"]
+        checks["agent_errors"] = err_agents
+        if err_agents:
+            reasons.append("agent_errors:" + ",".join(err_agents))
+            critical = [a for a in err_agents
+                        if a in ("data_feed", "data_quality", "feature_engineer",
+                                 "execution", "portfolio", "risk_manager")]
+            if critical:
+                reasons.append("critical_agent_failure:" + ",".join(critical))
+        dq = agents["data_quality"]
+        blocked = [s for s, st in dq.states.items() if st.severity == "blocked"]
+        degraded = [s for s, st in dq.states.items() if st.severity == "degraded"]
+        checks["dq_blocked"] = blocked
+        checks["dq_degraded"] = degraded
+        if blocked:
+            reasons.append("data_quality_blocked:" + ",".join(blocked))
+        feed = agents["data_feed"]
+        stale = []
+        now = time.time()
+        for sym in self.config.symbols:
+            last = feed.last_final_ts.get(sym)
+            if last is None:
+                stale.append(f"{sym}:never")
+                continue
+            try:
+                import pandas as pd
+                age_min = (pd.Timestamp.now(tz="UTC") - pd.Timestamp(last)).total_seconds() / 60.0
+                if age_min > self.config.staleness_limit_bars * self.config.bar_minutes:
+                    stale.append(f"{sym}:{age_min:.0f}m")
+            except Exception:
+                pass
+        checks["stale_data"] = stale
+        if stale:
+            reasons.append("stale_data:" + ",".join(stale))
+        if self.last_persist_error:
+            checks["persist_error"] = self.last_persist_error
+            reasons.append("persistence:" + self.last_persist_error)
+        if not self.state_restored_ok:
+            checks["state_restored_ok"] = False
+            reasons.append("state_restore_failed")
+        if agents["portfolio"].breaker_tripped:
+            checks["breaker"] = "tripped"
+            reasons.append("circuit_breaker_tripped")
+        has_critical = any(r.startswith(("critical_agent_failure", "data_quality_blocked",
+                                         "state_restore_failed")) for r in reasons)
+        status = "critical" if has_critical else ("degraded" if reasons else "healthy")
+        return {"status": status, "cycle": self.cycle, "reason_codes": reasons,
+                "checks": checks,
+                "uptime_sec": round(time.time() - self.started_at, 1)}
 
     def snapshot(self):
         """JSON-safe full state for the dashboard / REST API."""
@@ -290,13 +464,19 @@ class Engine:
                 "uptime_sec": round(time.time() - self.started_at, 1),
                 "source": self.config.source,
                 "symbols": self.config.symbols,
+                "semantics_version": SEMANTICS_VERSION,
                 "candles": candles,
                 "prices": prices,
                 "signals": self.agents["aggregator"].by_symbol,
                 "agents": [a.snapshot() for a in self.agents.values()],
                 "portfolio": pf.snapshot_portfolio(),
                 "report": self.agents["report"].last_output,
-                "health": self.agents["monitor"].last_output,
+                # v1.5: DERIVED health (spec 5.6) merged with the monitor's
+                # per-agent view so the dashboard keeps its fields
+                "health": {**self.health_status(),
+                           "agents_ok": (self.agents["monitor"].last_output or {}).get("agents_ok"),
+                           "agents_error": (self.agents["monitor"].last_output or {}).get("agents_error"),
+                           "slowest": (self.agents["monitor"].last_output or {}).get("slowest")},
                 "candle_guard": {
                     "last_bar_ts": dict(self.last_bar_ts),
                     "cycles_run": self.cycles_run,
