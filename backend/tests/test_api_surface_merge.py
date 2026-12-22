@@ -120,4 +120,5 @@ def test_backtest_api_maps_non_replay_modes_to_research(engine):
 
     r = client.post("/api/backtest", json={"modes": ["moonshots"]})
     assert r.status_code == 400
-    assert "unknown modes" in r.json()["detail"]
+    detail = r.json()["detail"]
+    assert "moonshots" in detail.get("error", detail)   # structured mode contract (5.8)
