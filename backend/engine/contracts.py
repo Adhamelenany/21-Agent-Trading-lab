@@ -30,7 +30,16 @@ ENVELOPE_KEYS = ("symbol", "timeframe", "timestamp", "received_at", "source",
 # Critical agents: a failure in any of these blocks NEW entries for the
 # whole cycle (spec 4.5: failure is not neutrality). Risk reduction and
 # position closing stay allowed.
-CRITICAL_AGENTS = ("data_feed", "data_quality", "feature_engineer")
+# v1.5.1 (spec P0-01): execution JOINS the critical list - a fill_phase
+# exception must block new exposure exactly like a feed failure. The
+# orchestrator records the failure; the risk manager still allows
+# reduce/close (P0-02).
+CRITICAL_AGENTS = ("data_feed", "data_quality", "feature_engineer", "execution")
+
+# v1.5.1 (spec P0-03): conflict levels are ORDINAL, never compared by
+# string equality. A configured block level blocks that level AND any
+# stronger one (block=medium blocks medium and high).
+CONFLICT_ORDER = {"low": 0, "medium": 1, "high": 2}
 
 
 class DataQualityState:
@@ -40,6 +49,13 @@ class DataQualityState:
     volume_integrity, freshness - all findings land here as reason codes
     with a monotonic severity. Repairs are never silent: repaired_fields
     records what was changed and rows_out vs rows_in shows sample impact.
+
+    v1.5.1 (spec P0-09/P1-02): missing volume is an explicit feature-
+    eligibility finding (volume_missing reason code), never a crash and
+    never a silent zero. Severity is monotonic for RAISES; recovery is an
+    explicit, documented process - only after config.dq_recovery_bars
+    CONSECUTIVE clean bars does the state step down one level, and every
+    recovery/reset is recorded (who/when/why).
     """
 
     def __init__(self, symbol):
@@ -51,6 +67,11 @@ class DataQualityState:
         self.repaired_fields = []
         self.freshness_age = 0.0
         self.updated_at = None
+        # v1.5.1 (P1-02) recovery bookkeeping
+        self.consecutive_good_bars = 0
+        self.reset_reason = None
+        self.reset_by = None
+        self.reset_at = None
 
     def raise_severity(self, severity, reason_code, affected_features=None,
                        repaired=None, status=None):
@@ -68,6 +89,50 @@ class DataQualityState:
         for f in repaired or []:
             if f not in self.repaired_fields:
                 self.repaired_fields.append(f)
+        self.updated_at = time.time()
+
+    def note_clean_bar(self):
+        """A clean validation pass: count consecutive good bars (P1-02)."""
+        self.consecutive_good_bars += 1
+
+    def try_recover(self, required_good_bars, by="auto_recovery"):
+        """Explicit severity recovery (P1-02): only after enough
+        consecutive clean bars, one level at a time, never silently -
+        the recovery is recorded on the state itself. Returns True when
+        the severity stepped down."""
+        if self.severity == "ok" or self.consecutive_good_bars < required_good_bars:
+            return False
+        order = ["ok", "warn", "degraded", "blocked"]
+        idx = order.index(self.severity)
+        self.severity = order[idx - 1]
+        status_order = ["raw_valid", "cleaned_usable", "degraded", "blocked"]
+        sidx = status_order.index(self.status)
+        self.status = status_order[max(0, sidx - 1)]
+        self.reset_reason = "consecutive_clean_bars"
+        self.reset_by = by
+        self.reset_at = time.time()
+        self.consecutive_good_bars = 0
+        # a recovered state keeps its reason_codes as an audit trail but
+        # volume-only findings clear with the recovery
+        if "volume_missing" in self.reason_codes and self.severity != "degraded":
+            self.reason_codes.remove("volume_missing")
+            for f in ("volume", "vwap", "obv"):
+                if f in self.affected_features:
+                    self.affected_features.remove(f)
+        self.updated_at = time.time()
+        return True
+
+    def explicit_reset(self, by="manual", reason="operator reset"):
+        """Documented manual reset (P1-02): who/when/why recorded."""
+        self.severity = "ok"
+        self.status = "raw_valid"
+        self.reason_codes = []
+        self.affected_features = []
+        self.repaired_fields = []
+        self.consecutive_good_bars = 0
+        self.reset_reason = reason
+        self.reset_by = by
+        self.reset_at = time.time()
         self.updated_at = time.time()
 
     def blocks_new_entries(self):
@@ -88,4 +153,25 @@ class DataQualityState:
                 "status": self.status, "reason_codes": list(self.reason_codes),
                 "affected_features": list(self.affected_features),
                 "repaired_fields": list(self.repaired_fields),
-                "freshness_age": round(self.freshness_age, 3)}
+                "freshness_age": round(self.freshness_age, 3),
+                "consecutive_good_bars": int(self.consecutive_good_bars),
+                "reset_reason": self.reset_reason}
+
+    @classmethod
+    def from_dict(cls, d):
+        """Restore a persisted state (spec P1-01); unknown shapes reject."""
+        if not isinstance(d, dict) or "symbol" not in d:
+            raise ValueError("invalid DataQualityState record")
+        st = cls(d["symbol"])
+        if d.get("severity") not in ("ok", "warn", "degraded", "blocked", None):
+            raise ValueError("invalid DQ severity")
+        st.severity = d.get("severity") or "ok"
+        if d.get("status") not in ("raw_valid", "cleaned_usable", "degraded", "blocked", None):
+            raise ValueError("invalid DQ status")
+        st.status = d.get("status") or "raw_valid"
+        st.reason_codes = list(d.get("reason_codes") or [])
+        st.affected_features = list(d.get("affected_features") or [])
+        st.repaired_fields = list(d.get("repaired_fields") or [])
+        st.freshness_age = float(d.get("freshness_age") or 0.0)
+        st.consecutive_good_bars = int(d.get("consecutive_good_bars") or 0)
+        return st

@@ -21,6 +21,13 @@ v1.5 (spec 4.4/5.3/6.4/6.5/5.7):
 - target_vol REMOVED (6.5): it had no consumer, so it only implied a
   volatility control that did not exist;
 - local-safe API defaults: api_host 127.0.0.1, restricted CORS (5.7).
+
+v1.5.1 (spec P0-03/P1-02/P1-04/P0-08):
+- gate settings are validated AT LOAD (__post_init__): an unknown
+  conflict level or a non-positive quorum is a LOUD config error;
+- dq_recovery_bars: explicit DQ recovery after consecutive clean bars;
+- max_stale_bars: event-clock alignment staleness limit;
+- scheduler_fault_tolerance: supervisor fault-latch threshold.
 """
 import json
 import os
@@ -28,7 +35,7 @@ from dataclasses import dataclass, field, fields as dataclass_fields
 
 # Bumped whenever execution/stop/liquidation semantics change, so results
 # produced by different engines are never compared silently (spec 12).
-SEMANTICS_VERSION = "v1.5-intrabar-stop-fill-unified-clock-conflict-gates"
+SEMANTICS_VERSION = "v1.5.1-staged-risk-decision-batch-mtm-leg-lifecycle-fail-closed-quorum"
 
 
 @dataclass
@@ -67,6 +74,16 @@ class EngineConfig:
     # v1.5 (spec 6.4) regime hysteresis: a new label must persist this many
     # consecutive classifications before the regime switches.
     regime_hold_bars: int = 2
+    # v1.5.1 (spec P1-02): a blocked/degraded data-quality state recovers
+    # one severity level only after this many CONSECUTIVE clean bars.
+    dq_recovery_bars: int = 20
+    # v1.5.1 (spec P1-04): event-clock alignment staleness limit - a symbol
+    # whose last available bar is older than this many timeline bars is
+    # UNAVAILABLE for the step (never marked with a stale price).
+    max_stale_bars: int = 5
+    # v1.5.1 (spec P0-08): consecutive scheduler exceptions tolerated by the
+    # supervisor before the fault latch degrades the engine (no entries).
+    scheduler_fault_tolerance: int = 3
     # v1.5 (spec 5.7) local-safe API defaults.
     api_host: str = "127.0.0.1"
     cors_origins: list = field(default_factory=lambda: ["http://localhost:3000"])
@@ -105,6 +122,22 @@ class EngineConfig:
     wf_folds: int = 4
     mc_paths: int = 1000
     mc_block: int = 20
+
+    def __post_init__(self):
+        """v1.5.1 (spec P0-03): gate settings are validated AT LOAD TIME,
+        not discovered mid-incident. An unknown conflict level or a
+        non-positive quorum must fail fast with an explicit message."""
+        if self.conflict_block_level not in ("low", "medium", "high"):
+            raise ValueError(
+                f"conflict_block_level must be low|medium|high, got "
+                f"{self.conflict_block_level!r}")
+        if not isinstance(self.min_families_agree, int) or self.min_families_agree < 1:
+            raise ValueError(
+                f"min_families_agree must be a positive integer, got "
+                f"{self.min_families_agree!r}")
+        if self.source not in ("simulator", "real"):
+            raise ValueError(
+                f"source must be 'simulator' or 'real', got {self.source!r}")
 
     @property
     def bars_per_year(self):
@@ -162,6 +195,9 @@ class EngineConfig:
                 unknown = sorted(set(data) - known)
                 if unknown:
                     print(f"[config] ignoring unknown keys: {', '.join(unknown)}")
+                # v1.5.1 (spec P0-03): __post_init__ validates the safety
+                # gates - a bad value is a LOUD config error, not a
+                # silently weaker gate.
                 return EngineConfig(**{k: v for k, v in data.items()
                                        if k in known})
         return EngineConfig()

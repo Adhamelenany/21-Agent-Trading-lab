@@ -6,6 +6,12 @@ installed. Data is cached for 60 seconds to stay polite with the API.
 v1.2: the window comes from config (real_period/real_interval, default
 5d of 1-minute bars = ~1950 bars). The old hardcoded 1 day was ~390 bars
 (~6.7 trading hours) - backtesting a strategy on that proves nothing.
+
+v1.5.1 (spec P0-09): the volume column is OPTIONAL - some assets do not
+provide base volume. When the provider table lacks it, an all-NaN volume
+column is added (an explicit absence the quality gate reports as
+volume_missing), instead of a KeyError that crashed the feed and looked
+like a total price-data outage.
 """
 import time
 
@@ -42,7 +48,19 @@ class RealDataFeed:
                 raise RuntimeError(f"No data returned by yfinance for {symbol}")
             if isinstance(df.columns, pd.MultiIndex):
                 df.columns = df.columns.get_level_values(0)
-            df = df.rename(columns=str.lower)[["open", "high", "low", "close", "volume"]].dropna()
+            df = df.rename(columns=str.lower)
+            # v1.5.1 (spec P0-09): OHLC is required, volume is optional -
+            # a missing volume column becomes an explicit NaN column that
+            # the data-quality gate reports as volume_missing (never a
+            # crash that masks healthy price data).
+            cols = ["open", "high", "low", "close"]
+            missing = [c for c in cols if c not in df.columns]
+            if missing:
+                raise RuntimeError(f"price columns {missing} missing from "
+                                   f"provider data for {symbol}")
+            if "volume" not in df.columns:
+                df = df.assign(volume=float("nan"))
+            df = df[cols + ["volume"]].dropna(subset=cols)
             cached = {"df": df, "ts": now}
             self._cache[symbol] = cached
         df = cached["df"]
