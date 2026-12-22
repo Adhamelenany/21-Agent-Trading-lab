@@ -27,6 +27,14 @@ while keeping risk reduction possible.
 
 phase "full" (default) runs fill+decide in one call for single-symbol
 callers.
+
+v1.5.1 (spec P0-01): execution is a CRITICAL agent; fill/queue phases
+return a UNIFIED result (status/error_code/phase); a queue failure is
+recorded as ctx["execution_queue_failure"] (never swallowed) and the
+engine latches it for the next cycle; the engine may seed
+ctx["critical_failure_seed"] (fault latch / unsafe restore) and the
+decide phase honors it - the current cycle's gates read the CURRENT
+context, never a stale status from an earlier cycle.
 """
 import time
 
@@ -41,7 +49,11 @@ FILL_ORDER = ["data_feed", "data_quality", "feature_engineer"]
 
 
 def _run_fill_phase(agent, ctx):
-    """Run the execution agent's fill phase with lifecycle tracking."""
+    """Run the execution agent's fill phase with lifecycle tracking.
+
+    v1.5.1 (spec P0-01): the result is UNIFIED - status / error_code /
+    phase on every outcome, so a failure can never be mistaken for a
+    quiet no-op."""
     t0 = time.perf_counter()
     errored = False
     try:
@@ -55,17 +67,23 @@ def _run_fill_phase(agent, ctx):
         agent.status = "error"
         agent.last_error = f"{type(exc).__name__}: {exc}"
         out = {"agent": agent.id, "status": "error",
-               "error_code": type(exc).__name__}
+               "error_code": type(exc).__name__,
+               "error": agent.last_error, "phase": "fill"}
         errored = True
     finally:
         agent.last_run_ts = time.time()
         agent.last_ms = (time.perf_counter() - t0) * 1000
         agent.runs += 1
+    out.setdefault("phase", "fill")
     return out, errored
 
 
 def _run_queue_phase(agent, ctx):
+    """v1.5.1 (spec P0-01): same unified result contract as the fill
+    phase (status / error_code / phase); a queue failure is RETURNED and
+    recorded, never swallowed."""
     t0 = time.perf_counter()
+    errored = False
     try:
         out = agent.queue_phase(ctx)
         if "status" not in out:
@@ -76,12 +94,15 @@ def _run_queue_phase(agent, ctx):
         agent.status = "error"
         agent.last_error = f"{type(exc).__name__}: {exc}"
         out = {"agent": agent.id, "status": "error",
-               "error_code": type(exc).__name__}
+               "error_code": type(exc).__name__,
+               "error": agent.last_error, "phase": "queue"}
+        errored = True
     finally:
         agent.last_run_ts = time.time()
         agent.last_ms = (time.perf_counter() - t0) * 1000
         agent.runs += 1
-    return out
+    out.setdefault("phase", "queue")
+    return out, errored
 
 
 class OrchestratorAgent(BaseAgent):
@@ -110,6 +131,13 @@ class OrchestratorAgent(BaseAgent):
                         "execution": fill_out}
 
         if phase in ("decide", "full"):
+            # v1.5.1 (spec P0-01/P0-06): the critical set now includes
+            # execution; the engine may also seed a fault latch from the
+            # PREVIOUS cycle's queue failure or an unsafe state restore -
+            # the current cycle's gates read the CURRENT context, never a
+            # stale status from an earlier cycle.
+            if ctx.get("critical_failure_seed"):
+                ctx["critical_failure"] = True
             if any(a in CRITICAL_AGENTS for a in failures):
                 ctx["critical_failure"] = True
             # v1.4: seed the previous cycle's regime label so every
@@ -139,7 +167,15 @@ class OrchestratorAgent(BaseAgent):
                 votes.append(out)
             agents["aggregator"].run(ctx)
             agents["risk_manager"].run(ctx)
-            _run_queue_phase(agents["execution"], ctx)
+            # v1.5.1 (spec P0-01): the queue phase result is stored and a
+            # queue failure is RECORDED (execution_queue_failure in the
+            # cycle trace) and latched by the engine for the next cycle -
+            # never silently dropped.
+            queue_out, queue_errored = _run_queue_phase(agents["execution"], ctx)
+            ctx["execution_queue"] = queue_out
+            if queue_errored:
+                failures.append("execution")
+                ctx["execution_queue_failure"] = queue_out
             agents["portfolio"].run(ctx)
             return {"symbol": ctx["symbol"], "cycle": ctx["cycle"],
                     "phase": "decide", "signal": ctx.get("signal") or {},
