@@ -21,6 +21,11 @@ v1.5 updates (spec 4.3): the flip ledger is split into close+open records,
 partial closes keep the SAME trade id, and the DQ gate reports
 block_reasons instead of a single gate key.
 
+v1.5.1 updates (spec P0-03/P0-07): the partial close is leg_closed=True
+but trade_closed=False (the trade lifecycle is NOT complete); the family
+quorum is FAIL-CLOSED - a signal without families_agreeing cannot pass on
+the legacy 99 default; new regression test for the missing-quorum block.
+
 Run (from repo root):  python -m pytest backend/tests/test_review_compliance.py -v
 """
 import os
@@ -242,11 +247,13 @@ def test_data_anomaly_keeps_signal_strength():
 # -------------------------- Section 7.2 / acceptance #5: trade lifecycle
 
 def test_unified_trade_id_and_completed_round_trip():
-    """v1.5 (spec 4.3): every open gets a Trade ID; the closing leg is its
-    own "close" ledger record with the whole round trip (entry, duration,
-    MAE/MFE, allocated fees). A PARTIAL close keeps the SAME trade id -
-    only an overflow past zero opens a new trade (and the old single-record
-    flip used to attribute the old trade's realized P&L to the NEW id)."""
+    """v1.5 (spec 4.3) + v1.5.1 (spec P0-07): every open gets a Trade ID;
+    the closing leg is its own "close" ledger record with the whole round
+    trip (entry, duration, MAE/MFE, allocated fees). A PARTIAL close keeps
+    the SAME trade id - and per spec P0-07 it is leg_closed=True but
+    trade_closed=False: the execution leg closed, the TRADE LIFECYCLE did
+    not. Only the final close (net position zero) sets trade_closed=True,
+    and only an overflow past zero opens a new trade."""
     bus, config = make_bus_config()
     pf = PortfolioAgent(bus, config)
     pf.apply_fill({"symbol": "X", "side": "buy", "qty": 10.0, "price": 100.0,
@@ -258,16 +265,21 @@ def test_unified_trade_id_and_completed_round_trip():
     closing = pf.trades[-1]
     assert closing["kind"] == "close"
     assert closing["trade_id"] == "T0001"
-    assert closing["closed"] is True            # the LEG is closed
+    # v1.5.1 (spec P0-07): the LEG is closed but the TRADE is still open
+    assert closing["leg_closed"] is True
+    assert closing["trade_closed"] is False
+    assert closing["closed"] is False
+    assert closing["remaining_qty"] == pytest.approx(6.0)
     assert closing["realized_pnl"] == pytest.approx(40.0)
     assert closing["commission"] == pytest.approx(1.0)   # whole fee on this leg
     assert pf.positions["X"]["qty"] == pytest.approx(6.0)
     assert pf.positions["X"]["trade_id"] == "T0001"      # SAME trade id
-    # final close completes the round trip
+    # final close completes the round trip (trade_closed=True, P0-07)
     pf.apply_fill({"symbol": "X", "side": "sell", "qty": 6.0, "price": 105.0,
                    "commission": 1.0, "time": "t3", "cycle": 30})
     closing = pf.trades[-1]
-    assert closing["closed"] is True
+    assert closing["trade_closed"] is True
+    assert closing["leg_closed"] is True
     assert closing["trade_id"] == "T0001"
     assert closing["entry_price"] == pytest.approx(100.0)
     assert closing["duration_bars"] == 20
@@ -500,30 +512,53 @@ def test_data_quality_gate_blocks_new_orders():
 
 def test_clean_data_still_allows_orders():
     """The gate only fires on degraded/empty: clean data with a strong
-    signal still sizes an order."""
+    signal still sizes an order.
+    v1.5.1 (spec P0-03/T36): the signal must carry its quorum evidence -
+    a missing families_agreeing is fail-closed and blocks the entry."""
     bus, config = make_bus_config()
     rm = RiskManagerAgent(bus, config)
     pf = PortfolioAgent(bus, config)
     df = bars_frame([100.0, 100.5])
     ctx = {"agents": {"portfolio": pf}, "symbol": "X", "bars": df,
            "features": {"vol20": 0.01},
-           "signal": {"direction": "long", "signal_strength": 0.9},
+           "signal": {"direction": "long", "signal_strength": 0.9,
+                      "families_agreeing": 2},
            "data_quality": {"ok": True, "status": "ok", "issues": {}}}
     out = rm.process(ctx)
     assert out["order"] is not None
     assert out["order"]["kind"] == "target"
 
 
+def test_missing_families_agreeing_is_fail_closed():
+    """v1.5.1 (spec P0-03/T36): a signal without families_agreeing must
+    NOT pass on the legacy 99 default - missing quorum evidence blocks
+    the new entry."""
+    bus, config = make_bus_config()
+    rm = RiskManagerAgent(bus, config)
+    pf = PortfolioAgent(bus, config)
+    ctx = {"agents": {"portfolio": pf}, "symbol": "X",
+           "bars": bars_frame([100.0, 100.5]),
+           "features": {"vol20": 0.01},
+           "signal": {"direction": "long", "signal_strength": 0.9},
+           "data_quality": {"ok": True, "status": "ok", "issues": {}}}
+    out = rm.process(ctx)
+    assert out["order"] is None
+    assert "family_quorum_missing" in out["block_reasons"]
+
+
 def test_risk_manager_reads_signal_strength_not_probability():
     """The risk manager consumes signal_strength; a legacy signal dict with
-    only "confidence" still works (API compatibility)."""
+    only "confidence" still works (API compatibility).
+    v1.5.1: it must also carry families_agreeing (fail-closed quorum,
+    spec P0-03/T36)."""
     bus, config = make_bus_config()
     rm = RiskManagerAgent(bus, config)
     pf = PortfolioAgent(bus, config)
     df = bars_frame([100.0, 100.5])
     ctx = {"agents": {"portfolio": pf}, "symbol": "X", "bars": df,
            "features": {"vol20": 0.01},
-           "signal": {"direction": "long", "confidence": 0.9},
+           "signal": {"direction": "long", "confidence": 0.9,
+                      "families_agreeing": 2},
            "data_quality": {"ok": True, "status": "ok", "issues": {}}}
     out = rm.process(ctx)
     assert out["order"] is not None
