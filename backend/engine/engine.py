@@ -1,52 +1,44 @@
 """Core Engine: owns the 21 agents, the cycle loop and the API snapshot.
 
 v1.3 (Research Integrity Release):
-- NEW-CANDLE GUARD: the loop no longer re-analyses the same candle every
-  1.5 s (~40 duplicate cycles per 1-minute bar). Each cycle fetches the
-  bars ONCE per symbol; a symbol's pipeline runs ONLY when its last bar
-  carries a timestamp the engine has never processed. Every candle is
-  analysed at most once, and pending orders fill at the open of the next
-  NEW candle - the execution agent refuses a same-bar fill, so a fill can
-  never use a price that existed before the signal (lookahead).
-- MARK-TO-MARKET BEFORE DECISIONS: all positions are re-priced at the
-  freshest closes BEFORE the risk stage of any symbol runs. The old order
-  (risk -> execution -> portfolio) let the risk manager size decisions
-  against cycle-N-1 prices, so a sharp drop in the current bar could go
-  undetected while new exposure was being added.
-- ONE EQUITY POINT PER CYCLE: the portfolio records equity once per
-  cycle (after fills), not once per symbol - three duplicate-timestamped
-  points per cycle made Sharpe/volatility of the live report wrong.
-- ISOLATED BACKTEST: the backtest runs on a deep copy of the agents and
-  no longer holds the engine lock for the run (the lock is taken only for
-  the microseconds of the copy). Previously it held self._lock for the
-  whole run, freezing run_cycle and every /api/state snapshot until it
-  finished - a background thread that blocked the engine was not
-  isolation.
-- RESEARCH SUITE: ablation + walk-forward + Monte Carlo on the same
-  isolated copy (POST /api/research, GET /api/research/status).
+- NEW-CANDLE GUARD, MTM BEFORE DECISIONS, ONE EQUITY POINT PER CYCLE,
+  ISOLATED BACKTEST, RESEARCH SUITE (see git history for the details).
 
-v1.5 (spec 4.1/4.7/5.3/5.5/5.6/5.8):
-- TWO-PHASE cycle: fills happen for ALL symbols at their bar OPEN first,
-  the portfolio is marked with all fresh closes, and only then do
-  decisions run - every risk decision sees a synchronized portfolio
-  (T05), never cycle-N-1 marks depending on symbol order.
-- Persistence v2 (spec 5.5): schema version, the execution queue,
-  per-symbol last FINAL timestamps, the equity curve, the trade-id
-  sequence and every position field survive a restart; writes are atomic
-  with fsync; the loaded state is consistency-checked and restore errors
-  surface in health instead of being swallowed (T18/T19).
-- health_status() (spec 5.6): /api/health derives healthy/degraded/
-  critical from real indicators - agent errors, data freshness, DQ
-  severity, persistence errors, the breaker - never a constant ok.
-- No silent real->simulator fallback (spec 5.3/T16): _fetch_frames
-  refuses to substitute simulator bars when source='real' unless the
-  explicit allow_simulator_fallback flag is set; the per-symbol source
-  travels in the result manifest.
-- Named research modes (spec 5.8): start_research(modes=[...]) runs ONLY
-  the named experiments via research.run_mode; the full suite is the
-  explicit research_suite mode.
-- snapshot() carries semantics_version so results from different engines
-  are never compared silently (spec 12).
+v1.5 (spec 4.1/4.7/5.3/5.5/5.6/5.8): two-phase cycle, Persistence v2,
+derived health, no silent real->simulator fallback, named research modes,
+semantics_version in the snapshot.
+
+v1.5.1 (spec P0-04/05/06/08 + P1-01/02):
+- BATCH MTM (P0-04): after the fill phase the portfolio is marked with
+  ALL symbols' fresh closes in ONE mark_to_market call - never per
+  symbol, whose intermediate peak_equity mixed new prices with old ones
+  and made drawdown/breaker depend on symbol order (T37/T38).
+- PERSISTENCE v3 (P0-05/P1-01): Engine.last_bar_ts (the candle guard's
+  key) is saved and restored; the DQ states, the regime hysteresis state
+  and the fault latches travel with the snapshot; schema_version is
+  CHECKED at load (v2 -> v3 explicit migration, unknown versions are
+  refused, never partially restored); the restore is STAGED - everything
+  is validated into a temporary state first, then applied in one
+  transaction; an append-only journal records fills, breaker changes and
+  checkpoints; a checkpoint is written after any fill/close/flip or
+  breaker change, not only every 20 cycles.
+- RESTORE GATE (P0-06): when the state could not be restored safely
+  (corrupt file, unknown schema, inconsistent fields), the engine starts
+  in SAFE mode - data reads and the dashboard keep working but every NEW
+  entry is refused (startup_state_ok=False reaches the risk manager and
+  the risk decision refuses the order itself, T42/T43). Clearing safe
+  mode is an explicit, logged operator action (clear_safe_mode).
+- EXECUTION FAULT LATCH (P0-01): a queue-phase failure latches for the
+  next cycle until a clean execution cycle proves otherwise; the latch
+  blocks entries, never reduce/close.
+- SCHEDULER SUPERVISOR (P0-08): run.py's loop is wrapped - exceptions
+  are recorded (type/time/cycle), latched after config tolerance,
+  backed off, and health reports them; a shutdown signal checkpoints
+  state before exit.
+- SESSION-AWARE STALENESS (P1-06): health separates market_closed from
+  stale_data - a correctly closed market never raises health critical.
+- SNAPSHOT TRUTH FIELDS (V16-H foundation): mode (OBSERVE/PAPER),
+  mode_note, pending_orders and last_restore are first-class fields.
 """
 import copy
 import json
@@ -54,11 +46,17 @@ import math
 import os
 import threading
 import time
+import traceback
 from datetime import datetime, timezone
 
 from .config import SEMANTICS_VERSION
 
-STATE_SCHEMA_VERSION = 2
+# v1.5.1 (spec P0-05): schema 2 = v1.5 state; schema 3 = v1.5.1 (adds
+# last_bar_ts, dq_states, regime_state, fault latches). The v2 -> v3
+# migration is explicit: the new fields simply default to empty. Any
+# other version is refused (no partial restore, trading stays blocked).
+STATE_SCHEMA_VERSION = 3
+MIGRATIONS = {2: "v2->v3: add last_bar_ts/dq_states/regime_state/latches (defaults)"}
 
 
 class Engine:
@@ -77,6 +75,11 @@ class Engine:
         self.backtest_error = None
         self.last_persist_error = None
         self.state_restored_ok = True
+        self.restore_note = None    # why the restore was refused / migrated
+        self.execution_fault_latch = False   # P0-01: latched queue failure
+        self.scheduler_fault_count = 0       # P0-08: consecutive exceptions
+        self.last_scheduler_error = None
+        self.shutdown_requested = False      # P0-08: graceful stop signal
         self.research_running = False
         self.research_result = None
         self.research_error = None
@@ -89,7 +92,39 @@ class Engine:
         path = getattr(self.config, "persist_path", "")
         return path or None
 
+    @property
+    def _journal_file(self):
+        path = self._state_file
+        return (path + ".journal") if path else None
+
+    def journal(self, event_type, detail):
+        """v1.5.1 (spec P1-01): append-only event journal for financial
+        events (fills, breaker trips, checkpoints). Never raises - a
+        journal write failure must not kill a live cycle; it surfaces in
+        health via last_persist_error."""
+        path = self._journal_file
+        if not path:
+            return
+        try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            rec = {"t": datetime.now(timezone.utc).isoformat(),
+                   "cycle": self.cycle, "type": event_type, **detail}
+            with open(path, "a") as f:
+                f.write(json.dumps(rec, default=str) + "\n")
+        except OSError as exc:
+            self.last_persist_error = f"journal: {type(exc).__name__}: {exc}"
+
     def _load_state(self):
+        """v1.5.1 (spec P0-05/P0-06): STAGED, ATOMIC restore.
+
+        1. schema/semantics version check BEFORE any value is applied -
+           an unknown schema is refused entirely (explicit migrations only).
+        2. everything is parsed and validated into a temporary state
+           (every quantity finite, shapes correct) - a corrupt field in
+           the middle of the file aborts the whole restore (T41).
+        3. only a fully valid state is applied in one transaction.
+        A failed restore leaves the engine in SAFE mode (P0-06): reads
+        work, entries do not, until an explicit logged override."""
         path = self._state_file
         if not path or not os.path.exists(path):
             return
@@ -98,41 +133,96 @@ class Engine:
                 st = json.load(f)
         except (OSError, ValueError):
             self.state_restored_ok = False
+            self.restore_note = "state file corrupt - SAFE mode"
             self.last_persist_error = "state file corrupt - starting fresh"
             return
         try:
-            self.cycle = int(st.get("cycle", 0))
-            pf = self.agents["portfolio"]
-            pf.cash = float(st.get("cash", pf.cash))
-            pf.positions = st.get("positions", {})
-            pf.trades = list(st.get("trades", []))
-            pf.peak_equity = float(st.get("peak_equity", pf.peak_equity))
-            pf.last_price = {s: float(v) for s, v in st.get("last_price", {}).items()}
-            pf.breaker_tripped = bool(st.get("breaker_tripped", False))
-            pf._trade_seq = int(st.get("trade_seq", 0))
-            pf.equity_curve = list(st.get("equity_curve", []))
-            self.agents["execution"].pending = st.get("pending_orders", {})
-            for s, t in st.get("last_final_ts", {}).items():
-                self.agents["data_feed"].last_final_ts[s] = t
-        except (ValueError, TypeError, KeyError) as exc:
-            # inconsistent state: refuse to resume trading from it (5.5)
+            schema = int(st.get("schema_version", -1))
+        except (TypeError, ValueError):
             self.state_restored_ok = False
+            self.restore_note = "state schema_version unreadable - SAFE mode"
+            return
+        if schema != STATE_SCHEMA_VERSION:
+            if schema in MIGRATIONS:
+                self.restore_note = f"migrated: {MIGRATIONS[schema]}"
+            else:
+                self.state_restored_ok = False
+                self.restore_note = (f"unknown schema_version {schema} "
+                                     f"(expected {STATE_SCHEMA_VERSION}) - SAFE mode")
+                return
+        if st.get("semantics_version") != SEMANTICS_VERSION:
+            self.state_restored_ok = False
+            self.restore_note = ("semantics_version mismatch: file "
+                                 f"{st.get('semantics_version')!r} vs engine "
+                                 f"{SEMANTICS_VERSION!r} - SAFE mode")
+            return
+        # ---- stage the candidate state (nothing applied yet) ----
+        try:
+            staged = {}
+            staged["cycle"] = int(st.get("cycle", 0))
+            staged["cash"] = float(st.get("cash"))
+            staged["peak_equity"] = float(st.get("peak_equity"))
+            staged["trade_seq"] = int(st.get("trade_seq", 0))
+            staged["positions"] = st.get("positions", {})
+            staged["trades"] = list(st.get("trades", []))
+            staged["last_price"] = {s: float(v)
+                                    for s, v in st.get("last_price", {}).items()}
+            staged["breaker_tripped"] = bool(st.get("breaker_tripped", False))
+            staged["equity_curve"] = list(st.get("equity_curve", []))
+            staged["pending_orders"] = st.get("pending_orders", {})
+            staged["last_final_ts"] = {s: t for s, t in st.get("last_final_ts", {}).items()}
+            staged["last_bar_ts"] = {s: t for s, t in st.get("last_bar_ts", {}).items()}
+            staged["dq_states"] = st.get("dq_states", {})
+            staged["regime_state"] = st.get("regime_state", {})
+            for s, p in staged["positions"].items():
+                float(p.get("qty", 0.0))
+                float(p.get("avg", 0.0))
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            # inconsistent state: refuse to resume trading from it (P0-06)
+            self.state_restored_ok = False
+            self.restore_note = f"inconsistent state discarded: {exc} - SAFE mode"
             self.last_persist_error = f"inconsistent state discarded: {exc}"
             return
         # consistency check: every quantity must be finite
-        vals = [pf.cash, pf.peak_equity] + \
-            [float(p.get("qty", 0.0)) for p in pf.positions.values()] + \
-            [float(p.get("avg", 0.0)) for p in pf.positions.values()]
+        vals = [staged["cash"], staged["peak_equity"]] + \
+            [float(p.get("qty", 0.0)) for p in staged["positions"].values()] + \
+            [float(p.get("avg", 0.0)) for p in staged["positions"].values()]
         if not all(math.isfinite(v) for v in vals):
             self.state_restored_ok = False
-            self.last_persist_error = "non-finite quantities in state - discarded"
-            self.cycle = 0
-            pf.cash = float(self.config.initial_capital)
-            pf.positions = {}
-            pf.trades = []
-            pf.peak_equity = float(self.config.initial_capital)
-            pf.last_price = {}
-            pf.breaker_tripped = False
+            self.restore_note = "non-finite quantities in state - SAFE mode"
+            return
+        # ---- commit: apply the whole staged state in one transaction ----
+        pf = self.agents["portfolio"]
+        feed = self.agents["data_feed"]
+        self.cycle = staged["cycle"]
+        pf.cash = staged["cash"]
+        pf.positions = staged["positions"]
+        pf.trades = staged["trades"]
+        pf.peak_equity = staged["peak_equity"]
+        pf.last_price = staged["last_price"]
+        pf.breaker_tripped = staged["breaker_tripped"]
+        pf._trade_seq = staged["trade_seq"]
+        pf.equity_curve = staged["equity_curve"]
+        self.agents["execution"].pending = staged["pending_orders"]
+        for s, t in staged["last_final_ts"].items():
+            feed.last_final_ts[s] = t
+        self.last_bar_ts = dict(staged["last_bar_ts"])
+        if staged["dq_states"]:
+            try:
+                from .contracts import DataQualityState
+                dq = self.agents["data_quality"]
+                dq.states = {s: DataQualityState.from_dict(d)
+                             for s, d in staged["dq_states"].items()}
+            except ValueError as exc:
+                self.state_restored_ok = False
+                self.restore_note = f"DQ state rejected: {exc} - SAFE mode"
+                return
+        if staged["regime_state"]:
+            self.agents["regime"]._state = staged["regime_state"]
+        if self.restore_note is None:
+            self.restore_note = "state restored (schema v3)"
+        self.journal("restore", {"note": self.restore_note,
+                                 "schema": STATE_SCHEMA_VERSION})
 
     def _save_dict(self):
         pf = self.agents["portfolio"]
@@ -151,15 +241,20 @@ class Engine:
             "equity_curve": pf.equity_curve[-1000:],
             "pending_orders": self.agents["execution"].pending,
             "last_final_ts": {s: str(t) for s, t in feed.last_final_ts.items()},
+            # v1.5.1 (spec P0-05): the candle guard's key is PERSISTED - a
+            # restart on the same last candle must not re-analyse it (T39)
+            "last_bar_ts": {s: str(t) for s, t in self.last_bar_ts.items()},
+            # v1.5.1 (spec P1-01): every decision-affecting component state
+            "dq_states": {s: st.to_dict()
+                          for s, st in self.agents["data_quality"].states.items()},
+            "regime_state": self.agents["regime"]._state,
             "saved_at": datetime.now(timezone.utc).isoformat(),
         }
 
-    def save_state(self):
-        """v1.5 (spec 5.5): full-state persistence with schema version -
-        the execution queue, per-symbol last FINAL timestamps, the equity
-        curve, the trade-id sequence and every position field survive a
-        restart; writes are atomic with fsync; failures are surfaced in
-        health instead of being swallowed (T19)."""
+    def save_state(self, reason="periodic"):
+        """v1.5.1 (spec P1-01): atomic snapshot + a journal checkpoint
+        event. Called every 20 cycles AND after any fill/close/flip or
+        breaker change (checkpoint_on_change), and at shutdown."""
         path = self._state_file
         if not path:
             return
@@ -167,26 +262,39 @@ class Engine:
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
             tmp = path + ".tmp"
             with open(tmp, "w") as f:
-                json.dump(self._save_dict(), f)
+                json.dump(self._save_dict(), f, default=str)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, path)  # atomic swap
             self.last_persist_error = None
+            self.journal("checkpoint", {"reason": reason})
         except OSError as exc:
             self.last_persist_error = f"{type(exc).__name__}: {exc}"
+
+    # ---------------- safety gates ----------------
+
+    def clear_safe_mode(self, operator="unknown", reason="not given"):
+        """v1.5.1 (spec P0-06): the ONLY way out of SAFE mode after a
+        failed restore - an explicit, logged, operator action. The engine
+        never silently resets the portfolio and keeps trading."""
+        self.journal("safe_mode_override", {"operator": operator,
+                                            "reason": reason})
+        self.state_restored_ok = True
+        self.restore_note = (f"SAFE mode cleared by {operator}: {reason}")
+
+    @property
+    def entries_allowed(self):
+        """P0-06/P0-08: entries need a safe restore, no fault latch."""
+        return self.state_restored_ok and not self.execution_fault_latch
 
     # ---------------- engine loop ----------------
 
     def run_cycle(self):
         """One full analysis/execution cycle for every configured symbol.
 
-        v1.3: candles are fetched once up front, ALL positions are marked
-        to market, and a symbol's pipeline runs ONLY on a bar timestamp
-        the engine has never processed (candle guard).
-
-        v1.5 (spec 4.1/4.7): the guard keys on the last FINAL timestamp,
-        and every cycle is TWO-PHASE - fills for ALL symbols at their bar
-        open first, synchronized portfolio marking, then decisions."""
+        v1.5: candles fetched once, MTM before decisions, candle guard,
+        two-phase cycle. v1.5.1: batch MTM after fills, restore/execution
+        gates seeded into every context."""
         with self._lock:
             self.cycle += 1
             now = datetime.now(timezone.utc).isoformat()
@@ -214,12 +322,7 @@ class Engine:
             if closes:
                 pf.mark_to_market(closes)
 
-            # 3) candle guard + v1.5 TWO-PHASE cycle (spec 4.1/4.7):
-            #    a unique FINAL bar timestamp is analysed once; fills happen
-            #    for ALL symbols at their bar open first, the portfolio is
-            #    marked with all fresh closes, and only then do decisions
-            #    run - every risk decision sees a synchronized portfolio
-            #    (T05), never cycle-N-1 marks depending on symbol order.
+            # 3) candle guard + two-phase cycle (spec 4.1/4.7):
             fresh = {}
             for sym in self.config.symbols:
                 if sym not in bars_by_sym:
@@ -233,19 +336,46 @@ class Engine:
                 self.last_bar_ts[sym] = ts
                 fresh[sym] = {"bars": bars_by_sym[sym], "ts": ts}
             processed_any = bool(fresh)
+            # v1.5.1 gates travel with every context: a failed restore
+            # (P0-06) or a latched execution fault (P0-01) blocks entries
+            # THIS cycle while reduce/close stay allowed.
+            startup_ok = self.entries_allowed
             ctxs = {}
             for sym, info in fresh.items():
                 ctxs[sym] = {"agents": self.agents, "cycle": self.cycle,
                              "symbol": sym, "time": now, "bars": info["bars"],
                              "bars_override": True, "bar_ts": info["ts"],
-                             "phase": "fill"}
+                             "phase": "fill",
+                             "startup_state_ok": startup_ok}
+            trades_before = len(pf.trades)
+            breaker_before = pf.breaker_tripped
             for sym, ctx in ctxs.items():
                 self.agents["orchestrator"].run(ctx)          # fill phase
-            for sym, ctx in ctxs.items():
-                pf.mark_to_market({sym: float(ctx["bars"]["close"].iloc[-1])})
+            # v1.5.1 (spec P0-04): ONE synchronized mark-to-market with
+            # ALL fresh closes - never per-symbol (intermediate peaks would
+            # mix prices and make the breaker order-dependent, T37/T38).
+            if ctxs:
+                pf.mark_to_market({s: float(ctx["bars"]["close"].iloc[-1])
+                                   for s, ctx in ctxs.items()})
             for sym, ctx in ctxs.items():
                 ctx["phase"] = "decide"
                 self.agents["orchestrator"].run(ctx)          # decide phase
+            # v1.5.1 (spec P0-01): execution fault latch - a queue failure
+            # latches for the NEXT cycle; a clean fill+queue cycle clears it.
+            queue_failures = [c.get("execution_queue_failure") for c in ctxs.values()
+                              if c.get("execution_queue_failure")]
+            if queue_failures:
+                self.execution_fault_latch = True
+                self.journal("execution_queue_failure",
+                             {"error": str(queue_failures[0])[:200]})
+            elif ctxs and all(
+                    (c.get("execution_queue") or {}).get("status") == "success"
+                    for c in ctxs.values()):
+                self.execution_fault_latch = False
+            # v1.5.1 (spec P1-01): checkpoint after any fill or breaker
+            # change, not only on the 20-cycle cadence.
+            if len(pf.trades) != trades_before or pf.breaker_tripped != breaker_before:
+                self.save_state(reason="state_change_after_cycle")
             if processed_any:
                 self.cycles_run += 1
             else:
@@ -255,10 +385,11 @@ class Engine:
             if self.cycle % 10 == 0:
                 self.agents["report"].run({"agents": self.agents})
             if self.cycle % 20 == 0:
-                self.save_state()
+                self.save_state(reason="periodic_20_cycles")
 
     def step(self):
-        """One scheduler tick: the scheduler agent triggers a full cycle."""
+        """One scheduler tick: the scheduler agent triggers a full cycle.
+        v1.5.1 (spec P0-08): the supervisor wraps this - see run.py."""
         self.agents["scheduler"].run({"engine": self, "cycle": self.cycle})
 
     # ---------------- isolated research runs ----------------
@@ -303,10 +434,9 @@ class Engine:
     def run_backtest(self, bars=500):
         """Shared-portfolio replay over historical data on an ISOLATED copy.
 
-        v1.3: one portfolio across all symbols (capital/exposure/risk are
-        shared), one equity point per timestamp, forced liquidation at the
-        end, and a costed buy-and-hold baseline. The engine lock is NOT
-        held for the run itself."""
+        v1.3: one portfolio across all symbols, one equity point per
+        timestamp, forced liquidation at the end, and a costed buy-and-hold
+        baseline. The engine lock is NOT held for the run itself."""
         agents_copy = self._isolated_agents()
         feed = agents_copy["data_feed"]
         frames = self._fetch_frames(feed, bars)
@@ -384,7 +514,11 @@ class Engine:
     def health_status(self):
         """v1.5 (spec 5.6): derived from real indicators - agent errors,
         data freshness, DQ severity, persistence state, the breaker. Never
-        a constant ok; exposes no secrets or account data."""
+        a constant ok; exposes no secrets or account data.
+        v1.5.1: restore/safe-mode state, the execution fault latch and the
+        scheduler supervisor's fault counter are health inputs too, and
+        staleness is SESSION-AWARE (P1-06): a correctly closed market is
+        reported as market_closed, never as stale data (T54)."""
         reasons, checks = [], {}
         agents = self.agents
         err_agents = [a.id for a in agents.values() if a.status == "error"]
@@ -405,7 +539,9 @@ class Engine:
             reasons.append("data_quality_blocked:" + ",".join(blocked))
         feed = agents["data_feed"]
         stale = []
+        closed_ok = []
         now = time.time()
+        from .sessions import session_context
         for sym in self.config.symbols:
             last = feed.last_final_ts.get(sym)
             if last is None:
@@ -413,12 +549,20 @@ class Engine:
                 continue
             try:
                 import pandas as pd
-                age_min = (pd.Timestamp.now(tz="UTC") - pd.Timestamp(last)).total_seconds() / 60.0
-                if age_min > self.config.staleness_limit_bars * self.config.bar_minutes:
+                ts = pd.Timestamp(last)
+                age_min = (pd.Timestamp.now(tz="UTC") - ts).total_seconds() / 60.0
+                state, _ = session_context(
+                    self.config.symbol_class.get(sym, ""))
+                if state != "open":
+                    # v1.5.1 (spec P1-06): a correctly closed market is NOT
+                    # stale data - reported separately, never critical.
+                    closed_ok.append(f"{sym}:{state}")
+                elif age_min > self.config.staleness_limit_bars * self.config.bar_minutes:
                     stale.append(f"{sym}:{age_min:.0f}m")
             except Exception:
                 pass
         checks["stale_data"] = stale
+        checks["market_closed"] = closed_ok
         if stale:
             reasons.append("stale_data:" + ",".join(stale))
         if self.last_persist_error:
@@ -427,6 +571,16 @@ class Engine:
         if not self.state_restored_ok:
             checks["state_restored_ok"] = False
             reasons.append("state_restore_failed")
+        if self.restore_note:
+            checks["restore_note"] = self.restore_note
+        if self.execution_fault_latch:
+            checks["execution_fault_latch"] = True
+            reasons.append("execution_fault_latched")
+        if self.last_scheduler_error:
+            checks["scheduler_error"] = self.last_scheduler_error
+            reasons.append("scheduler_exception")
+        if self.scheduler_fault_count:
+            checks["scheduler_fault_count"] = self.scheduler_fault_count
         if agents["portfolio"].breaker_tripped:
             checks["breaker"] = "tripped"
             reasons.append("circuit_breaker_tripped")
@@ -435,6 +589,7 @@ class Engine:
         status = "critical" if has_critical else ("degraded" if reasons else "healthy")
         return {"status": status, "cycle": self.cycle, "reason_codes": reasons,
                 "checks": checks,
+                "entries_allowed": self.entries_allowed,
                 "uptime_sec": round(time.time() - self.started_at, 1)}
 
     def snapshot(self):
@@ -484,4 +639,22 @@ class Engine:
                     "note": "pipeline runs once per unique candle timestamp; "
                             "fills happen at the next NEW candle's open",
                 },
+                # v1.5.1 (spec V16-H foundation): truth panels - the operating
+                # mode, the pending-vs-filled distinction and the restore
+                # state are first-class snapshot fields the dashboard can
+                # show instead of guessing.
+                "mode": "OBSERVE" if not self.entries_allowed else "PAPER",
+                "mode_note": ("SAFE mode: entries blocked (failed restore or "
+                              "execution/scheduler fault latch) - reduce/close "
+                              "remain possible" if not self.entries_allowed
+                              else "normal paper/simulation operation"),
+                "pending_orders": dict(self.agents["execution"].pending),
+                "last_restore": self.restore_note,
             }
+
+    def shutdown(self):
+        """v1.5.1 (spec P0-08): graceful stop - one final checkpoint so a
+        restart resumes from the last committed state, not a stale one."""
+        self.shutdown_requested = True
+        self.save_state(reason="shutdown")
+        self.journal("shutdown", {})

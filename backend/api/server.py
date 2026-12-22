@@ -34,6 +34,11 @@ v1.5 (spec 5.6/5.7/5.8):
   experiment its name states; the full suite is the explicit
   'research_suite' mode; unknown modes get 400 with the mode list and
   descriptions; the response announces what will run BEFORE starting.
+
+v1.5.1 (spec P0-06): POST /api/safe_mode/clear is the ONLY documented
+way to resume trading after a failed state restore - an explicit, logged
+operator action (engine.journal records operator + reason); 409 when the
+engine is not in SAFE mode.
 """
 from typing import List, Optional
 
@@ -54,6 +59,11 @@ class SourceBody(BaseModel):
     source: str
 
 
+class SafeModeBody(BaseModel):
+    operator: str = "unknown"
+    reason: str = "not given"
+
+
 class BacktestBody(BaseModel):
     bars: int = 500
     modes: Optional[List[str]] = None
@@ -68,7 +78,7 @@ VALID_MODES = {"replay", "out_of_sample", "walk_forward", "monte_carlo",
 
 
 def create_app(engine):
-    app = FastAPI(title="Quantitative Engine", version="1.5.0")
+    app = FastAPI(title="Quantitative Engine", version="1.5.1")
     # v1.5 (spec 5.7): CORS restricted to the configured dashboard origins -
     # the wildcard allowed any website to call the local engine.
     origins = list(getattr(engine.config, "cors_origins", None) or ["http://localhost:3000"])
@@ -165,7 +175,21 @@ def create_app(engine):
         # v1.5 (spec 5.6): DERIVED status - healthy / degraded / critical
         # with reason codes, from agent errors, data freshness, DQ
         # severity, persistence state and the breaker. Never a constant ok;
-        # exposes no secrets or account data.
+        # exposes no secrets or account data. v1.5.1 adds entries_allowed
+        # and separates market_closed from stale data (P1-06).
         return engine.health_status()
+
+    @app.post("/api/safe_mode/clear")
+    def clear_safe_mode(body: SafeModeBody):
+        """v1.5.1 (spec P0-06): the ONLY documented way to resume trading
+        after a failed state restore - an explicit, logged operator
+        action (engine.journal records operator + reason). An 409 is
+        returned when the engine is not in safe mode."""
+        if engine.state_restored_ok:
+            raise HTTPException(status_code=409,
+                                detail="engine is not in SAFE mode")
+        engine.clear_safe_mode(operator=body.operator, reason=body.reason)
+        return {"ok": True, "entries_allowed": engine.entries_allowed,
+                "note": engine.restore_note}
 
     return app
