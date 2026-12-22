@@ -17,6 +17,10 @@ Covers:
   HTF bucket is dropped);
 - acceptance #2: the data-quality gate blocks NEW orders.
 
+v1.5 updates (spec 4.3): the flip ledger is split into close+open records,
+partial closes keep the SAME trade id, and the DQ gate reports
+block_reasons instead of a single gate key.
+
 Run (from repo root):  python -m pytest backend/tests/test_review_compliance.py -v
 """
 import os
@@ -226,10 +230,10 @@ def test_data_anomaly_keeps_signal_strength():
     out0 = agg.process({"symbol": "X", "votes": base})
     out_data = agg.process({"symbol": "X", "votes": base + [
         {"agent": "anomaly", "direction": "neutral", "strength": 0.0,
-         "anomaly": 1, "anomaly_type": "data"}]})
+         "anomaly": 1, "anomaly_type": "data"}]} )
     out_shock = agg.process({"symbol": "X", "votes": base + [
         {"agent": "anomaly", "direction": "neutral", "strength": 0.0,
-         "anomaly": 1, "anomaly_type": "market_shock"}]})
+         "anomaly": 1, "anomaly_type": "market_shock"}]} )
     assert out_data["signal_strength"] == out0["signal_strength"]
     assert out_shock["signal_strength"] == pytest.approx(
         out0["signal_strength"] * 0.5)
@@ -238,26 +242,40 @@ def test_data_anomaly_keeps_signal_strength():
 # -------------------------- Section 7.2 / acceptance #5: trade lifecycle
 
 def test_unified_trade_id_and_completed_round_trip():
-    """Every open gets a Trade ID; the closing fill records the whole
-    round trip (entry, duration, MAE/MFE, closed flag)."""
+    """v1.5 (spec 4.3): every open gets a Trade ID; the closing leg is its
+    own "close" ledger record with the whole round trip (entry, duration,
+    MAE/MFE, allocated fees). A PARTIAL close keeps the SAME trade id -
+    only an overflow past zero opens a new trade (and the old single-record
+    flip used to attribute the old trade's realized P&L to the NEW id)."""
     bus, config = make_bus_config()
     pf = PortfolioAgent(bus, config)
     pf.apply_fill({"symbol": "X", "side": "buy", "qty": 10.0, "price": 100.0,
                    "commission": 1.0, "time": "t1", "cycle": 10})
+    assert pf.trades[-1]["kind"] == "open"
+    # partial close: its own close record, same trade id, position stays open
     pf.apply_fill({"symbol": "X", "side": "sell", "qty": 4.0, "price": 110.0,
                    "commission": 1.0, "time": "t2", "cycle": 20})
-    assert pf.trades[-1]["closed"] is False
+    closing = pf.trades[-1]
+    assert closing["kind"] == "close"
+    assert closing["trade_id"] == "T0001"
+    assert closing["closed"] is True            # the LEG is closed
+    assert closing["realized_pnl"] == pytest.approx(40.0)
+    assert closing["commission"] == pytest.approx(1.0)   # whole fee on this leg
+    assert pf.positions["X"]["qty"] == pytest.approx(6.0)
+    assert pf.positions["X"]["trade_id"] == "T0001"      # SAME trade id
+    # final close completes the round trip
     pf.apply_fill({"symbol": "X", "side": "sell", "qty": 6.0, "price": 105.0,
                    "commission": 1.0, "time": "t3", "cycle": 30})
     closing = pf.trades[-1]
     assert closing["closed"] is True
-    assert closing["trade_id"] == pf.trades[0]["trade_id"] == "T0001"
+    assert closing["trade_id"] == "T0001"
     assert closing["entry_price"] == pytest.approx(100.0)
     assert closing["duration_bars"] == 20
     assert closing["exit_time"] == "t3"
     # a NEW open after the close starts a NEW trade id
     pf.apply_fill({"symbol": "X", "side": "buy", "qty": 5.0, "price": 106.0,
                    "commission": 0.0, "time": "t4", "cycle": 31})
+    assert pf.trades[-1]["kind"] == "open"
     assert pf.trades[-1]["trade_id"] == "T0002"
 
 
@@ -476,7 +494,7 @@ def test_data_quality_gate_blocks_new_orders():
            "data_quality": {"ok": False, "status": "degraded", "issues": {}}}
     out = rm.process(ctx)
     assert out["order"] is None
-    assert out["gate"] == "data_quality"
+    assert "data_quality_blocked" in out["block_reasons"]
     assert "blocked" in out["reason"]
 
 
