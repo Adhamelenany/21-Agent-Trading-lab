@@ -5,6 +5,10 @@ Detects engulfing / hammer patterns on the last two candles and
 
 v1.4 (review Section 5): every detected pattern is listed as evidence
 (all candidates, not just the strongest), with explicit invalidation.
+
+v1.5 (spec 6.9/T25): the strongest bullish and bearish patterns TYING at
+the same strength is a documented tie - the agent ABSTAINS instead of
+letting list order pick a winner.
 """
 from ..base_agent import BaseAgent
 
@@ -39,6 +43,17 @@ class PatternAgent(BaseAgent):
         if not found:
             return {"agent": "pattern", "direction": "neutral", "strength": 0.0,
                     "note": "No pattern detected", "evidence": []}
+        # v1.5 (spec 6.9/T25): the strongest bullish and bearish patterns
+        # tying at the same strength is a documented TIE - abstain instead
+        # of letting list order pick a winner.
+        best_long = max([w for dd, w, _ in found if dd == "long"], default=0.0)
+        best_short = max([w for dd, w, _ in found if dd == "short"], default=0.0)
+        if best_long > 0 and best_short > 0 and best_long == best_short:
+            return {"agent": "pattern", "direction": "abstain", "strength": 0.0,
+                    "abstain_reason": f"pattern tie at strength {best_long:.2f} - "
+                                      "list order must not decide",
+                    "evidence": [{"metric": "pattern", "value": name, "strength": w}
+                                 for _, w, name in found]}
         d, s, note = max(found, key=lambda x: x[1])
         evidence = [{"metric": "pattern", "value": name, "strength": weight}
                     for _, weight, name in found]
