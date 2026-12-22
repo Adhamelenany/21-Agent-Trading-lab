@@ -27,9 +27,14 @@ live engine and the backtester drive it identically:
 2. queue_phase(ctx) - called AFTER decisions: queues the fresh order
    for the next bar's open (the newest order always wins).
 
-Execution model note (spec 4.7): this is an OHLC approximation - fills
-use bar opens and stop fills use the stop level / bar open; no tick or
-lower-timeframe data is assumed.
+Execution model note (spec 4.7 + P1-07): this is an OHLC approximation -
+fills use bar opens and stop fills use the stop level / bar open; no tick
+or lower-timeframe data is assumed. Every stop fill RECORDS its evidence
+type (fill_evidence="OHLC conservative proxy") so the fill's provenance
+is auditable: the intra-bar path is unknowable from OHLC, so a touch
+fills AT the stop (never better) and a gap-through fills at the open
+(worst executable price). If tick/sub-bar data is ever added, the
+evidence type upgrades to tick / lower-timeframe.
 
 process(ctx) = fill_phase + queue_phase for single-call callers.
 """
@@ -61,7 +66,11 @@ class ExecutionAgent(BaseAgent):
         rec = {"symbol": sym, "side": side, "qty": qty, "price": fill,
                "commission": commission, "time": ts,
                "cycle": ctx.get("cycle"), "bar_ts": ctx.get("bar_ts"),
-               "stop_dist": stop_dist}
+               "stop_dist": stop_dist,
+               # v1.5.1 (spec P1-07): provenance of the fill price model -
+               # OHLC bars cannot resolve the intra-bar path, so stop fills
+               # declare their CONSERVATIVE PROXY evidence type explicitly.
+               "fill_evidence": "OHLC conservative proxy"}
         if note:
             rec["note"] = note
         pf.apply_fill(rec)
@@ -71,6 +80,7 @@ class ExecutionAgent(BaseAgent):
                 "commission_bps": round(commission_bps, 3),
                 "slippage_bps": round(slippage_bps, 3),
                 "stop_order": is_stop,
+                "fill_evidence": "OHLC conservative proxy" if is_stop else "bar_open",
                 "fill_bar": "next_open"}
 
     # ------------------------------------------------------------ phase 1

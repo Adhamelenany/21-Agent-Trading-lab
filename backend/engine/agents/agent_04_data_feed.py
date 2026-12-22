@@ -26,6 +26,12 @@ v1.5 (spec 5.2 / 5.3 / 5.4 / 4.1):
 - DISCLOSED TIME ACCELERATION: the simulator emits one 1-minute bar per
   ~1.5 s cycle; bar_meta.time_acceleration states this so accelerated
   timestamps are never mistaken for real market time (spec 6.9).
+
+v1.5.1 (spec P1-05): the real feed's finality envelope
+(is_final/completed_through/provider_timestamp/received_at/revision_id,
+with the supersession policy honestly labeled as an inference) travels
+inside bar_meta.finality so every consumer can audit HOW finality was
+decided.
 """
 from ..base_agent import BaseAgent
 from ..data.simulator import MarketSimulator
@@ -128,6 +134,13 @@ class DataFeedAgent(BaseAgent):
             serving = final.tail(self.config.history_bars)
             ctx["bars"] = serving
             meta = self._envelope(sym, serving, "real", "yfinance")
+            # v1.5.1 (spec P1-05): finality envelope travels with the data -
+            # is_final / completed_through / provider_timestamp / received_at
+            # / revision_id, with the supersession policy honestly labeled
+            # as an inference (the provider does not declare finality).
+            fin = getattr(df, "attrs", {}).get("finality")
+            if fin:
+                meta["finality"] = fin
             ctx["bar_meta"] = meta
             return {"agent": "data_feed", "symbol": sym, "source": "real",
                     "rows": int(len(serving)),

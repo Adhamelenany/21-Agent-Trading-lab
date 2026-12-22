@@ -28,19 +28,20 @@ research lab can produce a per-regime, per-symbol breakdown (Table 7),
 and forced liquidations carry the position's Trade ID so the round trip
 keeps its lifecycle in the ledger.
 
-v1.5 (spec 4.1/4.2/4.8):
-- TWO-PHASE step on the SAME bar: fills for EVERY symbol at this bar's
-  open first (windows keep their DatetimeIndex - the reset_index that
-  used to break session-aware features is gone), then the portfolio is
-  marked with ALL symbols' fresh closes, and only then do decisions run.
-  The old sequential loop let symbol A's risk decision see cycle-N-1
-  marks for symbols B/C depending on dict order - order-dependent (T05).
-- A FINAL equity point is appended AFTER the forced liquidation; metrics
-  are computed from the settled curve, never from a pre-liquidation one
-  (spec 4.2/T07).
-- ctx["vote_allow"] restricts which ANALYSTS vote (used by the ablation
-  ladder for a REAL trend-only baseline; spec 4.8 - the zero-family
-  baseline could not trade and was a no-trade control).
+v1.5 (spec 4.1/4.2/4.8): TWO-PHASE step, final equity point after
+liquidation, ctx["vote_allow"] for the ablation ladder.
+
+v1.5.1 (spec P0-04/P1-04):
+- BATCH MTM: after the fill phase the portfolio is marked with ALL
+  symbols' fresh closes in ONE mark_to_market call - never per symbol,
+  whose intermediate peak_equity would mix new prices with old ones and
+  make drawdown/breaker depend on symbol order (T37/T38).
+- EVENT-CLOCK alignment (P1-04): ctx["align_mode"] selects the policy -
+  "intersection" (default, the strict v1.5 baseline) or "event_clock"
+  (union timeline; each symbol uses its last bar at or before T as long
+  as it is fresh within config.max_stale_bars steps, otherwise the
+  symbol is UNAVAILABLE for the step: no mark, no vote, no fill, and a
+  stale price is never mistaken for a current one - T53).
 """
 import numpy as np
 import pandas as pd
@@ -54,21 +55,37 @@ from .agent_21_report import compute_metrics
 WARMUP = 150  # bars needed before sma50/zscore100/macd features are valid
 
 
-def _align(frames):
-    """Align symbols on their COMMON timestamps (intersection) so each step
-    processes every asset at the same moment - the strictest form of the
-    spec 4.1 freshness rule: a symbol without a bar at T never contributes
-    a stale mark at all. Falls back to positional alignment when indexes
-    are not timestamps."""
+def _align(frames, mode="intersection", max_stale_bars=5):
+    """Align symbols on a shared timeline.
+
+    v1.5.1 (spec P1-04): TWO alignment policies -
+    - "intersection" (default, the v1.5 baseline): only COMMON timestamps;
+      a symbol without a bar at T never contributes a stale mark at all.
+      Kept as the explicit strict baseline (spec: do not make the
+      intersection the ONLY assumption - differing sessions shrink the
+      sample to the slowest symbol's calendar).
+    - "event_clock": the union timeline; for each timestamp every symbol
+      uses its last bar at or before T as long as it is fresh (at most
+      max_stale_bars timeline steps old) - otherwise the symbol is
+      UNAVAILABLE for that step: it contributes NO mark, NO vote and NO
+      fill, and a stale price is never mistaken for a current one.
+    Falls back to positional alignment when indexes are not timestamps."""
     dts = all(isinstance(df.index, pd.DatetimeIndex) for df in frames.values())
-    if dts:
+    if not dts:
+        n = min(len(df) for df in frames.values())
+        return {s: df.tail(n).reset_index(drop=True) for s, df in frames.items()}, pd.RangeIndex(n)
+    if mode == "intersection":
         common = None
         for df in frames.values():
             common = df.index if common is None else common.intersection(df.index)
         common = common.sort_values()
         return {s: df.loc[common] for s, df in frames.items()}, common
-    n = min(len(df) for df in frames.values())
-    return {s: df.tail(n).reset_index(drop=True) for s, df in frames.items()}, pd.RangeIndex(n)
+    # ---- event clock: union timeline with per-symbol as-of availability
+    common = None
+    for df in frames.values():
+        common = df.index if common is None else common.union(df.index)
+    common = common.sort_values()
+    return frames, common
 
 
 class BacktestAgent(BaseAgent):
@@ -101,7 +118,9 @@ class BacktestAgent(BaseAgent):
         if ctx.get("enabled_families") is not None:
             agg.enabled_families = set(ctx["enabled_families"])
 
-        aligned, common = _align(frames)
+        aligned, common = _align(frames,
+                                 mode=ctx.get("align_mode", "intersection"),
+                                 max_stale_bars=int(getattr(self.config, "max_stale_bars", 5)))
         symbols = list(aligned.keys())
         warmup = int(ctx.get("warmup", min(WARMUP, max(0, len(common) - 10))))
         warmup = max(0, min(warmup, max(0, len(common) - 5)))
@@ -109,31 +128,77 @@ class BacktestAgent(BaseAgent):
             directions = {"long": 0, "short": 0, "neutral": 0}
             per_symbol = {s: {"long": 0, "short": 0, "neutral": 0} for s in symbols}
             regime_log = []  # v1.4: regime label per symbol per cycle (breakdown)
+            # v1.5.1 (spec P1-04, event-clock mode): per-symbol availability
+            # - the timeline index of each symbol's most recent bar, used to
+            # decide whether the symbol has a FRESH bar at each step.
+            sym_positions = {s: 0 for s in symbols}
             for i in range(warmup, len(common)):
-                ts = str(common[i])
+                ts = common[i]
+                ts_str = str(ts)
+                if ctx.get("align_mode", "intersection") == "event_clock" \
+                        and isinstance(ts, pd.Timestamp):
+                    for s in symbols:
+                        idx = aligned[s].index
+                        # advance the per-symbol cursor: the bar at or
+                        # before this timeline step (as-of, never future)
+                        while sym_positions[s] + 1 < len(idx) and \
+                                idx[sym_positions[s] + 1] <= ts:
+                            sym_positions[s] += 1
                 regimes = {}
+                # v1.5.1 (spec P0-04): every symbol's availability is
+                # decided BEFORE any fill or decision runs.
+                available = {}
+                if ctx.get("align_mode", "intersection") == "event_clock" \
+                        and isinstance(ts, pd.Timestamp):
+                    staleness_limit = int(getattr(self.config, "max_stale_bars", 5))
+                    for s in symbols:
+                        idx = aligned[s].index
+                        j = sym_positions[s]
+                        if j < len(idx) and idx[j] <= ts:
+                            # staleness in TIMELINE steps (O(log n) via
+                            # searchsorted): the symbol is unavailable when
+                            # its last bar is older than max_stale_bars steps
+                            prev = idx[j]
+                            k = int(common.searchsorted(prev))
+                            age = i - k
+                            if age <= staleness_limit:
+                                available[s] = j
+                        # else: unavailable this step - no stale mark
+                else:
+                    available = {s: i for s in symbols}
                 # v1.5 (spec 4.1/T05/T06) TWO-PHASE step on the SAME bar:
-                # phase 1 - fill for EVERY symbol at this bar's open (the
-                # window keeps its DatetimeIndex; no reset_index), then
-                # phase 2 - decisions, after the portfolio has been marked
-                # with ALL symbols' fresh closes. The old sequential loop
-                # let symbol A's risk decision see cycle-N-1 marks for
-                # symbols B/C depending on dict order - order-dependent.
+                # phase 1 - fill for EVERY available symbol at this bar's
+                # open, then phase 2 - decisions, after the portfolio has
+                # been marked with ALL available symbols' fresh closes in
+                # ONE batch call (spec P0-04: peak/equity must never be
+                # recorded from a partially-updated price set).
                 bctxs = {}
                 for s in symbols:
-                    window = aligned[s].iloc[max(0, i - 399):i + 1]
+                    if s not in available:
+                        continue
+                    j = available[s]
+                    window = aligned[s].iloc[max(0, j - 399):j + 1]
                     bctx = {"agents": agents, "cycle": i, "symbol": s,
-                            "time": ts, "bars": window, "bars_override": True,
+                            "time": ts_str, "bars": window, "bars_override": True,
                             "meta_source": "replay",
-                            "bar_ts": ts, "replay": True, "votes": [],
+                            "bar_ts": str(window.index[-1]) if len(window.index) else ts_str,
+                            "replay": True, "votes": [],
                             "agent_failures": [],
                             "vote_allow": ctx.get("vote_allow"),
                             "phase": "fill"}
                     agents["orchestrator"].run(bctx)
                     bctxs[s] = bctx
+                # v1.5.1 (spec P0-04): ONE synchronized mark-to-market for
+                # ALL symbols - never a per-symbol call, whose intermediate
+                # peak_equity would mix new prices with old ones and make
+                # drawdown/breaker depend on symbol order (T37/T38).
+                if bctxs:
+                    pf.mark_to_market({s: float(bctxs[s]["bars"]["close"].iloc[-1])
+                                       for s in bctxs})
                 for s in symbols:
-                    pf.mark_to_market({s: float(bctxs[s]["bars"]["close"].iloc[-1])})
-                for s in symbols:
+                    if s not in bctxs:
+                        regimes[s] = "unavailable"
+                        continue
                     bctx = bctxs[s]
                     bctx["phase"] = "decide"
                     agents["orchestrator"].run(bctx)
@@ -144,7 +209,7 @@ class BacktestAgent(BaseAgent):
                         directions[d] += 1
                     if d in per_symbol[s]:
                         per_symbol[s][d] += 1
-                regime_log.append({"cycle": i, "ts": ts, "regimes": regimes})
+                regime_log.append({"cycle": i, "ts": ts_str, "regimes": regimes})
         finally:
             agg.enabled_families = prev_families
 
@@ -184,7 +249,8 @@ class BacktestAgent(BaseAgent):
         metrics = compute_metrics(equity, pf.trades, bpy,
                                   equity_points=pf.equity_curve)
 
-        bh = self._buy_hold(aligned, warmup, bpy)
+        bh = self._buy_hold(aligned, warmup, bpy,
+                            common=common if ctx.get("align_mode") == "event_clock" else None)
 
         out = {"agent": "backtest", "shared_portfolio": True,
                "semantics": SEMANTICS_VERSION,
@@ -207,10 +273,12 @@ class BacktestAgent(BaseAgent):
         self.last_output = out
         return out
 
-    def _buy_hold(self, aligned, warmup, bpy):
+    def _buy_hold(self, aligned, warmup, bpy, common=None):
         """Equal-weight buy & hold WITH entry+exit costs (commission and
         slippage both ways). The old baseline was frictionless, flattering
-        the comparison against a strategy that pays full costs."""
+        the comparison against a strategy that pays full costs.
+        v1.5.1 (event-clock mode): each symbol is marked at its own last
+        available bar per timeline step (as-of), never past its own data."""
         symbols = list(aligned.keys())
         cap = float(self.config.initial_capital)
         n = len(symbols)
@@ -225,9 +293,17 @@ class BacktestAgent(BaseAgent):
             cash -= q * p0 * (1 + cbps / 1e4)
             qty[s] = q
         # mark-to-market along the window (mid prices), liquidate with costs
+        timeline = common if common is not None \
+            else next(iter(aligned.values())).index
+        cursors = {s: start_i for s in symbols}
         curve = []
-        for i in range(start_i, len(next(iter(aligned.values())).index)):
-            v = cash + sum(qty[s] * float(aligned[s]["close"].iloc[i]) for s in symbols)
+        for t in list(timeline)[start_i:]:
+            for s in symbols:
+                idx = aligned[s].index
+                while cursors[s] + 1 < len(idx) and idx[cursors[s] + 1] <= t:
+                    cursors[s] += 1
+            v = cash + sum(qty[s] * float(aligned[s]["close"].iloc[cursors[s]])
+                           for s in symbols)
             curve.append(v)
         final = cash
         for s in symbols:
