@@ -23,6 +23,12 @@ exposes:
 - win_rate/profit_factor basis is REPORTED ("completed_trades" when
   round-trip records exist, "fills" as the legacy fallback).
 Sharpe/volatility remain per-bar + calendar-annualized as in v1.3.
+
+v1.5.1 (spec P0-07/P1-03): completion is read from trade_closed (the
+TRADE lifecycle), never from a partial-close leg record; the report
+discloses the FULL basis - distinct trade ids, fills, completed and OPEN
+lifecycles are four different counts, and win rate / PF / expectancy are
+computed on completed lifecycles only, net of every allocated fee.
 """
 import numpy as np
 
@@ -44,15 +50,24 @@ def compute_metrics(equity, trades, bars_per_year=98280.0, equity_points=None):
     dd = eq / np.maximum.accumulate(eq) - 1.0
 
     # ---- trade basis: completed ROUND TRIPS by trade_id when present ----
+    # v1.5.1 (spec P0-07/P1-03): completion is read from trade_closed (the
+    # TRADE lifecycle), never from a partial-close leg record; legacy
+    # records without trade_closed fall back to "closed". The report also
+    # discloses the full basis: distinct trade ids, fills, open lifecycles.
     groups = {}
+    n_fills = 0
     for t in trades:
         tid = t.get("trade_id")
         if not tid:
             continue
+        n_fills += 1
         g = groups.setdefault(tid, {"net": 0.0, "closed": False,
                                     "duration": None, "mae": None, "mfe": None})
         g["net"] += float(t.get("realized_pnl", 0.0)) - float(t.get("commission", 0.0))
-        if t.get("closed"):
+        trade_closed = t.get("trade_closed")
+        if trade_closed is None:
+            trade_closed = t.get("closed", False)
+        if trade_closed:
             g["closed"] = True
         if t.get("duration_bars") is not None:
             g["duration"] = int(t["duration_bars"])
@@ -61,6 +76,7 @@ def compute_metrics(equity, trades, bars_per_year=98280.0, equity_points=None):
         if t.get("mfe_pct") is not None:
             g["mfe"] = float(t["mfe_pct"]) if g["mfe"] is None else max(g["mfe"], float(t["mfe_pct"]))
     completed = [g for g in groups.values() if g["closed"]]
+    open_lifecycles = [g for g in groups.values() if not g["closed"]]
     basis = "completed_trades" if completed else "fills"
     if completed:
         nets = [g["net"] for g in completed]
@@ -99,6 +115,14 @@ def compute_metrics(equity, trades, bars_per_year=98280.0, equity_points=None):
            "volatility_pct": round(sd * ann * 100, 2),
            "annualized_on": f"{int(bars_per_year)} bars/year",
            "n_trades": len(trades),
+           # v1.5.1 (spec P1-03): transparent trade basis - ledger records,
+           # distinct trade ids, fills, completed and OPEN lifecycles are
+           # four DIFFERENT counts; win rate / PF / expectancy are computed
+           # on completed lifecycles only, net of every allocated fee.
+           "distinct_trade_ids": len(groups),
+           "n_fills": n_fills if groups else len(trades),
+           "n_completed_trade_lifecycles": len(completed) if groups else len(trades),
+           "n_open_trade_lifecycles": len(open_lifecycles) if groups else 0,
            "n_completed_trades": len(completed) if groups else len(trades),
            "win_rate_basis": basis,
            "total_commission": round(total_fees, 2),

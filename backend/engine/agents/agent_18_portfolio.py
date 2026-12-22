@@ -23,6 +23,13 @@ the old trade's realized P&L to the new trade id and corrupting win rate /
 expectancy / profit factor. Partial closes keep the SAME trade id; only
 an overflow past zero opens a new trade. Cash moves once per fill; only
 the ledger is split.
+
+v1.5.1 (spec P0-07) - LEG vs TRADE lifecycle: a partial close record now
+carries leg_closed=True but trade_closed=False - the EXECUTION LEG is
+closed, the TRADE LIFECYCLE is not (the position still holds quantity
+under the same trade id). trade_closed=True ONLY when the net position
+reaches zero (full close, or the closing leg of a flip). Metrics derive
+completed trades from trade_closed, never from a leg record.
 """
 from ..base_agent import BaseAgent
 
@@ -51,8 +58,7 @@ class PortfolioAgent(BaseAgent):
 
         Trips when equity falls config.max_drawdown_pct below its peak;
         releases only after equity recovers half of that drawdown
-        (hysteresis, so one bad tick cannot re-arm trading).
-        """
+        (hysteresis, so one bad tick cannot re-arm trading)."""
         max_dd = float(getattr(self.config, "max_drawdown_pct", 0.10))
         eq = self.equity_value()
         dd = eq / self.peak_equity - 1.0 if self.peak_equity > 0 else 0.0
@@ -86,12 +92,15 @@ class PortfolioAgent(BaseAgent):
         min(|position|, |fill|) units against the CURRENT trade id with its
         realized P&L, allocated fees and full round-trip lifecycle, then
         (b) an "open" record for the overflow under a NEW trade id with the
-        remaining fees. The old single-record flip attributed the old
-        trade's realized P&L to the NEW trade id (the id was overwritten
-        before the record was written), corrupting win rate / expectancy /
-        profit factor. Fees are allocated pro rata to each leg's quantity;
-        cash moves once for the whole fill. Partial closes keep the SAME
-        trade id - only an overflow past zero opens a new trade.
+        remaining fees. The old single-record flip attributed the old trade's
+        realized P&L to the NEW trade id (the id was overwritten before the
+        record was written), corrupting win rate / expectancy / profit
+        factor. Fees are allocated pro rata to each leg's quantity; cash
+        moves once for the whole fill. Partial closes keep the SAME trade
+        id - only an overflow past zero opens a new trade.
+
+        v1.5.1 (spec P0-07): leg_closed vs trade_closed are DIFFERENT
+        events - trade_closed=True only when the OLD trade is fully closed.
 
         Cases:
         1. flat            -> single "open" record, new trade id.
@@ -111,7 +120,11 @@ class PortfolioAgent(BaseAgent):
         fill_ts = fill.get("time")
         fill_cycle = fill.get("cycle")
 
-        def _lifecycle(trade_id, entry_time, entry_cycle, closed):
+        def _lifecycle(trade_id, entry_time, entry_cycle, trade_closed):
+            """v1.5.1 (spec P0-07): leg_closed vs trade_closed are DIFFERENT
+            events. Every closing leg record has leg_closed=True;
+            trade_closed=True only when the net position reached zero.
+            "closed" mirrors trade_closed for legacy readers."""
             return {"trade_id": trade_id,
                     "entry_time": entry_time,
                     "entry_cycle": entry_cycle,
@@ -119,7 +132,9 @@ class PortfolioAgent(BaseAgent):
                     "exit_cycle": fill_cycle,
                     "duration_bars": (None if fill_cycle is None or entry_cycle is None
                                       else int(fill_cycle - entry_cycle)),
-                    "closed": closed}
+                    "leg_closed": True,
+                    "trade_closed": trade_closed,
+                    "closed": trade_closed}
 
         if cur * signed < 0:
             # ---- closing leg ----
@@ -127,6 +142,12 @@ class PortfolioAgent(BaseAgent):
             frac_closed = closed / abs(signed) if abs(signed) > 0 else 1.0
             realized = (price - pos["avg"]) * closed * (1 if cur > 0 else -1)
             tid = pos.get("trade_id")
+            new_qty = cur + signed
+            # v1.5.1 (spec P0-07): trade_closed when the OLD trade is fully
+            # closed - the closing leg covers the whole old position (full
+            # close or the closing leg of a flip). A partial close (leg <
+            # old position) leaves the trade lifecycle OPEN.
+            trade_closed = abs(closed - abs(cur)) < 1e-12
             rec = {"kind": "close", "symbol": sym,
                    "side": "sell" if cur > 0 else "buy",
                    "qty": round(closed, 6), "price": round(price, 6),
@@ -137,15 +158,16 @@ class PortfolioAgent(BaseAgent):
                    "entry_price": round(float(pos.get("avg", 0.0)), 6),
                    "mae_pct": round(float(pos.get("mae", 0.0)), 6),
                    "mfe_pct": round(float(pos.get("mfe", 0.0)), 6),
+                   "remaining_qty": round(abs(new_qty), 6) if not trade_closed else 0.0,
                    **_lifecycle(tid, pos.get("entry_time"),
-                                pos.get("entry_cycle"), True)}
+                                pos.get("entry_cycle"), trade_closed)}
             self.trades.append(rec)
-            new_qty = cur + signed
-            if abs(new_qty) < 1e-12:
-                # full close
+            if trade_closed and abs(new_qty) < 1e-12:
+                # full close: net position zero
                 self.positions.pop(sym, None)
                 self.cash -= signed * price + fee_total
-                return {"closed": True, "opened": False, "realized_pnl": realized}
+                return {"closed": True, "opened": False, "realized_pnl": realized,
+                        "trade_closed": True, "trade_id": tid}
             if abs(signed) > abs(cur):
                 # ---- flip: the overflow opens a NEW trade ----
                 pos["qty"] = 0.0
@@ -170,11 +192,13 @@ class PortfolioAgent(BaseAgent):
                     pos.pop("stop_price", None)
                 self.cash -= signed * price + fee_total
                 return {"closed": True, "opened": True, "realized_pnl": realized,
-                        "new_trade_id": tid2}
+                        "trade_closed": True, "new_trade_id": tid2}
             # ---- partial close: the position stays under the SAME trade id
+            # (leg closed, trade lifecycle still OPEN - spec P0-07)
             pos["qty"] = new_qty
             self.cash -= signed * price + fee_total
-            return {"closed": True, "opened": False, "realized_pnl": realized}
+            return {"closed": True, "opened": False, "realized_pnl": realized,
+                    "trade_closed": False, "trade_id": tid}
 
         if cur == 0 or cur * signed > 0:
             # ---- opening / adding in the same direction ----
@@ -197,7 +221,7 @@ class PortfolioAgent(BaseAgent):
                 "qty": round(abs(signed), 6), "price": round(price, 6),
                 "commission": round(fee_total, 6), "realized_pnl": 0.0,
                 "time": fill_ts, "cycle": fill_cycle, "note": fill.get("note"),
-                "closed": False,
+                "closed": False, "leg_closed": False, "trade_closed": False,
                 "trade_id": tid,
                 **({"entry_time": fill_ts, "entry_cycle": fill_cycle} if cur == 0 else {})})
             # re-anchor the stop when exposure grows in the same direction
