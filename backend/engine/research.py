@@ -210,7 +210,12 @@ def regime_breakdown(agents, frames):
 
 def run_research_suite(config, agents, frames):
     """Full suite on an isolated agent copy: baseline backtest + ablation
-    + walk-forward + Monte Carlo + cost stress + regime breakdown."""
+    + walk-forward + Monte Carlo + cost stress + regime breakdown.
+
+    v1.4: the Monte Carlo / walk-forward knobs come from the config file
+    (mc_paths, mc_block, wf_folds) with the same defaults as before, so a
+    deployment can trade resolution against runtime without touching code.
+    """
     full = _run_backtest(agents, frames)
     return {
         "full_backtest": {"strategy": full.get("strategy", {}),
@@ -219,8 +224,11 @@ def run_research_suite(config, agents, frames):
                           **_summary(full.get("strategy", {}),
                                      full.get("n_trades", 0))},
         "ablation": ablation(agents, frames),
-        "walk_forward": walk_forward(agents, frames),
-        "monte_carlo": monte_carlo(full.get("equity_full") or []),
+        "walk_forward": walk_forward(
+            agents, frames, n_folds=int(getattr(config, "wf_folds", 4))),
+        "monte_carlo": monte_carlo(full.get("equity_full") or [],
+                                   n=int(getattr(config, "mc_paths", 1000)),
+                                   block=int(getattr(config, "mc_block", 20))),
         "cost_stress": cost_stress(agents, frames),
         "regime_breakdown": regime_breakdown(agents, frames),
     }

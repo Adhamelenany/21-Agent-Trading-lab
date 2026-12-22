@@ -114,6 +114,10 @@ class SignalAggregatorAgent(BaseAgent):
         strong = [v for v in families.values() if abs(v) >= 0.15]
         conflict = any(v > 0.15 for v in strong) and any(v < -0.15 for v in strong)
         out = {"agent": "aggregator", "symbol": ctx["symbol"], "direction": d,
+               # v1.4: the consensus record carries the bar timestamp it was
+               # computed on (None in backtest contexts that don't stamp one)
+               # - the dashboard anchors the signal arrow to this exact bar.
+               "bar_ts": ctx.get("bar_ts"),
                "signal_strength": round(signal_strength, 3),
                # UNCALIBRATED: mirrored legacy key. Do not read as probability.
                "confidence": round(signal_strength, 3),

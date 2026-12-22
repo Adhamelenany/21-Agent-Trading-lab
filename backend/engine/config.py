@@ -14,7 +14,7 @@ v1.3 (Research Integrity Release):
 """
 import json
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as dataclass_fields
 
 
 @dataclass
@@ -71,6 +71,14 @@ class EngineConfig:
     # class - treating tick volume as base volume misleads flow analysis.
     class_volume_type: dict = field(default_factory=lambda: {
         "crypto": "base_volume", "equity": "base_volume", "fx": "tick_volume"})
+    # v1.4 (API-surface merge): validation knobs. backtest_modes lists the
+    # modes POST /api/backtest runs when the request body omits them
+    # (non-replay modes map onto the Research Validation Lab); wf_folds /
+    # mc_paths / mc_block parameterize the walk-forward and Monte Carlo runs.
+    backtest_modes: list = field(default_factory=lambda: ["replay"])
+    wf_folds: int = 4
+    mc_paths: int = 1000
+    mc_block: int = 20
 
     @property
     def bars_per_year(self):
@@ -120,5 +128,14 @@ class EngineConfig:
             if c and os.path.exists(c):
                 with open(c) as f:
                     data = json.load(f)
-                return EngineConfig(**data)
+                # v1.4: unknown keys in the config file must never crash the
+                # engine (a stale extra key from an older deployment used to
+                # raise TypeError before any cycle could run). They are
+                # dropped loudly - printed, not silently swallowed.
+                known = {f.name for f in dataclass_fields(EngineConfig)}
+                unknown = sorted(set(data) - known)
+                if unknown:
+                    print(f"[config] ignoring unknown keys: {', '.join(unknown)}")
+                return EngineConfig(**{k: v for k, v in data.items()
+                                       if k in known})
         return EngineConfig()
