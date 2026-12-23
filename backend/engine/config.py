@@ -35,7 +35,13 @@ from dataclasses import dataclass, field, fields as dataclass_fields
 
 # Bumped whenever execution/stop/liquidation semantics change, so results
 # produced by different engines are never compared silently (spec 12).
-SEMANTICS_VERSION = "v1.5.1-staged-risk-decision-batch-mtm-leg-lifecycle-fail-closed-quorum"
+# v1.5.2 (spec P0-13, Option B): the event-clock as-of separation, the
+# future-signal fill guard, the fill-provenance contract and the calendar
+# entry gate CHANGE fill eligibility - v1.5.1 results are NOT comparable
+# under one semantics id. The v1.5.1 state migration is explicit
+# (engine.PREV_SEMANTICS): positions/ledger preserved, pending orders
+# cancelled (they predate the provenance contract).
+SEMANTICS_VERSION = "v1.5.2-event-clock-fill-provenance-calendar-gates-transactional-cycle"
 
 
 @dataclass
@@ -84,6 +90,16 @@ class EngineConfig:
     # v1.5.1 (spec P0-08): consecutive scheduler exceptions tolerated by the
     # supervisor before the fault latch degrades the engine (no entries).
     scheduler_fault_tolerance: int = 3
+    # v1.5.2 (spec 5.5): FIXED UTC anchor for the simulator's timestamps.
+    # None (default) = wall clock (live operation). A fixed anchor makes
+    # two runs byte-identical - the deterministic smoke replay (T145).
+    sim_anchor: str = None
+    # v1.5.2 (spec 5.5): the DECLARED clock the DQ freshness/session
+    # assessment judges against. None = wall clock (live). A deterministic
+    # run sets BOTH anchors (sim + DQ clock) and discloses that in its
+    # artifact - a fixed market timeline judged by wall clock would
+    # misreport every bar as stale.
+    dq_time_anchor: str = None
     # v1.5 (spec 5.7) local-safe API defaults.
     api_host: str = "127.0.0.1"
     cors_origins: list = field(default_factory=lambda: ["http://localhost:3000"])

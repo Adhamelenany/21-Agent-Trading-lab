@@ -113,6 +113,56 @@ def _in_coverage(day):
     return CALENDAR_COVERAGE[0] <= day <= CALENDAR_COVERAGE[1]
 
 
+def session_assessment(asset_class, now=None):
+    """v1.5.2 (spec P0-09/8.1): ONE structured session assessment with the
+    three facts SEPARATED - session_open vs calendar_coverage vs
+    freshness_provable. The old single `state` string hid that a market
+    could be in-session while the holiday table could not prove it is a
+    trading day. Consumers (DQ, engine health, backtest) read THIS dict
+    and never re-implement calendar logic.
+
+    calendar_trust (the entry-gate key):
+    - "verified":      timing AND calendar are inside declared coverage;
+    - "partial":       session hours are known but holiday/early-close
+                       coverage does not reach the day in question
+                       (outside CALENDAR_COVERAGE) - a NEW entry cannot
+                       be proven to be a trading-day decision;
+    - "unknown":       no trusted template for the asset class;
+    - "not_applicable": the class does not need a traditional session
+                       calendar per the project contract (crypto 24/7),
+                       outage/staleness stays a separate DQ finding.
+    """
+    now = _to_utc(now or datetime.now(timezone.utc))
+    cls = (asset_class or "").lower()
+    state, note = session_context(cls, now)
+    if cls == "crypto":
+        return {"session_open": True, "state": state,
+                "calendar_coverage": "not_applicable",
+                "calendar_trust": "not_applicable",
+                "freshness_provable": True,
+                "note": note}
+    if cls == "fx":
+        # declared 24/5 UTC convention - no equity DST leak (T123)
+        return {"session_open": state == "open", "state": state,
+                "calendar_coverage": "full",
+                "calendar_trust": "verified",
+                "freshness_provable": True,
+                "note": note}
+    if cls == "equity":
+        day = now.astimezone(EQUITY_TZ).date()
+        covered = _in_coverage(day)
+        return {"session_open": state == "open", "state": state,
+                "calendar_coverage": "full" if covered else "partial",
+                "calendar_trust": "verified" if covered else "partial",
+                "freshness_provable": covered,
+                "note": note}
+    return {"session_open": False, "state": state,
+            "calendar_coverage": "none",
+            "calendar_trust": "unknown",
+            "freshness_provable": False,
+            "note": note}
+
+
 def session_context(asset_class, now=None):
     """(state, note) for the symbol's class at `now` (UTC-aware or
     naive-UTC). States: open | closed_weekend | closed_holiday |

@@ -43,7 +43,13 @@ class MarketSimulator:
     def __init__(self, config):
         self.config = config
         self.state = {}
-        end = pd.Timestamp.now(tz="UTC").floor("min")
+        # v1.5.2 (spec 5.5): the timestamp anchor is configurable. Wall
+        # clock (default) for live operation; a FIXED UTC anchor makes
+        # two runs byte-identical (deterministic smoke replay, T145) -
+        # bar CONTENT is already deterministic per symbol via crc32 seeds.
+        anchor = getattr(config, "sim_anchor", None)
+        end = pd.Timestamp(anchor, tz="UTC").floor("min") if anchor \
+            else pd.Timestamp.now(tz="UTC").floor("min")
         for sym, start_price in config.sim_start_prices.items():
             rng = np.random.default_rng(zlib.crc32(sym.encode("utf-8")))
             prices = [float(start_price)]

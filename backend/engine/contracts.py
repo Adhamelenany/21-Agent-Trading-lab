@@ -78,6 +78,15 @@ class DataQualityState:
         # The trail travels inside to_dict/from_dict and therefore PERSISTS
         # across restarts (max 20 entries, oldest dropped).
         self.audit = []
+        # v1.5.2 (spec P0-09): SEPARATE calendar/session evidence track -
+        # never folded into severity (a missing calendar proof is not
+        # corrupt-OHLC), but a REAL entry gate (the risk manager blocks
+        # OPEN/INCREASE/REVERSE on partial/unknown). Values:
+        # verified | partial | unknown | not_applicable. The default is
+        # "not_applicable" so replay/backtest pipelines that never run
+        # the live staleness branch are NOT calendar-gated; the DQ agent
+        # sets the real value on every LIVE validation pass.
+        self.calendar_trust = "not_applicable"
 
     def _audit(self, event, **detail):
         self.audit.append({"t": time.time(), "event": event, **detail})
@@ -178,6 +187,9 @@ class DataQualityState:
                 "freshness_age": round(self.freshness_age, 3),
                 "consecutive_good_bars": int(self.consecutive_good_bars),
                 "reset_reason": self.reset_reason,
+                # v1.5.2 (spec P0-09): the calendar trust travels with the
+                # state so the risk gate survives a restart (T125)
+                "calendar_trust": self.calendar_trust,
                 # v1.5.1 hardening (item 7): the audit trail persists with
                 # the state (bounded to the last 10 entries per record)
                 "audit": list(self.audit[-10:])}
@@ -199,6 +211,12 @@ class DataQualityState:
         st.repaired_fields = list(d.get("repaired_fields") or [])
         st.freshness_age = float(d.get("freshness_age") or 0.0)
         st.consecutive_good_bars = int(d.get("consecutive_good_bars") or 0)
+        # v1.5.2 (spec P0-09): calendar_trust restore - unknown values are
+        # rejected as corrupt (fail-closed), not silently defaulted.
+        trust = d.get("calendar_trust", "not_applicable")
+        if trust not in ("verified", "partial", "unknown", "not_applicable"):
+            raise ValueError("invalid DQ calendar_trust")
+        st.calendar_trust = trust
         # v1.5.1 hardening (item 7): restore the audit trail (only dict
         # entries are accepted; anything else is dropped, not trusted)
         st.audit = [a for a in (d.get("audit") or []) if isinstance(a, dict)][-20:]
