@@ -497,9 +497,12 @@ def test_T41k_dq_audit_trail_records_and_persists():
     assert len(d["audit"]) <= 10
     st2 = DataQualityState.from_dict(d)
     assert st2.audit == d["audit"]
-    # foreign garbage in the audit field is dropped, never trusted
-    st3 = DataQualityState.from_dict({"symbol": "X", "audit": ["junk", 5]})
-    assert st3.audit == []
+    # FIC-06 (8.2.6): foreign garbage in the audit field REFUSES the
+    # whole record - silent dropping is exactly what the closure spec
+    # forbids (evidence must not disappear without a trace).
+    import pytest as _pytest
+    with _pytest.raises(ValueError):
+        DataQualityState.from_dict({"symbol": "X", "audit": ["junk", 5]})
 
 
 def test_T41l_engine_journals_dq_transitions():
