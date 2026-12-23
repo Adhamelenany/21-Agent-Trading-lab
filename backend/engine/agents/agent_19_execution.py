@@ -37,6 +37,12 @@ fills AT the stop (never better) and a gap-through fills at the open
 evidence type upgrades to tick / lower-timeframe.
 
 process(ctx) = fill_phase + queue_phase for single-call callers.
+
+v1.5.1 hardening (item 6, spec P1-03/6.3): every execution event gets a
+UNIQUE, monotonic fill_id (F000001, F000002, ...) that travels into the
+fill record and the portfolio ledger; the counter persists in the engine
+state (fill_seq) so ids are never reused across restarts - signal,
+order, fill and ledger stay four separately auditable events.
 """
 from ..base_agent import BaseAgent
 
@@ -50,6 +56,12 @@ class ExecutionAgent(BaseAgent):
     def __init__(self, bus, config):
         super().__init__(bus, config)
         self.pending = {}  # symbol -> queued order (fills at next NEW bar open)
+        # v1.5.1 hardening (item 6, spec P1-03): every execution event gets
+        # a UNIQUE, monotonic fill_id - signal, order, fill and ledger are
+        # four different events and each fill is individually auditable.
+        # The counter is persisted in the engine state so ids never repeat
+        # across restarts.
+        self.fill_seq = 0
 
     # ------------------------------------------------------------ helpers
 
@@ -63,10 +75,15 @@ class ExecutionAgent(BaseAgent):
         slip = price * slippage_bps / 10000.0
         fill = price + slip if side == "buy" else price - slip
         commission = fill * qty * commission_bps / 10000.0
+        # v1.5.1 hardening (item 6): unique fill id, monotonic across
+        # restarts (persisted via the engine state's fill_seq)
+        self.fill_seq += 1
+        fill_id = f"F{self.fill_seq:06d}"
         rec = {"symbol": sym, "side": side, "qty": qty, "price": fill,
                "commission": commission, "time": ts,
                "cycle": ctx.get("cycle"), "bar_ts": ctx.get("bar_ts"),
                "stop_dist": stop_dist,
+               "fill_id": fill_id,
                # v1.5.1 (spec P1-07): provenance of the fill price model -
                # OHLC bars cannot resolve the intra-bar path, so stop fills
                # declare their CONSERVATIVE PROXY evidence type explicitly.
@@ -76,6 +93,7 @@ class ExecutionAgent(BaseAgent):
         pf.apply_fill(rec)
         return {"filled": True, "symbol": sym, "side": side,
                 "qty": round(qty, 6), "fill_price": round(fill, 6),
+                "fill_id": fill_id,
                 "commission": round(commission, 4),
                 "commission_bps": round(commission_bps, 3),
                 "slippage_bps": round(slippage_bps, 3),
