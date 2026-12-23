@@ -88,7 +88,7 @@ class DataQualityAgent(BaseAgent):
         issues = {"nan_rows": 0, "bad_prices": 0, "ohlc_violations": 0,
                   "bad_volume": 0, "duplicate_ts": 0, "non_monotonic": 0,
                   "time_gaps": 0, "stale_bar": 0, "volume_column_missing": 0,
-                  "market_closed": 0}
+                  "market_closed": 0, "calendar_unknown": 0}
         # v1.5.1 (spec P0-09): volume is an OPTIONAL column - an asset or
         # provider may not offer it. Its ABSENCE is an explicit degraded
         # finding (volume_missing), never an exception and never a silent
@@ -153,6 +153,12 @@ class DataQualityAgent(BaseAgent):
             # normal session close is reported as market_closed, NEVER as
             # stale data (T54); only an open session can render a staleness
             # verdict.
+            # v1.5.2 (spec P0-03): the DQ layer consumes the Session
+            # Calendar Service and NEVER guesses a close time itself. With
+            # an unknown class/calendar there is NO freshness verdict:
+            # freshness is UNPROVEN, the decision is fail-closed
+            # (spec 5.3c: at-tafattul 'an al-qarar), and the abstention is
+            # REPORTED (calendar_unknown), never silently skipped.
             if not ctx.get("replay"):
                 try:
                     last = df.index[-1]
@@ -160,7 +166,9 @@ class DataQualityAgent(BaseAgent):
                         last = last.tz_localize(timezone.utc)
                     asset_class = self.config.symbol_class.get(ctx.get("symbol", ""), "")
                     state, note = session_context(asset_class)
-                    if state != "open":
+                    if state == "unknown_class":
+                        issues["calendar_unknown"] = 1
+                    elif state != "open":
                         expected = last_expected_session_close(asset_class)
                         if last >= expected - pd.Timedelta(minutes=15):
                             issues["market_closed"] = 1
