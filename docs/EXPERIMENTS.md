@@ -73,3 +73,18 @@ audited against main@c43dc8d. 19 fixes, all P0 items closed:
   timeline (intersection) - the strictest form of the 4.1 freshness rule;
   news event-classification/negation stays out until a point-in-time
   historical source exists.
+
+## E16 — دفعة تحصين v1.5.1 (استعادة/استمرارية/إشراف) | v1.5.1 hardening batch
+
+| # | الفرضية / التغيير | الاختبار | النتيجة | القرار | السبب |
+|---|---|---|---|---|---|
+| E16-1 | DQ تُفك أثناء مرحلة تطبيق الاستعادة → استعادة جزئية ممكنة | T41a–T41j: فساد كل جزء من الحالة على حدة | كل جزء يرفض الاستعادة بالكامل؛ cash/positions/pending لا تُطبق أبداً | accepted | التحقق الكامل في مرحلة staging (engine.py) |
+| E16-2 | أمر معلق مستعاد قد يُملأ على الشمعة القديمة نفسها | T39b/T39c: تجميد الشمعة بعد restart | لا ملء ولا قرار على الشمعة القديمة؛ الملء على افتتاح شمعة جديدة فقط | accepted | حارس last_bar_ts + signal_ts؛ اختبار إثبات جديد |
+| E16-3 | طابور الأوامر يُحفظ فقط عند fill أو كل 20 دورة | T55b/T55c: طابور فوري ثم قراءة ملف الحالة | pending_orders وlast_bar_ts على القرص في نفس الدورة | accepted | checkpoint عند أي تغير في الطابور أو الحارس |
+| E16-4 | حلقة scheduler غير قابلة للاختبار كحلقة فعلية | T47c/T48b: قيادة supervised_loop الحقيقية من run.py | استثناء واحد يسجل ويتعافى؛ تكرار يفعّل latch ويحظر الدخول؛ الإيقاف يكتب checkpoint | accepted | `supervised_loop` مستخرجة وmain() تستخدمها نفسها |
+| E16-5 | أوقات إغلاق الجلسات بلا اختبار دقائق حقيقية | T54d/T54e | أسهم 20:00 UTC / fx جمعة 22:00 / fx أحد 22:00 / crypto 24/7 مؤكدة على مستوى الدقيقة | accepted | جلسات واعية موثقة (P1-06) |
+| E16-6 | لا fill_id — الأحداث التنفيذية غير قابلة للتدقيق الفردي | T46b/T46c | fill_id رتيب على كل fill وسجل دفتر؛ لا إعادة استخدام بعد restart؛ n_fill_events في المقاييس | accepted | عقد 6.3: intent/queued/fill أحداث منفصلة |
+| E16-7 | شدة DQ تتغير بلا سجل تدقيق تشغيلي | T41k/T41l/T41m | audit trail على الحالة (ينجو restart، يظهر في snapshot) + dq_transition في journal المحرك | accepted | P1-02: كل reset/استرداد موثق |
+| E16-8 | عدد الاختبارات المعلن يدوي | scripts/run_full_tests.sh + docs/test-report-v1.5.1.md | 187 collected = 187 passed بيئة نظيفة (توليد آلي من pytest) | accepted | G6: لا أرقام يدوية |
+
+> نطاق E16: إصلاح سلامة فقط — لم تتغير عتبات الإشارات أو الأوزان (قاعدة المواصفة: افصل إصلاح السلوك عن تحسين الاستراتيجية).
