@@ -47,6 +47,20 @@ order, fill and ledger stay four separately auditable events.
 from ..base_agent import BaseAgent
 
 
+def _ts_later(a, b):
+    """True when timestamp string `a` is provably strictly AFTER `b`
+    (both parsed with pandas). If either side is unparseable the
+    ordering cannot be PROVEN, so False is returned and the legacy
+    behaviour stands - the strict same-bar equality check above already
+    guarded the known refusal case. Real timestamps (engine, backtest,
+    restored state) always parse and get the full lookahead guard."""
+    try:
+        import pandas as _pd
+        return _pd.Timestamp(a) > _pd.Timestamp(b)
+    except Exception:
+        return False
+
+
 class ExecutionAgent(BaseAgent):
     id = "execution"
     name = "Order Execution"
@@ -122,6 +136,17 @@ class ExecutionAgent(BaseAgent):
                 self.pending[sym] = order
                 result.update({"filled": False,
                                "reason": "signal bar == fill bar - awaiting a NEW candle"})
+                order = None
+            elif sig_ts is not None and bar_ts is not None and \
+                    _ts_later(sig_ts, bar_ts):
+                # v1.5.2 (spec P0-05 7.2b item 4 / 7.2d): the signal is
+                # timestamped AFTER this bar - filling it here would be a
+                # LOOKAHEAD (a "future" signal using this bar's open). The
+                # order waits until the timeline reaches its signal bar.
+                self.pending[sym] = order
+                result.update({"filled": False,
+                               "reason": "signal bar is ahead of the fill bar - "
+                                         "refusing a future-signal fill"})
                 order = None
         if order:
             if bars is None or len(bars) == 0:
