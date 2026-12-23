@@ -81,9 +81,24 @@ class RiskManagerAgent(BaseAgent):
         trace = []
         # v1.5.2 (spec P0-09): the calendar trust is read ONCE, before any
         # return path - every RiskDecision carries it (3.5).
-        dq_early = ctx.get("data_quality_state") or {}
-        cal_trust = dq_early.get("calendar_trust", "not_applicable") \
-            if isinstance(dq_early, dict) else "not_applicable"
+        # FIC-03 5.5 (fail-closed): the trust default depends on the
+        # EXPLICIT execution mode (5.4.1) - never on a permissive
+        # constant:
+        # - LIVE: a missing/non-dict DQ state, a missing trust field or
+        #   an unsupported trust value is "unknown" -> entry refused
+        #   (5.5.3). not_applicable in live comes ONLY from a successful
+        #   assessment of an exempt class (crypto) - freshness/DQ checks
+        #   still apply.
+        # - REPLAY/BACKTEST: the documented exemption (5.4.8) - the
+        #   historical timestamps are not calendar-gated.
+        mode = ctx.get("execution_mode", "replay")
+        dq_early = ctx.get("data_quality_state") \
+            if isinstance(ctx.get("data_quality_state"), dict) else {}
+        cal_trust = dq_early.get("calendar_trust")
+        if cal_trust not in ("verified", "partial", "unknown", "not_applicable"):
+            cal_trust = "unknown" if mode == "live" else "not_applicable"
+        session_state = dq_early.get("session_state")
+        calendar_coverage = dq_early.get("calendar_coverage")
 
         if pf.breaker_active:
             # Flatten, don't just gate: a breaker that leaves exposure on is
@@ -99,7 +114,9 @@ class RiskManagerAgent(BaseAgent):
                    "var_1d": round(one_bar_loss, 2),
                    "one_bar_parametric_loss_proxy": round(one_bar_loss, 2),
                    "one_bar_expected_shortfall": round(one_bar_es, 2), "breaker": True,
-                   "calendar_trust": cal_trust, "action": "CLOSE" if close else "HOLD",
+                   "calendar_trust": cal_trust, "session_state": session_state,
+                   "calendar_coverage": calendar_coverage,
+                   "decision_mode": mode, "action": "CLOSE" if close else "HOLD",
                    "allow_new_entry": False, "allow_increase": False,
                    "allow_reduce": True, "allow_close": True,
                    "allow_reverse": False,
@@ -156,7 +173,9 @@ class RiskManagerAgent(BaseAgent):
         # de-risking path because of missing calendar evidence). The trust
         # grade comes from the DQ state's own field (the Session Calendar
         # Service is its only producer) - the risk manager never guesses
-        # and never re-calls the calendar itself.
+        # and never re-calls the calendar itself. FIC-03 5.5.3: ANY value
+        # outside the known enum has already been mapped to "unknown"
+        # above, so an unverifiable calendar can never slip through.
         if cal_trust in ("partial", "unknown"):
             block_reasons.append("calendar_unproven")
             trace.append(f"calendar_trust:{cal_trust}")
@@ -223,7 +242,9 @@ class RiskManagerAgent(BaseAgent):
                            else "safety_gates",
                    "one_bar_parametric_loss_proxy": round(one_bar_loss, 2),
                    "one_bar_expected_shortfall": round(one_bar_es, 2),
-                   "calendar_trust": cal_trust, "action": action,
+                   "calendar_trust": cal_trust, "session_state": session_state,
+                   "calendar_coverage": calendar_coverage,
+                   "decision_mode": mode, "action": action,
                    "allow_new_entry": False, "allow_increase": False,
                    "allow_reduce": True, "allow_close": True,
                    "allow_reverse": False,
@@ -260,7 +281,9 @@ class RiskManagerAgent(BaseAgent):
                    "var_1d": round(one_bar_loss, 2),
                    "one_bar_parametric_loss_proxy": round(one_bar_loss, 2),
                    "one_bar_expected_shortfall": round(one_bar_es, 2),
-                   "breaker": False, "calendar_trust": cal_trust, "action": action,
+                   "breaker": False, "calendar_trust": cal_trust, "session_state": session_state,
+                   "calendar_coverage": calendar_coverage,
+                   "decision_mode": mode, "action": action,
                    "allow_new_entry": allow_new_entry,
                    "allow_increase": allow_increase,
                    "allow_reduce": True, "allow_close": True,
@@ -285,7 +308,9 @@ class RiskManagerAgent(BaseAgent):
                        "var_1d": round(one_bar_loss, 2),
                        "one_bar_parametric_loss_proxy": round(one_bar_loss, 2),
                        "one_bar_expected_shortfall": round(one_bar_es, 2),
-                       "breaker": False, "calendar_trust": cal_trust, "action": "HOLD",
+                       "breaker": False, "calendar_trust": cal_trust, "session_state": session_state,
+                       "calendar_coverage": calendar_coverage,
+                       "decision_mode": mode, "action": "HOLD",
                        "allow_new_entry": False, "allow_increase": False,
                        "allow_reduce": True, "allow_close": True,
                        "allow_reverse": False,
@@ -305,7 +330,9 @@ class RiskManagerAgent(BaseAgent):
                    "var_1d": round(one_bar_loss, 2),
                    "one_bar_parametric_loss_proxy": round(one_bar_loss, 2),
                    "one_bar_expected_shortfall": round(one_bar_es, 2),
-                   "breaker": False, "calendar_trust": cal_trust, "action": "REVERSE",
+                   "breaker": False, "calendar_trust": cal_trust, "session_state": session_state,
+                   "calendar_coverage": calendar_coverage,
+                   "decision_mode": mode, "action": "REVERSE",
                    "allow_new_entry": True, "allow_increase": True,
                    "allow_reduce": True, "allow_close": True,
                    "allow_reverse": True,
@@ -330,7 +357,9 @@ class RiskManagerAgent(BaseAgent):
                        "var_1d": round(one_bar_loss, 2),
                        "one_bar_parametric_loss_proxy": round(one_bar_loss, 2),
                        "one_bar_expected_shortfall": round(one_bar_es, 2),
-                       "breaker": False, "calendar_trust": cal_trust, "action": "HOLD",
+                       "breaker": False, "calendar_trust": cal_trust, "session_state": session_state,
+                       "calendar_coverage": calendar_coverage,
+                       "decision_mode": mode, "action": "HOLD",
                        "allow_new_entry": False, "allow_increase": False,
                        "allow_reduce": True, "allow_close": True,
                        "allow_reverse": False,
@@ -350,7 +379,9 @@ class RiskManagerAgent(BaseAgent):
                    "var_1d": round(one_bar_loss, 2),
                    "one_bar_parametric_loss_proxy": round(one_bar_loss, 2),
                    "one_bar_expected_shortfall": round(one_bar_es, 2),
-                   "breaker": False, "calendar_trust": cal_trust, "action": action,
+                   "breaker": False, "calendar_trust": cal_trust, "session_state": session_state,
+                   "calendar_coverage": calendar_coverage,
+                   "decision_mode": mode, "action": action,
                    "allow_new_entry": True, "allow_increase": True,
                    "allow_reduce": True, "allow_close": True,
                    "allow_reverse": True,
@@ -368,7 +399,9 @@ class RiskManagerAgent(BaseAgent):
                "var_1d": round(one_bar_loss, 2),
                "one_bar_parametric_loss_proxy": round(one_bar_loss, 2),
                "one_bar_expected_shortfall": round(one_bar_es, 2),
-               "breaker": False, "calendar_trust": cal_trust, "action": "HOLD",
+               "breaker": False, "calendar_trust": cal_trust, "session_state": session_state,
+               "calendar_coverage": calendar_coverage,
+               "decision_mode": mode, "action": "HOLD",
                "allow_new_entry": allow_new_entry,
                "allow_increase": allow_increase,
                "allow_reduce": True, "allow_close": True,
