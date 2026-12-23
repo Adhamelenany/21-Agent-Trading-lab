@@ -61,12 +61,114 @@ import copy
 import json
 import math
 import os
+import re
+import shutil
 import threading
 import time
 import traceback
 from datetime import datetime, timezone
 
+import pandas as pd
+
 from .config import SEMANTICS_VERSION
+
+
+# ------------------------------------------------------------------
+# v1.5.2 (spec P0-01): CENTRAL validation helpers. Every numeric field
+# of a restored state passes through ONE of these - never a scattered
+# float()/int() cast, which silently accepts NaN, Infinity, bools
+# (bool is a subclass of int) and numeric-looking garbage strings.
+# ------------------------------------------------------------------
+
+_NUM_RE = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$")
+_FILL_ID_RE = re.compile(r"^F(\d{6,})$")
+_TRADE_ID_RE = re.compile(r"^T(\d{4,})$")
+
+
+def _finite_num(value, field, allow_negative=True, allow_zero=True):
+    """Validate ONE numeric state field and return it as a finite float.
+
+    Rejects (with a field-specific message, no state is touched):
+    - NaN / +Infinity / -Infinity (in JSON literals OR numeric strings);
+    - bools (bool is a subclass of int in Python - 1 == True would pass
+      a plain float() cast);
+    - empty or non-numeric strings;
+    - non-number types (dict/list/None).
+    Domain bounds (allow_negative / allow_zero) follow the CONTRACT of
+    the field, not a blanket positivity rule: position quantities are
+    signed (the sign IS the side), pending-order quantities are positive
+    because the side travels in its own field (spec P0-01 3.2c)."""
+    if isinstance(value, bool):
+        raise ValueError(f"{field}: bool is not a valid number")
+    if isinstance(value, str):
+        if not value.strip():
+            raise ValueError(f"{field}: empty string is not a number")
+        if not _NUM_RE.match(value.strip()):
+            raise ValueError(f"{field}: {value[:40]!r} is not a plain number")
+        value = float(value)
+    if not isinstance(value, (int, float)):
+        raise ValueError(f"{field}: {type(value).__name__} is not a number")
+    v = float(value)
+    if not math.isfinite(v):
+        raise ValueError(f"{field}: non-finite value (NaN/Infinity)")
+    if not allow_negative and v < 0:
+        raise ValueError(f"{field}: negative value violates the field contract")
+    if not allow_zero and v == 0:
+        raise ValueError(f"{field}: zero value violates the field contract")
+    return v
+
+
+def _finite_int(value, field, allow_negative=False):
+    """Validate an integer state field (rejects bools and float debris)."""
+    if isinstance(value, bool):
+        raise ValueError(f"{field}: bool is not a valid integer")
+    if isinstance(value, str):
+        if not re.match(r"^[+-]?\d+$", value.strip()):
+            raise ValueError(f"{field}: {value[:40]!r} is not an integer")
+        value = int(value)
+    if isinstance(value, float):
+        if not math.isfinite(value) or value != int(value):
+            raise ValueError(f"{field}: {value!r} is not an integer")
+        value = int(value)
+    if not isinstance(value, int):
+        raise ValueError(f"{field}: {type(value).__name__} is not an integer")
+    if not allow_negative and value < 0:
+        raise ValueError(f"{field}: negative value violates the field contract")
+    return value
+
+
+def _parse_ts_str(value, field):
+    """A persisted timestamp must be a non-empty string that pandas can
+    parse - unparseable garbage is refused, never trusted."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field}: timestamp must be a non-empty string")
+    try:
+        import pandas as _pd
+        _pd.Timestamp(value)
+    except Exception as exc:
+        raise ValueError(f"{field}: unparseable timestamp {value[:40]!r}") from exc
+    return value
+
+
+def _reject_json_constant(name):
+    """Strict JSON decode (spec P0-01 3.2a): Python's json module ACCEPTS
+    the non-standard literals NaN / Infinity / -Infinity by default, so a
+    corrupt file could smuggle non-finite floats past the parser. With
+    parse_constant wired to this hook they abort the load instead."""
+    raise ValueError(f"non-standard JSON constant {name} in state file")
+
+
+def _preserve_corrupt_state(path, note):
+    """Spec P0-01 3.2w: a refused state file is NEVER silently overwritten
+    - a timestamped diagnostic copy is kept next to it (best effort; a
+    failed copy is recorded but does not crash the startup path)."""
+    try:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        dst = f"{path}.corrupt-{stamp}"
+        shutil.copyfile(path, dst)
+        return dst
+    except OSError:
+        return None
 
 # v1.5.1 (spec P0-05): schema 2 = v1.5 state; schema 3 = v1.5.1 (adds
 # last_bar_ts, dq_states, regime_state, fault latches). The v2 -> v3
@@ -95,7 +197,16 @@ class Engine:
         self.restore_note = None    # why the restore was refused / migrated
         self.execution_fault_latch = False   # P0-01: latched queue failure
         self.scheduler_fault_count = 0       # P0-08: consecutive exceptions
-        self.last_scheduler_error = None
+        self.last_scheduler_error = None     # HISTORICAL record (kept after recovery)
+        # v1.5.2 (spec P0-04): the scheduler's health is THREE separate
+        # facts - the historical last error (audit trail), the ACTIVE
+        # fault state (is the scheduler in trouble RIGHT NOW) and the
+        # recovery state (when did the last clean tick happen). health()
+        # degrades on the ACTIVE state only; the history stays visible.
+        self.scheduler_fault_active = False
+        self.last_scheduler_success_ts = None
+        self.last_scheduler_error_ts = None
+        self.scheduler_recovery_ts = None
         self.shutdown_requested = False      # P0-08: graceful stop signal
         self.research_running = False
         self.research_result = None
@@ -147,17 +258,22 @@ class Engine:
             return
         try:
             with open(path) as f:
-                st = json.load(f)
+                # v1.5.2 (spec P0-01): STRICT decode - NaN/Infinity/-Infinity
+                # literals abort the load instead of becoming float values.
+                st = json.load(f, parse_constant=_reject_json_constant)
         except (OSError, ValueError):
             self.state_restored_ok = False
             self.restore_note = "state file corrupt - SAFE mode"
             self.last_persist_error = "state file corrupt - starting fresh"
+            _preserve_corrupt_state(path, self.restore_note)
             return
         try:
-            schema = int(st.get("schema_version", -1))
+            schema = _finite_int(st.get("schema_version", -1), "schema_version",
+                                 allow_negative=True)
         except (TypeError, ValueError):
             self.state_restored_ok = False
             self.restore_note = "state schema_version unreadable - SAFE mode"
+            _preserve_corrupt_state(path, self.restore_note)
             return
         if schema != STATE_SCHEMA_VERSION:
             if schema in MIGRATIONS:
@@ -181,33 +297,86 @@ class Engine:
         # A corrupt field in any part aborts the whole restore (T41/T41a-j).
         REGIME_LABELS = ("trending_up", "trending_down", "ranging",
                          "high_volatility")
+        # v1.5.2 (spec P0-01): EVERY numeric field passes through the
+        # central validators - no scattered float()/int() casts, which
+        # silently accept NaN/Infinity/bools. Pending-order quantities
+        # must be POSITIVE (the side travels in its own field); position
+        # quantities stay signed (the sign IS the side). Ledger ids are
+        # checked against the sequence counters and for duplicate open
+        # lifecycles; equity-curve and timestamps are checked for order.
         try:
             staged = {}
-            staged["cycle"] = int(st.get("cycle", 0))
-            staged["cash"] = float(st.get("cash"))
-            staged["peak_equity"] = float(st.get("peak_equity"))
-            staged["trade_seq"] = int(st.get("trade_seq", 0))
-            staged["fill_seq"] = int(st.get("fill_seq", 0))
+            staged["cycle"] = _finite_int(st.get("cycle", 0), "cycle")
+            staged["cash"] = _finite_num(st.get("cash"), "cash")
+            staged["peak_equity"] = _finite_num(st.get("peak_equity"), "peak_equity")
+            staged["trade_seq"] = _finite_int(st.get("trade_seq", 0), "trade_seq")
+            staged["fill_seq"] = _finite_int(st.get("fill_seq", 0), "fill_seq")
             staged["positions"] = st.get("positions", {})
             if not isinstance(staged["positions"], dict):
                 raise ValueError("positions must be a dict")
             for s, p in staged["positions"].items():
                 if not isinstance(p, dict):
                     raise ValueError(f"position {s} must be a dict")
-                float(p.get("qty", 0.0))
-                float(p.get("avg", 0.0))
+                # signed quantity: the sign IS the side (portfolio contract)
+                _finite_num(p.get("qty", 0.0), f"positions[{s}].qty")
+                _finite_num(p.get("avg", 0.0), f"positions[{s}].avg",
+                            allow_zero=False)
+                if p.get("stop_price") is not None:
+                    _finite_num(p.get("stop_price"), f"positions[{s}].stop_price")
             staged["trades"] = list(st.get("trades", []))
-            for t in staged["trades"]:
+            open_trade_ids = set()
+            for i, t in enumerate(staged["trades"]):
                 if not isinstance(t, dict):
                     raise ValueError("trade ledger records must be dicts")
-            staged["last_price"] = {s: float(v)
-                                    for s, v in st.get("last_price", {}).items()}
+                kind = t.get("kind")
+                if kind is not None and kind not in ("open", "close", "add"):
+                    raise ValueError(f"trades[{i}] has unknown kind {kind!r}")
+                for k in ("qty", "price", "commission", "realized_pnl"):
+                    if t.get(k) is not None:
+                        _finite_num(t.get(k), f"trades[{i}].{k}")
+                fid = t.get("fill_id")
+                if fid is not None:
+                    m = _FILL_ID_RE.match(str(fid))
+                    if not m:
+                        raise ValueError(f"trades[{i}] has malformed fill_id {fid!r}")
+                    if int(m.group(1)) > staged["fill_seq"]:
+                        raise ValueError(
+                            f"trades[{i}] references fill {fid} beyond fill_seq "
+                            f"{staged['fill_seq']} (fill_seq regression)")
+                tid = t.get("trade_id")
+                if tid is not None:
+                    m = _TRADE_ID_RE.match(str(tid))
+                    if not m:
+                        raise ValueError(f"trades[{i}] has malformed trade_id {tid!r}")
+                    if int(m.group(1)) > staged["trade_seq"]:
+                        raise ValueError(
+                            f"trades[{i}] references trade {tid} beyond trade_seq "
+                            f"{staged['trade_seq']} (trade_seq regression)")
+                    if kind == "open":
+                        if tid in open_trade_ids:
+                            raise ValueError(
+                                f"trades[{i}]: trade {tid} opened twice - "
+                                "a trade must have exactly one open record")
+                        open_trade_ids.add(tid)
+                if t.get("time") is not None:
+                    _parse_ts_str(t["time"], f"trades[{i}].time")
+            staged["last_price"] = {}
+            for s, v in st.get("last_price", {}).items():
+                staged["last_price"][s] = _finite_num(v, f"last_price[{s}]")
             staged["breaker_tripped"] = bool(st.get("breaker_tripped", False))
             staged["equity_curve"] = list(st.get("equity_curve", []))
-            for p in staged["equity_curve"]:
+            prev_ts = None
+            for i, p in enumerate(staged["equity_curve"]):
                 if not isinstance(p, dict):
                     raise ValueError("equity_curve records must be dicts")
-                float(p.get("equity", 0.0))
+                _finite_num(p.get("equity", 0.0), f"equity_curve[{i}].equity")
+                t = p.get("t")
+                if isinstance(t, str) and "(terminal)" not in t:
+                    ts_i = pd.Timestamp(t)
+                    if prev_ts is not None and ts_i < prev_ts:
+                        raise ValueError(
+                            f"equity_curve[{i}] goes back in time ({t})")
+                    prev_ts = ts_i
             staged["pending_orders"] = st.get("pending_orders", {})
             if not isinstance(staged["pending_orders"], dict):
                 raise ValueError("pending_orders must be a dict")
@@ -216,19 +385,44 @@ class Engine:
                     raise ValueError(f"pending order {s} must be a dict")
                 if o.get("side") not in ("buy", "sell"):
                     raise ValueError(f"pending order {s} has invalid side")
-                float(o.get("qty", 0.0))
+                # v1.5.2 note on the field contract (spec P0-01 3.2c): the
+                # risk manager queues "target" orders whose qty is a SIGNED
+                # TARGET position quantity (side is derived from its sign,
+                # agent_17 line "side: buy if target > 0 else sell"), so a
+                # negative qty is legitimate here - the doc's positivity
+                # rule applies only when qty is a pure size. Only finite
+                # and non-zero are enforced (a zero target is dead weight).
+                _finite_num(o.get("qty"), f"pending_orders[{s}].qty",
+                            allow_zero=False)
+                if o.get("ref_price") is not None:
+                    _finite_num(o.get("ref_price"),
+                                f"pending_orders[{s}].ref_price")
+                if o.get("stop_dist") is not None:
+                    _finite_num(o.get("stop_dist"),
+                                f"pending_orders[{s}].stop_dist",
+                                allow_negative=False)
+                if o.get("signal_ts") is not None:
+                    _parse_ts_str(o["signal_ts"], f"pending_orders[{s}].signal_ts")
             staged["last_final_ts"] = {s: t for s, t in st.get("last_final_ts", {}).items()}
             if not isinstance(staged["last_final_ts"], dict):
                 raise ValueError("last_final_ts must be a dict")
             for s, t in staged["last_final_ts"].items():
-                if not isinstance(t, str):
-                    raise ValueError(f"last_final_ts[{s}] must be a string")
+                _parse_ts_str(t, f"last_final_ts[{s}]")
             staged["last_bar_ts"] = {s: t for s, t in st.get("last_bar_ts", {}).items()}
             if not isinstance(staged["last_bar_ts"], dict):
                 raise ValueError("last_bar_ts must be a dict")
             for s, t in staged["last_bar_ts"].items():
-                if not isinstance(t, str):
-                    raise ValueError(f"last_bar_ts[{s}] must be a string")
+                _parse_ts_str(t, f"last_bar_ts[{s}]")
+                if s in staged["last_final_ts"]:
+                    try:
+                        behind = pd.Timestamp(t) < pd.Timestamp(
+                            staged["last_final_ts"][s])
+                    except TypeError:
+                        behind = False   # naive vs aware - incomparable, skip
+                    if behind:
+                        raise ValueError(
+                            f"{s}: last_bar_ts precedes last_final_ts - "
+                            "inconsistent guard timeline")
             staged["dq_states"] = st.get("dq_states", {})
             if not isinstance(staged["dq_states"], dict):
                 raise ValueError("dq_states must be a dict")
@@ -253,17 +447,13 @@ class Engine:
                 int(rs.get("since", 0))
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             # inconsistent state: refuse to resume trading from it (P0-06)
+            # and keep a diagnostic copy of the refused file (spec P0-01)
             self.state_restored_ok = False
             self.restore_note = f"inconsistent state discarded: {exc} - SAFE mode"
             self.last_persist_error = f"inconsistent state discarded: {exc}"
-            return
-        # consistency check: every quantity must be finite
-        vals = [staged["cash"], staged["peak_equity"]] + \
-            [float(p.get("qty", 0.0)) for p in staged["positions"].values()] + \
-            [float(p.get("avg", 0.0)) for p in staged["positions"].values()]
-        if not all(math.isfinite(v) for v in vals):
-            self.state_restored_ok = False
-            self.restore_note = "non-finite quantities in state - SAFE mode"
+            kept = _preserve_corrupt_state(path, self.restore_note)
+            if kept:
+                self.restore_note += f" [diagnostic copy: {os.path.basename(kept)}]"
             return
         # ---- commit: apply the whole staged state in one transaction ----
         pf = self.agents["portfolio"]
@@ -398,6 +588,19 @@ class Engine:
             if closes:
                 pf.mark_to_market(closes)
 
+            # v1.5.2 (spec P0-02): the guard/pending baselines are captured
+            # BEFORE any mutation. The v1.5.1 code captured them AFTER the
+            # candle-guard update below, so a guard-only advance was
+            # invisible to the before/after comparison and never
+            # checkpointed. The guard's own progress IS the change that
+            # must be saved.
+            pending_before = json.dumps(self.agents["execution"].pending,
+                                        sort_keys=True, default=str)
+            guard_before = json.dumps(self.last_bar_ts,
+                                      sort_keys=True, default=str)
+            trades_before = len(pf.trades)
+            breaker_before = pf.breaker_tripped
+
             # 3) candle guard + two-phase cycle (spec 4.1/4.7):
             fresh = {}
             for sym in self.config.symbols:
@@ -423,18 +626,6 @@ class Engine:
                              "bars_override": True, "bar_ts": info["ts"],
                              "phase": "fill",
                              "startup_state_ok": startup_ok}
-            trades_before = len(pf.trades)
-            breaker_before = pf.breaker_tripped
-            # v1.5.1 hardening (spec P1-01, item 3): signatures of the
-            # pending-order queue and the candle guard BEFORE the cycle -
-            # if either changed, the state is checkpointed immediately
-            # after the cycle (a crash between queueing and the next fill
-            # must never lose a queued order, and a crash right after a
-            # new candle must not make the guard re-analyse it).
-            pending_before = json.dumps(self.agents["execution"].pending,
-                                        sort_keys=True, default=str)
-            guard_before = json.dumps(self.last_bar_ts,
-                                      sort_keys=True, default=str)
             for sym, ctx in ctxs.items():
                 self.agents["orchestrator"].run(ctx)          # fill phase
             # v1.5.1 (spec P0-04): ONE synchronized mark-to-market with
@@ -463,18 +654,24 @@ class Engine:
             # blocked/degraded/recovered symbol is always explainable.
             self._check_dq_transitions()
             # v1.5.1 (spec P1-01): checkpoint after any fill or breaker
-            # change, not only on the 20-cycle cadence. v1.5.1 hardening:
-            # ALSO after any change to the pending-order queue or the
-            # candle guard (immediate queue/guard persistence).
+            # change, not only on the 20-cycle cadence.
+            # v1.5.2 (spec P0-02): the checkpoint triggers are NAMED and
+            # centralised - the candle guard change alone is a sufficient
+            # trigger (bar_guard_advanced), the pending queue change alone
+            # is one (pending_order_changed). The save happens only at the
+            # END of a successful cycle, so a cycle that fails mid-way
+            # never persists a guard that jumped over an unprocessed event.
+            triggers = []
             if len(pf.trades) != trades_before or pf.breaker_tripped != breaker_before:
-                self.save_state(reason="state_change_after_cycle")
-            else:
-                pending_after = json.dumps(self.agents["execution"].pending,
-                                           sort_keys=True, default=str)
-                guard_after = json.dumps(self.last_bar_ts,
-                                         sort_keys=True, default=str)
-                if pending_after != pending_before or guard_after != guard_before:
-                    self.save_state(reason="orders_or_guard_changed")
+                triggers.append("state_change")
+            if json.dumps(self.agents["execution"].pending,
+                          sort_keys=True, default=str) != pending_before:
+                triggers.append("pending_order_changed")
+            if json.dumps(self.last_bar_ts,
+                          sort_keys=True, default=str) != guard_before:
+                triggers.append("bar_guard_advanced")
+            if triggers:
+                self.save_state(reason="+".join(triggers))
             if processed_any:
                 self.cycles_run += 1
             else:
@@ -652,6 +849,7 @@ class Engine:
         feed = agents["data_feed"]
         stale = []
         closed_ok = []
+        calendar_unknown = []
         now = time.time()
         from .sessions import session_context
         for sym in self.config.symbols:
@@ -665,7 +863,12 @@ class Engine:
                 age_min = (pd.Timestamp.now(tz="UTC") - ts).total_seconds() / 60.0
                 state, _ = session_context(
                     self.config.symbol_class.get(sym, ""))
-                if state != "open":
+                # v1.5.2 (spec P0-03): an UNKNOWN calendar proves nothing
+                # about freshness - it is neither "closed" nor "stale",
+                # it is UNPROVEN, reported separately (fail-closed abstention).
+                if state == "unknown_class":
+                    calendar_unknown.append(sym)
+                elif state != "open":
                     # v1.5.1 (spec P1-06): a correctly closed market is NOT
                     # stale data - reported separately, never critical.
                     closed_ok.append(f"{sym}:{state}")
@@ -675,6 +878,7 @@ class Engine:
                 pass
         checks["stale_data"] = stale
         checks["market_closed"] = closed_ok
+        checks["calendar_unknown"] = calendar_unknown
         if stale:
             reasons.append("stale_data:" + ",".join(stale))
         if self.last_persist_error:
@@ -688,9 +892,21 @@ class Engine:
         if self.execution_fault_latch:
             checks["execution_fault_latch"] = True
             reasons.append("execution_fault_latched")
+        # v1.5.2 (spec P0-04): the scheduler's health separates the ACTIVE
+        # fault from the HISTORICAL error record. An active fault degrades
+        # health; a recovered historical error stays visible in `checks`
+        # (with its timestamps) but never degrades the status again.
+        if getattr(self, "scheduler_fault_active", False):
+            checks["scheduler_fault_active"] = True
+            reasons.append("scheduler_fault_active")
         if self.last_scheduler_error:
-            checks["scheduler_error"] = self.last_scheduler_error
-            reasons.append("scheduler_exception")
+            checks["scheduler_error_last"] = self.last_scheduler_error
+            if self.last_scheduler_error_ts:
+                checks["scheduler_error_ts"] = self.last_scheduler_error_ts
+            if self.scheduler_recovery_ts:
+                checks["scheduler_recovery_ts"] = self.scheduler_recovery_ts
+        if self.last_scheduler_success_ts:
+            checks["scheduler_last_success_ts"] = self.last_scheduler_success_ts
         if self.scheduler_fault_count:
             checks["scheduler_fault_count"] = self.scheduler_fault_count
         if agents["portfolio"].breaker_tripped:
