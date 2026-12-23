@@ -22,6 +22,11 @@ the terminal liquidation point; the candle guard runs the two-phase cycle
 (fill + decide per symbol); and the ablation baseline_trend_only stage is
 a REAL trading policy (spec 4.8).
 
+v1.5.1 updates (spec P0-02/P0-03): legacy sizing/cap signals now carry
+their families_agreeing evidence (fail-closed quorum, P0-03/T36); the
+de-risk test asserts the NEW staged-decision contract - a reverse under
+an active entry gate is CLAMPED to flat (P0-02/T32).
+
 Run (from repo root):  python -m pytest backend/tests/test_engine_suite.py -v
 """
 import os
@@ -440,10 +445,13 @@ def test_gross_exposure_cap_blocks_new_orders():
     pf.last_price["D"] = 1.0
     pf.peak_equity = pf.equity_value()    # no drawdown in this scenario
     rm = RiskManagerAgent(bus, config)
+    # v1.5.1 (spec P0-03/T36): the signal must carry its quorum evidence -
+    # a missing families_agreeing is fail-closed and blocks before the cap.
     ctx = {"agents": {"portfolio": pf}, "symbol": "D",
            "bars": bars_frame([1.0]),
            "features": {"vol20": 0.01},
-           "signal": {"direction": "long", "confidence": 0.9}}
+           "signal": {"direction": "long", "confidence": 0.9,
+                      "families_agreeing": 2}}
     out = rm.process(ctx)
     assert out["order"] is None
     assert "gross exposure cap" in out["reason"]
@@ -453,7 +461,9 @@ def test_exposure_cap_allows_risk_reducing_orders():
     """v1.3: over the cap, a REDUCING order must still pass. The old
     room <= threshold -> None logic refused ANY order once gross exceeded
     the cap - including the de-risking order that was most needed - so
-    losses stayed locked in at the worst moment."""
+    losses stayed locked in at the worst moment.
+    v1.5.1 (spec P0-02/T32): a reverse under an active entry gate is
+    CLAMPED to flat - the long closes fully, no opposite short opens."""
     bus, config = make_bus_config()
     pf = PortfolioAgent(bus, config)
     pf.cash = 0.0
@@ -468,11 +478,14 @@ def test_exposure_cap_allows_risk_reducing_orders():
     ctx = {"agents": {"portfolio": pf}, "symbol": "X",
            "bars": bars_frame([1.0]),
            "features": {"vol20": 0.01},
-           "signal": {"direction": "short", "confidence": 0.9}}
+           "signal": {"direction": "short", "confidence": 0.9,
+                      "families_agreeing": 1}}   # quorum fails -> gate active
     out = rm.process(ctx)
     assert out["order"] is not None           # de-risking always allowed
-    assert out["order"]["qty"] < 300.0        # target shrinks the long
-    assert "risk-reducing" in out["reason"]
+    assert out["action"] == "CLOSE"
+    assert out["order"]["qty"] == 300.0       # the whole long closes
+    assert out["order"]["side"] == "sell"
+    assert out["allow_reverse"] is False
 
 
 def test_sizing_respects_per_trade_risk():
@@ -484,7 +497,8 @@ def test_sizing_respects_per_trade_risk():
     ctx = {"agents": {"portfolio": pf}, "symbol": "X",
            "bars": bars_frame([100.0]),
            "features": {"vol20": vol},
-           "signal": {"direction": "long", "confidence": 1.0}}
+           "signal": {"direction": "long", "confidence": 1.0,
+                      "families_agreeing": 2}}   # v1.5.1: fail-closed quorum
     out = rm.process(ctx)
     qty = out["order"]["qty"]
     notional = qty * 100.0
