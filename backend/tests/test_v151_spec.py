@@ -505,18 +505,26 @@ def test_T47_scheduler_exception_recorded_loop_survives():
     except RuntimeError:
         raised = True
     assert raised, "the raw exception reaches the supervisor"
-    # supervisor bookkeeping (run.py): record + count, loop continues
+    # supervisor bookkeeping (run.py): record + count + ACTIVE fault
+    # (v1.5.2 spec P0-04: the ACTIVE flag is what degrades health; the
+    # historical record alone must not)
     engine.last_scheduler_error = \
         f"cycle={engine.cycle} RuntimeError: injected scheduler failure"
+    engine.last_scheduler_error_ts = "2026-12-23T00:00:00+00:00"
     engine.scheduler_fault_count = 1
-    assert "scheduler_exception" in engine.health_status()["reason_codes"]
+    engine.scheduler_fault_active = True
+    assert "scheduler_fault_active" in engine.health_status()["reason_codes"]
     assert engine.health_status()["status"] == "degraded"
-    # a clean tick resets the count (the loop survives)
+    # a clean tick resets the count AND the active fault (the loop
+    # survives) - the historical error stays in the checks, not reasons
     engine.agents["scheduler"].run = lambda ctx=None: {"ok": True}
     engine.step()
     engine.scheduler_fault_count = 0
-    engine.last_scheduler_error = None
-    assert "scheduler_exception" not in engine.health_status()["reason_codes"]
+    engine.scheduler_fault_active = False
+    h = engine.health_status()
+    assert "scheduler_fault_active" not in h["reason_codes"]
+    assert h["checks"].get("scheduler_error_last"), \
+        "the historical error record stays visible after recovery"
 
 
 def test_T48_repeated_scheduler_exceptions_block_entries():
@@ -726,9 +734,10 @@ def test_T54b_engine_health_separates_market_closed_from_stale():
     stale_data - a closed market never raises the derived status."""
     engine = build_engine(make_config())
     import pandas as pd
-    # a Friday-evening timestamp (outside the equity session) for AAPL
+    # a Friday-evening timestamp (after the equity close - 22:00 UTC =
+    # 17:00 America/New_York, DST-correct per v1.5.2 spec P0-03) for AAPL
     engine.agents["data_feed"].last_final_ts["AAPL"] = \
-        pd.Timestamp("2026-12-18 20:00", tz="UTC")
+        pd.Timestamp("2026-12-18 22:00", tz="UTC")
     h = engine.health_status()
     assert not any(r.startswith("stale_data:AAPL") for r in h["reason_codes"])
     assert any(c.startswith("AAPL:closed") for c in h["checks"].get("market_closed", []))
