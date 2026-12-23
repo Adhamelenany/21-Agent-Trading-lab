@@ -367,7 +367,12 @@ def test_T72_failed_cycle_never_persists_a_jumped_guard():
     # the crash must not be persisted as a guard advance
     assert _saved_state(e)["last_bar_ts"] == on_disk_before, \
         "a failed cycle must never save a guard that skipped the event"
-    assert old_guard != e.last_bar_ts, "in memory the guard had advanced"
+    # v1.5.2 (spec P0-08): the transaction contract upgraded this rule -
+    # the rollback restores the IN-MEMORY guard too (the old engine left
+    # it advanced, silently skipping the event on the next in-process
+    # cycle). After the abort the guard equals the pre-cycle guard.
+    assert old_guard == e.last_bar_ts, \
+        "an aborted cycle rolls the candle guard back (transaction)"
 
 
 def test_T73_restart_does_not_reanalyse_the_saved_candle():
