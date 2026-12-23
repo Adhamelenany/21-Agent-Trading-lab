@@ -355,48 +355,80 @@ def test_T48b_repeated_exceptions_latch_through_the_real_loop():
 # ------------------------------------------------- item 5: session calendar
 
 def test_T54d_real_session_close_times():
-    """hardening item 5: REAL close/open times per session template.
-    Boundary convention (documented in sessions.py - errs toward open):
-    the CLOSE minute itself is still 'open' (the final bar forms there);
-    one minute later the market is closed."""
-    # US cash session: open until 20:00 UTC (inclusive), closed after
-    fri = lambda h, m: pd.Timestamp("2026-01-02 %02d:%02d" % (h, m),
+    """v1.5.2 (spec P0-03): REAL session times in the MARKET's timezone.
+    The equity session is 09:30-16:00 America/New_York, converted to UTC
+    with the DST rule of the date - 21:00 UTC in winter (EST), 20:00 UTC
+    in summer (EDT). The old fixed 13:30-20:00 UTC window was wrong half
+    the year. Boundary convention (errs toward "open"): the CLOSE minute
+    itself is still 'open' (the final bar forms there); one minute later
+    the market is closed."""
+    # ---- winter (EST = UTC-5): open 14:30 UTC, close 21:00 UTC
+    win = lambda h, m: pd.Timestamp("2026-01-02 %02d:%02d" % (h, m),
                                     tz="UTC").to_pydatetime()
-    assert session_context("equity", fri(13, 29))[0] == "closed_overnight"
-    assert session_context("equity", fri(13, 30))[0] == "open"
-    assert session_context("equity", fri(19, 59))[0] == "open"
-    assert session_context("equity", fri(20, 0))[0] == "open"   # final bar
-    assert session_context("equity", fri(20, 1))[0] == "closed_overnight"
-    # weekend is always closed for equities
+    assert session_context("equity", win(14, 29))[0] == "closed_overnight"
+    assert session_context("equity", win(14, 30))[0] == "open"
+    assert session_context("equity", win(20, 59))[0] == "open"
+    assert session_context("equity", win(21, 0))[0] == "open"   # final bar
+    assert session_context("equity", win(21, 1))[0] == "closed_overnight"
+    # ---- summer (EDT = UTC-4): close 20:00 UTC - DST changes the answer
+    sum_f = pd.Timestamp("2026-07-10 20:00", tz="UTC").to_pydatetime()
+    assert session_context("equity", sum_f)[0] == "open"
+    sum_after = pd.Timestamp("2026-07-10 20:01", tz="UTC").to_pydatetime()
+    assert session_context("equity", sum_after)[0] == "closed_overnight"
+    # ---- weekends are always closed for equities
     sat = pd.Timestamp("2026-01-03 14:00", tz="UTC").to_pydatetime()
     assert session_context("equity", sat)[0] == "closed_weekend"
+    # ---- a market holiday is its OWN state (no longer a fake weekend)
+    hol = pd.Timestamp("2026-07-03 15:00", tz="UTC").to_pydatetime()  # July 3 2026
+    assert session_context("equity", hol)[0] == "closed_holiday"
+    # ---- early-close day: session ends 13:00 New York = 18:00 UTC (winter)
+    early = pd.Timestamp("2025-11-28 17:59", tz="UTC").to_pydatetime()
+    assert session_context("equity", early)[0] == "open"
+    early_end = pd.Timestamp("2025-11-28 18:00", tz="UTC").to_pydatetime()
+    assert session_context("equity", early_end)[0] == "open"      # final bar
+    early_after = pd.Timestamp("2025-11-28 18:01", tz="UTC").to_pydatetime()
+    assert session_context("equity", early_after)[0] == "closed_overnight"
     # fx 24/5: closes Friday 22:00 UTC, reopens Sunday 22:00 UTC
-    assert session_context("fx", fri(21, 59))[0] == "open"
-    assert session_context("fx", fri(22, 0))[0] == "closed_weekend"
-    assert session_context("fx", fri(23, 30))[0] == "closed_weekend"
+    assert session_context("fx", win(21, 59))[0] == "open"
+    assert session_context("fx", win(22, 0))[0] == "closed_weekend"
+    assert session_context("fx", win(23, 30))[0] == "closed_weekend"
     sun_before = pd.Timestamp("2026-01-04 21:59", tz="UTC").to_pydatetime()
     sun_after = pd.Timestamp("2026-01-04 22:01", tz="UTC").to_pydatetime()
     assert session_context("fx", sun_before)[0] == "closed_weekend"
     assert session_context("fx", sun_after)[0] == "open"
     # crypto never closes; unknown classes are explicit
     assert session_context("crypto", sat)[0] == "open"
-    assert session_context("commodity", fri(12, 0))[0] == "unknown_class"
+    assert session_context("commodity", win(12, 0))[0] == "unknown_class"
 
 
 def test_T54e_last_expected_session_close():
-    """hardening item 5: the expected-close reference used to judge a
-    closed market's last bar."""
+    """v1.5.2 (spec P0-03): the expected-close reference walks the REAL
+    calendar of the class - weekend AND holiday days are skipped, and the
+    session close converts from New York time with the DST rule of the
+    date (21:00 UTC winter, 20:00 UTC summer)."""
+    # Friday evening (winter) -> that Friday's 16:00 EST = 21:00 UTC close
     fri_2300 = pd.Timestamp("2026-01-02 23:00", tz="UTC").to_pydatetime()
     exp = last_expected_session_close("equity", fri_2300)
-    assert (exp.hour, exp.minute) == (20, 0) and exp.weekday() == 4
-    # Thursday 05:00 -> the previous weekday's close (Wednesday 20:00)
+    assert (exp.hour, exp.minute) == (21, 0) and exp.weekday() == 4
+    # New Year's Day 2026 is a HOLIDAY: Thursday 05:00 UTC walks back over
+    # the holiday to Wednesday 2025-12-31 21:00 UTC
     thu_0500 = pd.Timestamp("2026-01-01 05:00", tz="UTC").to_pydatetime()
     exp2 = last_expected_session_close("equity", thu_0500)
-    assert exp2.weekday() == 2 and (exp2.hour, exp2.minute) == (20, 0)
-    # fx on a Saturday -> Friday's 22:00 close
+    assert exp2.weekday() == 2 and (exp2.hour, exp2.minute) == (21, 0)
+    assert exp2.day == 31 and exp2.month == 12, "the holiday was skipped"
+    # summer (DST): the same wall-clock close converts to 20:00 UTC
+    thu_summer = pd.Timestamp("2026-07-16 05:00", tz="UTC").to_pydatetime()
+    exp3 = last_expected_session_close("equity", thu_summer)
+    assert exp3.weekday() == 2 and (exp3.hour, exp3.minute) == (20, 0)
+    # fx on a Saturday -> Friday's 22:00 UTC close
     sat = pd.Timestamp("2026-01-03 12:00", tz="UTC").to_pydatetime()
-    exp3 = last_expected_session_close("fx", sat)
-    assert exp3.weekday() == 4 and (exp3.hour, exp3.minute) == (22, 0)
+    exp4 = last_expected_session_close("fx", sat)
+    assert exp4.weekday() == 4 and (exp4.hour, exp4.minute) == (22, 0)
+    # a Friday HOLIDAY (2026-07-03) -> the close is Thursday's, DST-correct
+    hol_fri = pd.Timestamp("2026-07-03 19:00", tz="UTC").to_pydatetime()
+    exp5 = last_expected_session_close("equity", hol_fri)
+    assert exp5.weekday() == 3 and (exp5.hour, exp5.minute) == (20, 0)
+    assert exp5.day == 2, "the holiday Friday was skipped"
 
 
 # ------------------------------------------------- item 6: fill_id
