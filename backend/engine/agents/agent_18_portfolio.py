@@ -132,7 +132,12 @@ class PortfolioAgent(BaseAgent):
         # details (8.2), but every record is traceable back to its event.
         provenance = {k: fill.get(k) for k in
                       ("event_id", "order_id", "signal_ts", "fill_bar_ts",
-                       "fill_kind", "fill_evidence")}
+                       "fill_kind", "fill_evidence", "side",
+                       # FIC-09 11.2: the price-model inputs travel into
+                       # the ledger so the smoke run recomputes the fill
+                       # price and the commission from INDEPENDENT inputs.
+                       "ref_price", "slippage_bps", "commission_bps",
+                       "cost_multiplier")}
         cur = pos["qty"]
         fill_ts = fill.get("time")
         fill_cycle = fill.get("cycle")
