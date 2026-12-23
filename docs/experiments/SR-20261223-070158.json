@@ -1,0 +1,181 @@
+{
+  "run_id": "SR-20261223-070158",
+  "classification": "Smoke/Operational Test - NOT a backtest proof of edge, NOT paper-trading evidence (spec 9.3/14.4)",
+  "identity": {
+    "started_utc": "2026-12-23T07:01:58.337695+00:00",
+    "finished_utc": "2026-12-23T07:01:59.764088+00:00",
+    "duration_sec": 1.4,
+    "commit": "31bac87faf2359e0ce513df00703308d08354d8b",
+    "branch": "main",
+    "work_tree_before_test": {
+      "state": "dirty",
+      "staged": 0,
+      "modified": 0,
+      "deleted": 0,
+      "untracked": 2,
+      "total": 2,
+      "captured_as": "work_tree_before_test"
+    },
+    "python": "3.12.16",
+    "pandas": "3.1.2",
+    "numpy": "2.5.5",
+    "semantics_version": "v1.5.2-event-clock-fill-provenance-calendar-gates-transactional-cycle",
+    "config_fingerprint": "ec692cb8e03ed6f9fe5fadf959dd5163da1fe3299dc42eb8a9eadefd4c40e642",
+    "deterministic_mode": true,
+    "mode": "simulator (offline; per-symbol crc32 seed; FIXED UTC anchor 2026-01-01T00:00:00Z for BOTH the market timeline and the DQ freshness clock - fully deterministic, two runs are byte-identical)"
+  },
+  "settings": {
+    "cycles": 30,
+    "symbols": [
+      "BTC/USD",
+      "AAPL",
+      "EUR/USD"
+    ],
+    "symbol_class": {
+      "BTC/USD": "crypto",
+      "AAPL": "equity",
+      "EUR/USD": "fx"
+    },
+    "bar_minutes": 1,
+    "initial_capital": 100000,
+    "class_costs": {
+      "crypto": {
+        "commission_bps": 10.0,
+        "slippage_bps": 4.0
+      },
+      "equity": {
+        "commission_bps": 1.0,
+        "slippage_bps": 2.0
+      },
+      "fx": {
+        "commission_bps": 0.0,
+        "slippage_bps": 0.5
+      }
+    },
+    "risk_limits": {
+      "max_position_pct": 0.25,
+      "risk_per_trade": 0.01,
+      "gross_exposure_cap": 0.75,
+      "max_drawdown_pct": 0.1,
+      "min_families_agree": 2
+    },
+    "fill_model": "next-NEW-candle open + slippage; conservative same-bar stop (stop level / gap-through open); future-signal fills refused (v1.5.2)",
+    "slippage_note": "slippage is embedded in fill prices (fill = price +/- slippage_bps); it is not separately accounted in the ledger"
+  },
+  "input_fingerprints": {
+    "BTC/USD": {
+      "bars": 401,
+      "first_ts": "2025-12-31 17:19:00+00:00",
+      "last_ts": "2025-12-31 23:59:00+00:00",
+      "sha256": "6241c66bea8c80e1a61550992f0e9d65b5775c791b1b4bdc25bd7f293854657f"
+    },
+    "AAPL": {
+      "bars": 401,
+      "first_ts": "2025-12-31 17:19:00+00:00",
+      "last_ts": "2025-12-31 23:59:00+00:00",
+      "sha256": "8979cd4a2d3d7d6fb1e85f4274f5aa7749e2da7564844697e1f3ea7dec58dbf2"
+    },
+    "EUR/USD": {
+      "bars": 401,
+      "first_ts": "2025-12-31 17:19:00+00:00",
+      "last_ts": "2025-12-31 23:59:00+00:00",
+      "sha256": "a13ebec1f44fa2667b55efcd693c5529419183ac20852bbff208326588754b0c"
+    }
+  },
+  "results": {
+    "fill_events": 5,
+    "ledger_records": 5,
+    "distinct_trades": 1,
+    "closed_trades": 1,
+    "open_trades": 0,
+    "gross_realized_pnl": 37.81,
+    "fees_total": 17.17,
+    "net_result": 20.64,
+    "equity_final": 100020.64,
+    "equity_from_peak_pct": -0.03,
+    "peak_equity": 100046.52,
+    "dq_non_ok_symbols": {
+      "AAPL": "blocked"
+    },
+    "scheduler_errors": 0,
+    "positions_open": {}
+  },
+  "invariants": [
+    {
+      "invariant": "fill_seq == max ledger fill id == distinct fill events",
+      "ok": true,
+      "detail": "fill_seq=5, max_id=5, events=5"
+    },
+    {
+      "invariant": "fill_id never reused across symbols/events",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "invariant": "flip-leg records of one fill_id share one timestamp",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "invariant": "exactly one open record per trade id",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "invariant": "no close record without a prior open of the same trade id",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "invariant": "every ledger record carries the full provenance chain (next_open: signal+order; stop: event+kind+evidence)",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "invariant": "next_open fills occur strictly after their signal bar",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "invariant": "every fill declares a legitimate fill_kind",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "invariant": "per-symbol committed events are chronologically monotonic",
+      "ok": true,
+      "detail": "{}"
+    },
+    {
+      "invariant": "ledger commissions reconcile to the fill events (recomputed)",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "invariant": "fill price evidence declares the OHLC model (slippage embedded, not separately ledgered)",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "invariant": "cash + positions == equity (at last marks)",
+      "ok": true,
+      "detail": "cash=100020.64342953886, pos=0, eq=100020.64342953886"
+    },
+    {
+      "invariant": "equity == initial + realized - fees + unrealized (recomputed)",
+      "ok": true,
+      "detail": "expected=100020.6434, actual=100020.6434, gross=37.81, fees=17.17, unreal=0"
+    },
+    {
+      "invariant": "reported DQ incidents match the engine's actual DQ states",
+      "ok": true,
+      "detail": "reported={'AAPL': 'blocked'}, actual={'AAPL': 'blocked'}"
+    },
+    {
+      "invariant": "every next_open fill traces to a committed market event",
+      "ok": true,
+      "detail": "uncommitted fills: []"
+    }
+  ],
+  "invariants_all_ok": true
+}
