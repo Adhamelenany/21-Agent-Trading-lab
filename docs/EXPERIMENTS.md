@@ -130,3 +130,21 @@ audited against main@c43dc8d. 19 fixes, all P0 items closed:
 | H8 | untracked غير مرئي لعداء الاختبارات؛ مقارنة صامتة عبر الدلالات | T152/T161 | report_lib بتصنيف كامل + assert_same_semantics | مغلقة |
 
 **النتيجة:** 269 مجمعاً / 269 ناجحاً في بيئة نظيفة؛ مراجعة عكسية 8/8 طفرات مكتشفة؛ Smoke Run حتمي (300 دورة × مرتين) متطابق.
+
+## E19 — الإغلاق النهائي للنزاهة v1.5.2 (FIC-01..FIC-14) | Final Integrity Closure
+
+**التاريخ:** 2026-12-23 | **المصدر المختبر:** main@c1faf51c0ed50772896e0fe48776989b5d908a41 | **التصنيف:** سلامة هندسية — لا تغيير عتبات/استراتيجية/وكلاء.
+
+أربعة عشر بنود عيوب (FIC-01..FIC-14) من مراجعة main@114e0066، كل واحد: فحص فعلي → تصنيف → إصلاح → اختبارات نجاح وفشل مزروع:
+
+| البند | الخلل | الإغلاق |
+|---|---|---|
+| FIC-01/02 | لا watermark؛ هوية بـ timeframe افتراضي صامت | watermark رتيب لكل (رمز،إطار) + هوية `evt:v2|SYM|TF|TS` إلزامية مع ترحيل صريح |
+| FIC-03 | استثناء التقويم → verified قديم/not_applicable مسموح | reset-to-unknown + fail-closed حتى Risk حسب execution_mode |
+| FIC-04/05 | snapshot ناقص؛ rollback بعد الحفظ | جرد كامل (frames/_last_eq_key/order_seq/aggregator/Bus بالمحتوى) + حد Commit معلن |
+| FIC-06/12 | float/int مباشرة؛ ترحيل ضمني | محقق مشترك + schema 5 + ترحيل journaled للمعرفات والwatermarks |
+| FIC-07/08/09 | فرز يخفي الرجوع؛ بصمة تقريبية؛ فحوص نصية | ترتيب الوصول + بصمة exact IEEE-754 + إعادة حساب slippage/fees من مدخلات الدفتر |
+| FIC-10/11 | SHA غير قابل للتحقق | تقرير جديد على c1faf51 + ثنائي 300 دورة بشجرة نظيفة متطابق |
+| FIC-13/14 | خلط المحاولة بالمعتمد | telemetry_kind=attempt + حقول health مستقلة |
+
+**الأدلة:** 334/334 في venv نظيف (`docs/test-report-v1.5.2-closure.md`، raw log في `docs/evidence/` بـ sha256)؛ ثنائي smoke 300×2 متطابق (`SR-20261223-131737` + `SR-20261223-131757`، شجرة نظيفة قبل كليهما، كل الـ invariants PASS)؛ G01–G16 كلها PASS — التفاصيل في `docs/v1.5.2-integrity-closure-report.md`. القرار: **CLOSED**. SEMANTICS_VERSION ارتقى (ترحيل 4→5 صريح journaled) — لا مقارنة صامتة عبر الحد.

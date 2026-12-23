@@ -15,7 +15,7 @@
 | Python | 3.12.16 |
 | platform | Linux/x86_64 |
 | pytest | 9.2.0 |
-| pandas / numpy | 2.2.3 / 2.1.3 |
+| pandas / numpy | 3.1.2 / 2.5.5 |
 | fastapi | 0.168.4 |
 | requirements.txt sha256 | fb25dc62c8ef5f9794d144ceb241f5f9dbcc3d4d7482e9bdf52cec39bc94f5eb |
 | Collected | 334 |
