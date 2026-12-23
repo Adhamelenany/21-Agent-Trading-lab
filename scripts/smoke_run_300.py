@@ -21,8 +21,10 @@ Usage:  python3 scripts/smoke_run_300.py [cycles]
 """
 import hashlib
 import json
+import math
 import os
 import re
+import struct
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -49,29 +51,51 @@ DETERMINISTIC = os.environ.get("SMOKE_DETERMINISTIC", "1") == "1"
 
 
 def _sha(obj) -> str:
-    """v1.5.2 (spec 5.2): CANONICAL SHA-256 of a DataFrame - full 64 hex,
-    no repr(). The canonical form covers column names AND order, each
-    column's dtype, all OHLCV values rounded to 10 decimals, and every
-    timestamp as a normalized UTC ISO-8601 string - so the same frames
-    hash identically across processes (T140) and ANY change in one value,
-    one timestamp or one column position changes the hash."""
+    """FIC-08 (spec 10.2, option A): EXACT canonical SHA-256 of a
+    DataFrame - full 64 hex, no rounding. Every float is hashed as its
+    exact IEEE-754 big-endian bytes (fixed endianness), NaN/+Inf/-Inf
+    are TYPED SENTINELS (never numeric stand-ins that could collide with
+    a real value), and the canonical form covers column names AND order,
+    each column's dtype, and every timestamp as a normalized UTC
+    ISO-8601 string - the same frames hash identically across processes
+    (T140) and ANY change in one bit, one timestamp or one column
+    position changes the hash. This is an exact-data hash, not a
+    rounded approximation."""
     df = obj
-    parts = ["cols=" + "|".join(map(str, df.columns)),
-             "dtypes=" + "|".join(str(t) for t in df.dtypes)]
+    parts = ["cols=" + "\x1f".join(map(str, df.columns)),
+             "dtypes=" + "\x1f".join(str(t) for t in df.dtypes)]
     idx = pd.Index(df.index)
     parts.append("index_len=" + str(len(idx)))
     if isinstance(idx, pd.DatetimeIndex):
         iso = (pd.DatetimeIndex(idx).tz_localize("UTC") if idx.tz is None
                else idx.tz_convert("UTC")).strftime("%Y-%m-%dT%H:%M:%S%z")
-        parts.append("index=" + "|".join(iso))
+        parts.append("index=" + "\x1f".join(iso))
     else:
-        parts.append("index=" + "|".join(map(str, idx)))
+        parts.append("index=" + "\x1f".join(map(str, idx)))
     for col in df.columns:
         vals = np.asarray(df[col], dtype=float)
-        vals = np.nan_to_num(np.round(vals, 10), nan=9e99, posinf=9e98,
-                             neginf=-9e98)
-        parts.append(str(col) + "=" + "|".join(f"{v:.10f}" for v in vals))
+        toks = []
+        for v in vals:
+            if math.isnan(v):
+                toks.append("~nan")
+            elif math.isinf(v):
+                toks.append("~inf" if v > 0 else "~ninf")
+            else:
+                # exact IEEE-754 bytes, fixed big-endian - no rounding
+                toks.append(struct.pack(">d", float(v)).hex())
+        parts.append(str(col) + "=" + "\x1f".join(toks))
     return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+
+
+def _config_fingerprint(cfg) -> str:
+    """FIC-08 (spec 10.3): recursive canonical JSON - dicts sorted BY KEY
+    at every depth, floats as exact repr, bools/numbers typed. The old
+    one-level str(v) collided (1 vs "1") and was nested-dict insertion-
+    order dependent."""
+    from engine.validation import _canonical_json
+    return hashlib.sha256(json.dumps(
+        _canonical_json(vars(cfg)), sort_keys=True,
+        separators=(",", ":")).encode()).hexdigest()
 
 
 def _git(*args):
@@ -161,12 +185,31 @@ def collect_results(engine):
     dq_incidents = {s: st.severity for s, st
                     in engine.agents["data_quality"].states.items()
                     if st.severity != "ok"}
+    # FIC-09 11.5: distinct_trades is the number of DISTINCT trade ids in
+    # the lifecycle ledger; open = distinct - closed (never
+    # trade_ids | open_ids, which double-counts). The open POSITION count
+    # from the portfolio state is reported beside it as a cross-check.
+    open_trades = len(trade_ids - closed_ids)
+    open_positions = sum(1 for p in pf.positions.values()
+                         if abs(float(p.get("qty") or 0.0)) > 1e-12)
+    txn = {
+        "status": engine.cycle_transaction_status,
+        "attempts_total": engine.cycle_attempts_total,
+        "aborts_total": engine.cycle_aborts_total,
+        "post_commit_errors_total": engine.post_commit_errors_total,
+        # NOTE (FIC-13 13.1.6): the wall-clock-volatile fields
+        # (last_transaction_id, last_commit_ts, last_durable_commit_ts)
+        # are deliberately NOT part of the comparable results - two
+        # identical runs never share run ids or wall-clock stamps, and
+        # the spec does not require them to.
+    }
     return {
         "fill_events": len(fill_ids),
         "ledger_records": len(trades),
-        "distinct_trades": len(trade_ids | open_ids),
+        "distinct_trades": len(trade_ids),
         "closed_trades": len(closed_ids),
-        "open_trades": len(open_ids - closed_ids),
+        "open_trades": open_trades,
+        "open_positions": open_positions,
         "gross_realized_pnl": gross,
         "fees_total": fees,
         "net_result": round(equity - float(engine.config.initial_capital), 2),
@@ -174,7 +217,15 @@ def collect_results(engine):
         "equity_from_peak_pct": dd,
         "peak_equity": round(float(pf.peak_equity), 2),
         "dq_non_ok_symbols": dq_incidents,
-        "scheduler_errors": engine.scheduler_fault_count,
+        # FIC-09 11.5 + FIC-14: the HISTORICAL fault counter is named for
+        # what it is (a CONSECUTIVE-exception counter that resets on
+        # success); the active fault state travels beside it.
+        "scheduler_fault_count_consecutive": engine.scheduler_fault_count,
+        "scheduler_fault_active": engine.scheduler_fault_active,
+        # FIC-01 3.3.8 + FIC-05: the event classification and transaction
+        # facts the run must disclose.
+        "event_counters": dict(engine.event_counters),
+        "cycle_transaction": txn,
         "positions_open": {s: p["qty"] for s, p in pf.positions.items()
                            if abs(p.get("qty", 0.0)) > 1e-12},
     }
@@ -274,57 +325,86 @@ def check_invariants(engine, res):
         json.dumps(bad_causal[:3], default=str))
     add("every fill declares a legitimate fill_kind", not bad_kind,
         json.dumps(bad_kind[:3], default=str))
-    # 6 (5.4-8): per-symbol event chronology - each symbol's committed
-    # events never go back in time (per-symbol, never a global order).
-    ev_by_sym = {}
+    # 6 (FIC-07, spec 9.2): per-(symbol,timeframe) event chronology in
+    # ARRIVAL/COMMIT ORDER - the ledger is an insertion-ordered dict, so
+    # its iteration order IS the order the engine committed events in.
+    # The old check SORTED the timestamps first, which erased the arrival
+    # order and could never expose a regression. Unparseable ids, a
+    # missing timeframe and duplicate timestamps now FAIL the invariant
+    # instead of being skipped.
+    from engine.validation import parse_event_id
+    ev_streams = {}
+    bad_ids = []
     for eid in engine.processed_events:
         try:
-            sym, _, ts = str(eid).split("|", 2)
-            ev_by_sym.setdefault(sym, []).append(pd.Timestamp(ts))
-        except ValueError:
-            pass
-    bad_chrono = {s: [str(t) for t in ts if ts and t < ts[0]]
-                  for s, ts in ev_by_sym.items()
-                  if any(b < a for a, b in zip(sorted(ts), sorted(ts)[1:]))}
-    add("per-symbol committed events are chronologically monotonic",
-        not bad_chrono, json.dumps(bad_chrono, default=str)[:120])
-    # 7 (5.4-9): FEE RECONCILIATION - recompute each fill event's
-    # commission from the ledger legs (price*qty*bps) and compare with
-    # the recorded pro-rata split (rounding tolerance 1e-4 per leg).
+            _, sym, tf, ts = parse_event_id(eid)
+        except ValueError as exc:
+            bad_ids.append({"event_id": str(eid)[:60],
+                            "why": str(exc)[:80]})
+            continue
+        ev_streams.setdefault((sym, tf), []).append(ts)
+    bad_chrono = {}
+    for (sym, tf), ts_list in ev_streams.items():
+        for prev, cur in zip(ts_list, ts_list[1:]):
+            if cur < prev:
+                bad_chrono[f"{sym}|{tf}"] = {
+                    "expected >=": prev, "got": cur}
+    dup_ts = {f"{sym}|{tf}": len(ts) - len(set(ts))
+              for (sym, tf), ts in ev_streams.items()
+              if len(ts) != len(set(ts))}
+    add("per-symbol committed events are chronologically monotonic "
+        "in ARRIVAL order (no sorting, unparseable ids fail)",
+        not bad_ids and not bad_chrono and not dup_ts,
+        json.dumps({"unparseable": bad_ids[:2], "regressions": bad_chrono,
+                    "duplicate_ts": dup_ts}, default=str)[:160])
+    # 7 (FIC-09 11.3): FEE RECONCILIATION - recompute each leg's
+    # commission from the ledger's OWN computational inputs
+    # (fill_price * leg_qty * commission_bps actually applied) and
+    # compare with the recorded commission. A mutated commission or a
+    # mutated bps field fails here.
     bad_fee = []
     for fid, recs in fill_map.items():
         if any(float(t.get("commission") or 0.0) < 0 for t in recs):
             bad_fee.append({"fill_id": fid, "why": "negative leg commission"})
             continue
         r = recs[0]
-        cbps, _ = engine.config.cost_for(r["symbol"])
-        qty = sum(float(t.get("qty") or 0.0) for t in recs)
-        price = float(r.get("price") or 0.0)
-        expected = price * qty * cbps / 1e4
+        cbps = float(r.get("commission_bps") or 0.0) or \
+            engine.config.cost_for(r["symbol"])[0]
+        expected = sum(float(t.get("price") or 0.0)
+                       * float(t.get("qty") or 0.0) * cbps / 1e4
+                       for t in recs)
         got = sum(float(t.get("commission") or 0.0) for t in recs)
         if abs(expected - got) > 1e-3:
             bad_fee.append({"fill_id": fid, "expected": round(expected, 6),
-                            "got": round(got, 6)})
+                            "got": round(got, 6),
+                            "commission_bps": cbps})
     add("ledger commissions reconcile to the fill events (recomputed)",
         not bad_fee, json.dumps(bad_fee[:3], default=str))
-    # 8 (5.4-10): slippage policy - embedded in the fill price, declared
-    # in the artifact; recompute one fill's price from its bar open and
-    # the declared bps to prove it was not double-counted.
+    # 8 (FIC-09 11.3): SLIPPAGE RECOMPUTATION - the recorded fill price
+    # must equal ref_price +/- the applied slippage bps (the stop
+    # multiplier included), computed from the fill's OWN inputs. The old
+    # check only verified the evidence STRING was in an allowed list - a
+    # mutated fill price passed it silently.
     slip_bad = []
     for t in trades:
         if t.get("fill_kind") == "forced_liquidation":
             continue
-        cbps, sbps = engine.config.cost_for(t["symbol"])
-        if t.get("fill_kind") == "intrabar_stop":
-            sbps = sbps * float(getattr(engine.config, "stop_slippage_mult", 2.0))
-        # the ledger stores the FILLED price; the evidence chain guarantees
-        # the declared model - we verify the declared policy is consistent
-        ev = t.get("fill_evidence")
-        if ev not in ("bar_open", "OHLC conservative proxy"):
-            slip_bad.append({"fill_id": t.get("fill_id"), "evidence": ev})
-    add("fill price evidence declares the OHLC model (slippage embedded, "
-        "not separately ledgered)", not slip_bad,
-        json.dumps(slip_bad[:3], default=str))
+        ref = t.get("ref_price")
+        sbps = t.get("slippage_bps")
+        if ref in (None, "") or sbps in (None, ""):
+            slip_bad.append({"fill_id": t.get("fill_id"),
+                             "why": "missing price-model inputs"})
+            continue
+        sign = 1.0 if t.get("side") == "buy" else -1.0
+        expected_price = float(ref) + sign * float(sbps) / 1e4 * float(ref)
+        got_price = float(t.get("price") or 0.0)
+        if abs(expected_price - got_price) > max(1e-9, abs(ref) * 1e-8):
+            slip_bad.append({"fill_id": t.get("fill_id"),
+                             "ref_price": ref, "slippage_bps": sbps,
+                             "expected": round(expected_price, 6),
+                             "got": round(got_price, 6)})
+    add("fill price recomputes from ref_price +/- the applied slippage bps",
+        not slip_bad, json.dumps(slip_bad[:3], default=str))
     # 9 (5.4-11): equity identity - cash + position value == equity at
     # the last marks (recomputed from the raw position table).
     last_prices = pf.last_price
@@ -397,9 +477,7 @@ def main():
             "pandas": pd.__version__,
             "numpy": np.__version__,
             "semantics_version": SEMANTICS_VERSION,
-            "config_fingerprint": hashlib.sha256(json.dumps(
-                {k: str(v) for k, v in vars(cfg).items()},
-                sort_keys=True).encode()).hexdigest(),
+            "config_fingerprint": _config_fingerprint(cfg),
             "deterministic_mode": bool(DETERMINISTIC),
             "mode": ("simulator (offline; per-symbol crc32 seed; FIXED UTC "
                      f"anchor {SIM_ANCHOR} for BOTH the market timeline and "
@@ -415,6 +493,8 @@ def main():
             "bar_minutes": cfg.bar_minutes,
             "initial_capital": cfg.initial_capital,
             "class_costs": cfg.class_costs,
+            "cost_multiplier": cfg.cost_multiplier,
+            "stop_slippage_mult": cfg.stop_slippage_mult,
             "risk_limits": {
                 "max_position_pct": cfg.max_position_pct,
                 "risk_per_trade": cfg.risk_per_trade,
@@ -453,7 +533,7 @@ def main():
           f"- run_id: `{run_id}`",
           f"- window: {t0.isoformat()} -> {t1.isoformat()} "
           f"({doc['identity']['duration_sec']}s)",
-          f"- commit: `{doc['identity']['commit']}` "
+          f"- commit: `{doc['identity']['commit']} `"
           f"(branch {doc['identity']['branch']}, "
           f"work_tree_before_test {tree['state']} "
           f"[staged={tree.get('staged')} modified={tree.get('modified')} "

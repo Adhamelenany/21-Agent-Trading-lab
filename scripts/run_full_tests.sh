@@ -31,7 +31,13 @@ VENV="${QENGINE_TEST_VENV:-/tmp/qengine-venv}"
 REPORT="${QENGINE_TEST_REPORT:-$ROOT/docs/test-report-v1.5.2.md}"
 ALLOW_DIRTY="${ALLOW_DIRTY:-0}"
 RUN_STAMP="$(date -u +%Y%m%d-%H%M%S)"
-PYTEST_LOG="/tmp/pytest-v152-${RUN_STAMP}-$$.log"
+# FIC-10 (spec 12.2/12.3.5): the raw pytest log is EVIDENCE, not scratch
+# - it must live OUTSIDE ephemeral /tmp (or be copied into a permanent
+# evidence bundle) with its sha256 recorded. Default: docs/evidence/
+# in-repo (committed with the report); override with QENGINE_LOG_DIR.
+LOG_DIR="${QENGINE_LOG_DIR:-$ROOT/docs/evidence}"
+mkdir -p "$LOG_DIR" 2>/dev/null || LOG_DIR="/tmp"
+PYTEST_LOG="$LOG_DIR/pytest-v152-${RUN_STAMP}-$$.log"
 
 fail_no_report() {   # a failure BEFORE any test run writes no success report
     echo "FATAL: $1 - no test report is written" >&2
@@ -139,6 +145,11 @@ if [[ "$VERIFY_STATE" == INCONSISTENT* ]]; then
     VERDICT="$VERIFY_STATE"
 elif [ "$RC" -ne 0 ]; then
     VERDICT="FAILED (pytest exit code $RC)"
+elif [ "${XPASSED:-0}" -gt 0 ]; then
+    # FIC-10 (spec 12.3.8): an UNEXPECTED XPASS is a RELEASE-GATE BLOCKER
+    # - a test marked xfail that passed means the known limitation it
+    # documents no longer holds and the suite's claims are stale.
+    VERDICT="FAILED (unexpected xpassed=$XPASSED - release gate)"
 else
     VERDICT="PASSED"
 fi
@@ -187,6 +198,8 @@ cat > "$REPORT" <<EOF
 | Errors | $ERRORS |
 | pytest exit code | $RC |
 | raw log | $PYTEST_LOG (sha256 $LOG_SHA) |
+| skips policy | skipped=$SKIPPED (every skip must be accounted below - never hidden inside passed) |
+| xpass policy | xpassed=$XPASSED (an unexpected XPASS FAILS the release gate) |
 
 ## Network statement (accurate, no overclaiming)
 
@@ -214,6 +227,10 @@ $SUMMARY
   (transactional cycle T110-T115, calendar entry gate T120-T125,
   restore hardening T130-T136, smoke/evidence tools T140-T146,
   git/report integrity T150-T156, semantics identity T160-T163)
+- \`backend/tests/test_v152_integrity_closure.py\` - Final Integrity
+  Closure FIC-01..FIC-14 (watermark ordering, evt:v2 identity,
+  calendar fail-closed, transaction participants, commit boundary,
+  DQ validation, smoke corruption detection, fingerprints, migration)
 EOF
 
 echo "report written: $REPORT (verdict: $VERDICT)"
