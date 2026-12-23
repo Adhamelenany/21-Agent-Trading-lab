@@ -42,6 +42,35 @@ v1.5.1 (spec P0-04/P1-04):
   as it is fresh within config.max_stale_bars steps, otherwise the
   symbol is UNAVAILABLE for the step: no mark, no vote, no fill, and a
   stale price is never mistaken for a current one - T53).
+
+v1.5.2 (spec P0-05) - THE EVENT CLOCK CONTRACT, enforced in code:
+The backtester now separates the price usages the spec distinguishes
+(7.2a) - they are different EVENTS with different rights:
+
+- fresh_market_event / decision_eligible_bar: the symbol has its OWN
+  new final bar at this timeline step (idx[j] == ts). ONLY such a bar
+  runs the pipeline (fill phase, stop evaluation, decisions, votes).
+  Every bar is processed EXACTLY once - the same timestamp can never
+  re-enter the decision path (duplicate-event immunity).
+- asof_mark: a symbol that is still FRESH ENOUGH (within
+  max_stale_bars timeline steps) but has NO new bar at this step
+  contributes its last known close to the batch mark-to-market ONLY.
+  An as-of mark can NEVER run the fill phase, queue an order, or emit
+  a vote/decision (spec 7.2c).
+- stale_or_missing: beyond the staleness limit the symbol is
+  unavailable - no mark, no vote, no fill.
+
+Multi-symbol synchronisation policy (spec 7.2e, explicit): the union
+scheduler NEVER waits for a slow symbol; each symbol acts on its own
+new bars, is marked as-of while fresh, and goes silent beyond the
+staleness limit. The declared fill model stays: a signal produced on
+bar T fills at the NEXT bar of that symbol (next-open), never on an
+as-of re-read of an older bar.
+
+The replay frames contain FINAL bars only (the simulator and the real
+provider emit closed candles); every replay context therefore carries
+"bar_final": True - a non-final bar is never fed to a decision (spec
+7.2b item 5).
 """
 import numpy as np
 import pandas as pd
@@ -128,6 +157,11 @@ class BacktestAgent(BaseAgent):
             directions = {"long": 0, "short": 0, "neutral": 0}
             per_symbol = {s: {"long": 0, "short": 0, "neutral": 0} for s in symbols}
             regime_log = []  # v1.4: regime label per symbol per cycle (breakdown)
+            # v1.5.2 (spec P0-05): auditable event-clock counters - how
+            # many events were classified fresh / as-of / unavailable and
+            # how many batch MTMs included as-of marks.
+            step_stats = {"fresh_events": 0, "asof_marks": 0,
+                          "unavailable": 0, "mtm_with_asof": 0}
             # v1.5.1 (spec P1-04, event-clock mode): per-symbol availability
             # - the timeline index of each symbol's most recent bar, used to
             # decide whether the symbol has a FRESH bar at each step.
@@ -147,7 +181,12 @@ class BacktestAgent(BaseAgent):
                 regimes = {}
                 # v1.5.1 (spec P0-04): every symbol's availability is
                 # decided BEFORE any fill or decision runs.
+                # v1.5.2 (spec P0-05): availability is split into TWO
+                # classes with different rights - `fresh` (the symbol's
+                # OWN new bar at this step: decision+execution eligible)
+                # and `asof` (last known close usable for MTM ONLY).
                 available = {}
+                fresh = {}
                 if ctx.get("align_mode", "intersection") == "event_clock" \
                         and isinstance(ts, pd.Timestamp):
                     staleness_limit = int(getattr(self.config, "max_stale_bars", 5))
@@ -163,25 +202,39 @@ class BacktestAgent(BaseAgent):
                             age = i - k
                             if age <= staleness_limit:
                                 available[s] = j
+                                # the AS-OF / FRESH split: only a bar whose
+                                # own timestamp IS this step's timestamp is
+                                # a new market event for that symbol
+                                if idx[j] == ts:
+                                    fresh[s] = j
                         # else: unavailable this step - no stale mark
+                    step_stats["asof_marks"] += len(available) - len(fresh)
+                    step_stats["unavailable"] += len(symbols) - len(available)
+                    step_stats["fresh_events"] += len(fresh)
                 else:
+                    # intersection mode: every symbol owns the common bar
                     available = {s: i for s in symbols}
+                    fresh = dict(available)
+                    step_stats["fresh_events"] += len(fresh)
                 # v1.5 (spec 4.1/T05/T06) TWO-PHASE step on the SAME bar:
-                # phase 1 - fill for EVERY available symbol at this bar's
+                # phase 1 - fill for every FRESH symbol at this bar's
                 # open, then phase 2 - decisions, after the portfolio has
-                # been marked with ALL available symbols' fresh closes in
-                # ONE batch call (spec P0-04: peak/equity must never be
-                # recorded from a partially-updated price set).
+                # been marked with ALL symbols' closes in ONE batch call
+                # (spec P0-04: peak/equity must never be recorded from a
+                # partially-updated price set).
+                # v1.5.2 (spec P0-05): the pipeline runs for FRESH symbols
+                # ONLY - an as-of mark can never fill or decide.
                 bctxs = {}
                 for s in symbols:
-                    if s not in available:
+                    if s not in fresh:
                         continue
-                    j = available[s]
+                    j = fresh[s]
                     window = aligned[s].iloc[max(0, j - 399):j + 1]
                     bctx = {"agents": agents, "cycle": i, "symbol": s,
                             "time": ts_str, "bars": window, "bars_override": True,
                             "meta_source": "replay",
                             "bar_ts": str(window.index[-1]) if len(window.index) else ts_str,
+                            "bar_final": True,   # replay frames are final-only (declared)
                             "replay": True, "votes": [],
                             "agent_failures": [],
                             "vote_allow": ctx.get("vote_allow"),
@@ -192,12 +245,20 @@ class BacktestAgent(BaseAgent):
                 # ALL symbols - never a per-symbol call, whose intermediate
                 # peak_equity would mix new prices with old ones and make
                 # drawdown/breaker depend on symbol order (T37/T38).
-                if bctxs:
-                    pf.mark_to_market({s: float(bctxs[s]["bars"]["close"].iloc[-1])
-                                       for s in bctxs})
+                # v1.5.2 (spec P0-05): the marks may mix fresh closes and
+                # as-of closes; the as-of marks stay inside the declared
+                # staleness limit by construction and are counted so the
+                # valuation's provenance is auditable.
+                marks = {s: float(aligned[s]["close"].iloc[j])
+                         for s, j in available.items()}
+                if marks:
+                    pf.mark_to_market(marks)
+                    if len(available) > len(bctxs):
+                        step_stats["mtm_with_asof"] += 1
                 for s in symbols:
                     if s not in bctxs:
-                        regimes[s] = "unavailable"
+                        regimes[s] = "asof_mark" if s in available \
+                            else "unavailable"
                         continue
                     bctx = bctxs[s]
                     bctx["phase"] = "decide"
@@ -263,6 +324,9 @@ class BacktestAgent(BaseAgent):
                    "beats_buy_hold": bool(equity and equity[-1] > bh["equity_final"])},
                "signal_mix": directions,
                "per_symbol_signals": per_symbol,
+               # v1.5.2 (spec P0-05): the event-clock classification counts
+               # (fresh vs as-of vs unavailable) travel with the result
+               "event_clock": dict(step_stats),
                "regime_log": regime_log,
                "n_trades": len(pf.trades),
                "trades_full": pf.trades[-1000:],
