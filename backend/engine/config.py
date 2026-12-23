@@ -41,7 +41,8 @@ from dataclasses import dataclass, field, fields as dataclass_fields
 # under one semantics id. The v1.5.1 state migration is explicit
 # (engine.PREV_SEMANTICS): positions/ledger preserved, pending orders
 # cancelled (they predate the provenance contract).
-SEMANTICS_VERSION = "v1.5.2-event-clock-fill-provenance-calendar-gates-transactional-cycle"
+SEMANTICS_VERSION = ("v1.5.2-integrity-closure-evt-v2-identity-watermark-"
+                     "failclosed-calendar-transactional-commit")
 
 
 @dataclass

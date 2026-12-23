@@ -105,9 +105,16 @@ class BaseAgent:
         raise NotImplementedError
 
     def snapshot(self):
+        """FIC-13: this is ATTEMPT telemetry - it describes the agent's
+        LAST attempt (including failed/aborted ones), never the last
+        COMMITTED cycle's decision state. The engine's snapshot() carries
+        the committed facts (transaction block, health checks) beside it;
+        the explicit telemetry_kind marker stops a dashboard from showing
+        an aborted attempt's output as if it were a committed result."""
         return {
             "id": self.id, "name": self.name, "role": self.role,
             "description": self.description, "status": self.status,
+            "telemetry_kind": "attempt",
             "runs": self.runs, "last_ms": round(self.last_ms, 2),
             "last_output": self.last_output, "last_error": self.last_error,
         }
