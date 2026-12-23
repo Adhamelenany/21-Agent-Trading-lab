@@ -27,6 +27,20 @@ monitoring layers could still raise). The supervisor:
 A surviving thread alone is NOT evidence of engine health - health
 exposes scheduler_exception / fault counts (engine.health_status()).
 
+v1.5.2 (spec P0-04): the supervisor separates THREE facts instead of
+one blob:
+- `last_scheduler_error`        - HISTORICAL: the last exception ever,
+                                  kept after recovery for audit;
+- `scheduler_fault_active`      - ACTIVE: the scheduler is in trouble
+                                  RIGHT NOW (set on any tick failure,
+                                  cleared on the next clean tick);
+- `scheduler_recovery_ts` / `last_scheduler_success_ts` /
+  `last_scheduler_error_ts`     - WHEN recovery/success/failure happened.
+health_status() degrades on the ACTIVE state only; the historical error
+stays visible in the health checks but must never keep the status
+degraded after a successful recovery (the old behaviour degraded on the
+historical record alone).
+
 v1.5.1 hardening (item 4): the loop body is extracted into
 `supervised_loop` so the REAL loop (exception handling, fault counting,
 latching, backoff, graceful checkpoint) is itself testable - the tests
@@ -36,6 +50,7 @@ import signal
 import threading
 import time
 import traceback
+from datetime import datetime, timezone
 
 import uvicorn
 
@@ -59,10 +74,19 @@ def supervised_loop(engine, stop, base_interval=None, on_exit=None):
     backoff = 0.0
 
     def _tick():
-        """One supervised tick: exceptions never escape the loop."""
+        """One supervised tick: exceptions never escape the loop.
+        v1.5.2 (spec P0-04): a clean tick updates the success timestamp
+        and, if the scheduler was in an active fault, records the
+        RECOVERY (timestamp + active flag cleared + consecutive count
+        reset). The historical `last_scheduler_error` is never touched
+        here - it stays as the audit trail of the previous failure."""
         engine.step()
-        if engine.scheduler_fault_count:
-            engine.scheduler_fault_count = 0   # a clean tick resets the count
+        now = datetime.now(timezone.utc).isoformat()
+        engine.last_scheduler_success_ts = now
+        if engine.scheduler_fault_count or engine.scheduler_fault_active:
+            engine.scheduler_recovery_ts = now
+        engine.scheduler_fault_count = 0   # a clean tick resets the count
+        engine.scheduler_fault_active = False
 
     while not stop.is_set():
         t0 = time.perf_counter()
@@ -72,9 +96,15 @@ def supervised_loop(engine, stop, base_interval=None, on_exit=None):
         except Exception as exc:                     # noqa: BLE001
             # spec P0-08: record type / stack / time / cycle, update
             # health, latch after tolerance, back off exponentially.
+            # v1.5.2 (spec P0-04): the ACTIVE fault flag is set on the
+            # first failure; a later clean tick clears it and records the
+            # recovery - and a NEW failure after recovery re-activates it.
             engine.last_scheduler_error = \
                 f"cycle={engine.cycle} {type(exc).__name__}: {exc}"
+            engine.last_scheduler_error_ts = \
+                datetime.now(timezone.utc).isoformat()
             engine.scheduler_fault_count += 1
+            engine.scheduler_fault_active = True
             engine.journal("scheduler_exception",
                            {"error": engine.last_scheduler_error[:300],
                             "count": engine.scheduler_fault_count})
@@ -91,11 +121,20 @@ def supervised_loop(engine, stop, base_interval=None, on_exit=None):
         stop.wait(delay)
         if engine.scheduler_fault_count:
             backoff = min(backoff * 2.0 or base * 2.0, 30.0)
-    # graceful exit: one final committed checkpoint (spec P0-08)
+    # graceful exit: one final committed checkpoint (spec P0-08).
+    # v1.5.2 (spec P0-04 test 8): an exception inside the exit callback
+    # must NOT corrupt the loop's outcome or the fault record - it is
+    # reported, never swallowed silently into the fault history.
     if on_exit:
-        on_exit()
+        try:
+            on_exit()
+        except Exception as exc:                     # noqa: BLE001
+            engine.journal("shutdown_checkpoint_failed",
+                           {"error": f"{type(exc).__name__}: {exc}"[:300]})
+            print(f"[supervisor] shutdown checkpoint failed: {exc}")
     return {"latched": engine.execution_fault_latch,
             "fault_count": engine.scheduler_fault_count,
+            "fault_active": engine.scheduler_fault_active,
             "last_error": engine.last_scheduler_error}
 
 
