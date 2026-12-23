@@ -147,7 +147,7 @@ def test_T110_fail_before_first_fill_rolls_back_and_reprocesses_once():
     new_ts = e.last_bar_ts["BTC/USD"]
     assert sum(1 for c in btc_fills if c["bar_ts"] == new_ts) == 1, \
         "the aborted candle is re-analysed exactly once, not twice"
-    assert f"BTC/USD|1m|{new_ts}" in e.processed_events
+    assert f"evt:v2|BTC/USD|1m|{new_ts}" in e.processed_events
 
 
 def test_T111_fail_after_first_fill_rolls_back_the_financial_trace():
@@ -164,7 +164,7 @@ def test_T111_fail_after_first_fill_rolls_back_the_financial_trace():
     e.agents["execution"].pending["BTC/USD"] = {
         "kind": "target", "symbol": "BTC/USD", "side": "buy", "qty": 0.05,
         "ref_price": 100.0, "stop_dist": 0.02, "signal_ts": old_ts,
-        "event_id": f"BTC/USD|1m|{old_ts}", "order_id": "O999999"}
+        "event_id": f"evt:v2|BTC/USD|1m|{old_ts}", "order_id": "O999999"}
     pre = e._txn_snapshot()
 
     orch = _CountingOrchestrator(e.agents["orchestrator"],
@@ -225,8 +225,9 @@ def test_T112_supervised_loop_recovers_without_losing_the_event():
     # the aborted first attempt is fully rolled back and the retry
     # processes each candle exactly once (no duplicates, none lost)
     per_sym = {}
+    from engine.validation import parse_event_id
     for eid in e.processed_events:
-        sym, _, ts = str(eid).split("|", 2)
+        _, sym, tf, ts = parse_event_id(eid)
         per_sym.setdefault(sym, []).append(ts)
     for sym, ts_list in per_sym.items():
         assert len(ts_list) == len(set(ts_list)), \
@@ -312,7 +313,7 @@ def test_T115_committed_event_representation_is_a_noop():
     e = build_engine(cfg)
     e.run_cycle()
     first_ts = e.last_bar_ts["BTC/USD"]
-    eid = f"BTC/USD|1m|{first_ts}"
+    eid = f"evt:v2|BTC/USD|1m|{first_ts}"
     assert eid in e.processed_events, "the event was committed"
     fills_before = e.agents["execution"].fill_seq
     fills_ledger_before = len([t for t in e.agents["portfolio"].trades
@@ -885,7 +886,7 @@ def test_T141_next_open_fill_happens_strictly_after_its_signal():
     e.agents["execution"].pending["BTC/USD"] = {
         "kind": "target", "symbol": "BTC/USD", "side": "buy", "qty": 0.05,
         "ref_price": 100.0, "stop_dist": 0.02, "signal_ts": sig_ts,
-        "order_id": "O141000", "event_id": f"BTC/USD|1m|{sig_ts}"}
+        "order_id": "O141000", "event_id": f"evt:v2|BTC/USD|1m|{sig_ts}"}
     e.run_cycle()
     fills = [t for t in e.agents["portfolio"].trades
              if t.get("order_id") == "O141000"]
@@ -918,7 +919,7 @@ def test_T142_duplicate_event_yields_one_ledger_trace():
     e = build_engine(cfg)
     e.run_cycle()
     first_ts = e.last_bar_ts["EUR/USD"]
-    eid = f"EUR/USD|1m|{first_ts}"
+    eid = f"evt:v2|EUR/USD|1m|{first_ts}"
     assert eid in e.processed_events
     # re-present the SAME event (feed frozen on the old bar, guard wiped)
     feed = e.agents["data_feed"]
@@ -949,7 +950,7 @@ def _mini_ledger_engine():
     ex = e.agents["execution"]
     mk = {"symbol": "BTC/USD", "time": "2026-01-01T00:05:00+00:00",
           "cycle": 2, "fill_bar_ts": "2026-01-01T00:04:00+00:00",
-          "event_id": f"BTC/USD|1m|{ts}", "fill_kind": "next_open",
+          "event_id": f"evt:v2|BTC/USD|1m|{ts}", "fill_kind": "next_open",
           "fill_evidence": "bar_open"}
     ex.fill_seq = 3
     ex._execute_fill(pf, "BTC/USD", "buy", 1.0, 100.0, mk["time"],
