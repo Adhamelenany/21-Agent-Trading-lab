@@ -85,6 +85,15 @@ _FILL_ID_RE = re.compile(r"^F(\d{6,})$")
 _TRADE_ID_RE = re.compile(r"^T(\d{4,})$")
 
 
+def _event_id(symbol, bar_ts, timeframe="1m"):
+    """v1.5.2 (spec 2.3): the STABLE identity of one market event - the
+    symbol, its timeframe and the FINAL candle timestamp. This id (not
+    fill_id, which identifies the fill) drives idempotency: a committed
+    event is never re-analysed, re-decided or re-filled, on retry or
+    after restart. `ts` is stringified so the key is JSON-stable."""
+    return f"{symbol}|{timeframe}|{bar_ts}"
+
+
 def _finite_num(value, field, allow_negative=True, allow_zero=True):
     """Validate ONE numeric state field and return it as a finite float.
 
@@ -150,6 +159,29 @@ def _parse_ts_str(value, field):
     return value
 
 
+def _strict_bool(value, field):
+    """v1.5.2 (spec P0-10, T131): a persisted BOOLEAN is true/false ONLY.
+    Python's bool() accepts the STRING "false" as True and coerces 0/1 -
+    both silently flip engine state. The field contract wins."""
+    if not isinstance(value, bool):
+        raise ValueError(f"{field}: {value!r} is not a JSON boolean "
+                         "(true/false only - no 0/1, no \"false\" strings)")
+    return value
+
+
+def _norm_ts(value, field):
+    """v1.5.2 (spec P0-10, T134): normalise a persisted timestamp to an
+    aware UTC pandas Timestamp. A NAIVE stamp is interpreted as UTC (the
+    documented historical convention of this state file). Comparison can
+    therefore never hit the naive/aware TypeError - an unparseable value
+    is a REFUSAL, never a silently skipped check."""
+    import pandas as _pd
+    ts = _pd.Timestamp(value)
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("UTC")
+    return ts.tz_convert("UTC")
+
+
 def _reject_json_constant(name):
     """Strict JSON decode (spec P0-01 3.2a): Python's json module ACCEPTS
     the non-standard literals NaN / Infinity / -Infinity by default, so a
@@ -174,8 +206,22 @@ def _preserve_corrupt_state(path, note):
 # last_bar_ts, dq_states, regime_state, fault latches). The v2 -> v3
 # migration is explicit: the new fields simply default to empty. Any
 # other version is refused (no partial restore, trading stays blocked).
-STATE_SCHEMA_VERSION = 3
-MIGRATIONS = {2: "v2->v3: add last_bar_ts/dq_states/regime_state/latches (defaults)"}
+# v1.5.2 (spec P0-08/P0-13): schema 4 adds the idempotency ledger
+# (processed_events) and the v1.5.2 semantics identity. Migrations are
+# explicit: 2 (v1.5) and 3 (v1.5.1) both upgrade with defaults for the
+# new fields; anything else is refused (SAFE mode).
+STATE_SCHEMA_VERSION = 4
+MIGRATIONS = {
+    2: "v2->v4: add last_bar_ts/dq_states/regime_state/latches/processed_events (defaults)",
+    3: "v3->v4: add processed_events idempotency ledger (defaults)",
+}
+# v1.5.2 (spec P0-13): semantics strings of PREVIOUS engines whose state
+# is migrated EXPLICITLY (positions/ledger preserved, pending orders
+# cancelled - see _load_state). Any OTHER semantics string is unknown ->
+# SAFE mode.
+PREV_SEMANTICS = {
+    "v1.5.1-staged-risk-decision-batch-mtm-leg-lifecycle-fail-closed-quorum",
+}
 
 
 class Engine:
@@ -211,6 +257,15 @@ class Engine:
         self.research_running = False
         self.research_result = None
         self.research_error = None
+        # v1.5.2 (spec P0-08): cycle-transaction state.
+        # - processed_events: idempotency ledger, event_id -> commit ts
+        #   (bounded to 2000); a committed market event is NEVER
+        #   re-processed on retry, in-process or after restart.
+        # - durable_commit_pending: a cycle that committed in memory but
+        #   FAILED to persist blocks OPEN/INCREASE/REVERSE until a
+        #   snapshot lands on disk (spec 2.3 "سياسة فشل الحفظ").
+        self.processed_events = {}
+        self.durable_commit_pending = False
         self._load_state()
 
     # ---------------- persistence ----------------
@@ -267,6 +322,19 @@ class Engine:
             self.last_persist_error = "state file corrupt - starting fresh"
             _preserve_corrupt_state(path, self.restore_note)
             return
+        # v1.5.2 (spec P0-10, stage A - Decode): a syntactically VALID JSON
+        # document that is not a JSON OBJECT (null / [] / "" / 0 / false /
+        # an empty file reaching here as EOF) must refuse the restore and
+        # enter SAFE mode - the old code called st.get() straight away and
+        # crashed the engine construction with an unhandled AttributeError
+        # (T130).
+        if not isinstance(st, dict):
+            self.state_restored_ok = False
+            self.restore_note = (f"state file top-level type is "
+                                 f"{type(st).__name__}, expected object - SAFE mode")
+            self.last_persist_error = "state file is not a JSON object - starting fresh"
+            _preserve_corrupt_state(path, self.restore_note)
+            return
         try:
             schema = _finite_int(st.get("schema_version", -1), "schema_version",
                                  allow_negative=True)
@@ -283,12 +351,33 @@ class Engine:
                 self.restore_note = (f"unknown schema_version {schema} "
                                      f"(expected {STATE_SCHEMA_VERSION}) - SAFE mode")
                 return
-        if st.get("semantics_version") != SEMANTICS_VERSION:
-            self.state_restored_ok = False
-            self.restore_note = ("semantics_version mismatch: file "
-                                 f"{st.get('semantics_version')!r} vs engine "
-                                 f"{SEMANTICS_VERSION!r} - SAFE mode")
-            return
+        # v1.5.2 (spec P0-13): EXPLICIT semantics migration (4.4 Option B).
+        # v1.5.2 changed fill eligibility (future-signal fill guard, event
+        # clock as-of separation, fill provenance contract), so results
+        # across the boundary are NOT comparable - the version is bumped
+        # and v1.5.1 states migrate EXPLICITLY:
+        # - positions, ledger, equity, counters: PRESERVED untouched
+        #   (7.3: a position is never deleted because of a version bump);
+        # - pending orders: CANCELLED - v1.5.1 orders carry no event_id /
+        #   order_id provenance, which the v1.5.2 fill-eligibility and
+        #   idempotency contract requires; replaying them would be an
+        #   unprovable fill. The cancellation is journaled and visible in
+        #   restore_note (never a silent decision).
+        file_semantics = st.get("semantics_version")
+        migrated_semantics = False
+        if file_semantics != SEMANTICS_VERSION:
+            if file_semantics in PREV_SEMANTICS:
+                migrated_semantics = True
+                self.restore_note = (
+                    "migrated: v1.5.1 -> v1.5.2 semantics (positions/ledger "
+                    "preserved; pending orders CANCELLED - they predate the "
+                    "v1.5.2 fill-provenance contract)")
+            else:
+                self.state_restored_ok = False
+                self.restore_note = ("semantics_version mismatch: file "
+                                     f"{file_semantics!r} vs engine "
+                                     f"{SEMANTICS_VERSION!r} - SAFE mode")
+                return
         # ---- stage the candidate state (nothing applied yet) ----
         # v1.5.1 hardening (spec P0-05/P1-01): EVERY part is parsed and
         # shape-validated HERE, before anything is applied - including the
@@ -314,26 +403,37 @@ class Engine:
             staged["positions"] = st.get("positions", {})
             if not isinstance(staged["positions"], dict):
                 raise ValueError("positions must be a dict")
+            # v1.5.2 (spec P0-10, stage C - Normalize): the VALIDATED value
+            # is stored, not just checked - the old code validated qty/avg
+            # and then kept the ORIGINAL (possibly string) values in the
+            # staged state (T132).
+            normalized_positions = {}
             for s, p in staged["positions"].items():
                 if not isinstance(p, dict):
                     raise ValueError(f"position {s} must be a dict")
                 # signed quantity: the sign IS the side (portfolio contract)
-                _finite_num(p.get("qty", 0.0), f"positions[{s}].qty")
-                _finite_num(p.get("avg", 0.0), f"positions[{s}].avg",
-                            allow_zero=False)
+                np_ = dict(p)
+                np_["qty"] = _finite_num(p.get("qty", 0.0), f"positions[{s}].qty")
+                np_["avg"] = _finite_num(p.get("avg", 0.0), f"positions[{s}].avg",
+                                         allow_zero=False)
                 if p.get("stop_price") is not None:
-                    _finite_num(p.get("stop_price"), f"positions[{s}].stop_price")
+                    np_["stop_price"] = _finite_num(p.get("stop_price"),
+                                                    f"positions[{s}].stop_price")
+                normalized_positions[s] = np_
+            staged["positions"] = normalized_positions
             staged["trades"] = list(st.get("trades", []))
             open_trade_ids = set()
+            normalized_trades = []
             for i, t in enumerate(staged["trades"]):
                 if not isinstance(t, dict):
                     raise ValueError("trade ledger records must be dicts")
                 kind = t.get("kind")
                 if kind is not None and kind not in ("open", "close", "add"):
                     raise ValueError(f"trades[{i}] has unknown kind {kind!r}")
+                nt = dict(t)
                 for k in ("qty", "price", "commission", "realized_pnl"):
                     if t.get(k) is not None:
-                        _finite_num(t.get(k), f"trades[{i}].{k}")
+                        nt[k] = _finite_num(t.get(k), f"trades[{i}].{k}")
                 fid = t.get("fill_id")
                 if fid is not None:
                     m = _FILL_ID_RE.match(str(fid))
@@ -360,26 +460,44 @@ class Engine:
                         open_trade_ids.add(tid)
                 if t.get("time") is not None:
                     _parse_ts_str(t["time"], f"trades[{i}].time")
+                normalized_trades.append(nt)
+            staged["trades"] = normalized_trades
             staged["last_price"] = {}
             for s, v in st.get("last_price", {}).items():
                 staged["last_price"][s] = _finite_num(v, f"last_price[{s}]")
-            staged["breaker_tripped"] = bool(st.get("breaker_tripped", False))
+            # v1.5.2 (spec P0-10): a persisted BOOLEAN accepts true/false
+            # only - bool("false") is True in Python, so the old
+            # bool(st.get(...)) silently armed the breaker from the STRING
+            # "false" (T131).
+            staged["breaker_tripped"] = _strict_bool(st.get("breaker_tripped", False),
+                                                     "breaker_tripped")
             staged["equity_curve"] = list(st.get("equity_curve", []))
             prev_ts = None
+            normalized_curve = []
             for i, p in enumerate(staged["equity_curve"]):
                 if not isinstance(p, dict):
                     raise ValueError("equity_curve records must be dicts")
-                _finite_num(p.get("equity", 0.0), f"equity_curve[{i}].equity")
+                np_ = dict(p)
+                np_["equity"] = _finite_num(p.get("equity", 0.0),
+                                            f"equity_curve[{i}].equity")
                 t = p.get("t")
                 if isinstance(t, str) and "(terminal)" not in t:
-                    ts_i = pd.Timestamp(t)
+                    ts_i = _norm_ts(t, f"equity_curve[{i}].t")
                     if prev_ts is not None and ts_i < prev_ts:
                         raise ValueError(
                             f"equity_curve[{i}] goes back in time ({t})")
                     prev_ts = ts_i
+                normalized_curve.append(np_)
+            staged["equity_curve"] = normalized_curve
             staged["pending_orders"] = st.get("pending_orders", {})
             if not isinstance(staged["pending_orders"], dict):
                 raise ValueError("pending_orders must be a dict")
+            if migrated_semantics:
+                # v1.5.2 (spec P0-13, 7.3): the EXPLICIT v1.5.1 migration
+                # policy - old pending orders are CANCELLED (no event_id /
+                # order_id provenance), positions and ledger preserved.
+                staged["pending_orders"] = {}
+            normalized_pending = {}
             for s, o in staged["pending_orders"].items():
                 if not isinstance(o, dict):
                     raise ValueError(f"pending order {s} must be a dict")
@@ -392,17 +510,21 @@ class Engine:
                 # negative qty is legitimate here - the doc's positivity
                 # rule applies only when qty is a pure size. Only finite
                 # and non-zero are enforced (a zero target is dead weight).
-                _finite_num(o.get("qty"), f"pending_orders[{s}].qty",
-                            allow_zero=False)
+                no_ = dict(o)
+                no_["qty"] = _finite_num(o.get("qty"),
+                                         f"pending_orders[{s}].qty",
+                                         allow_zero=False)
                 if o.get("ref_price") is not None:
-                    _finite_num(o.get("ref_price"),
-                                f"pending_orders[{s}].ref_price")
+                    no_["ref_price"] = _finite_num(o.get("ref_price"),
+                                                   f"pending_orders[{s}].ref_price")
                 if o.get("stop_dist") is not None:
-                    _finite_num(o.get("stop_dist"),
-                                f"pending_orders[{s}].stop_dist",
-                                allow_negative=False)
+                    no_["stop_dist"] = _finite_num(o.get("stop_dist"),
+                                                   f"pending_orders[{s}].stop_dist",
+                                                   allow_negative=False)
                 if o.get("signal_ts") is not None:
                     _parse_ts_str(o["signal_ts"], f"pending_orders[{s}].signal_ts")
+                normalized_pending[s] = no_
+            staged["pending_orders"] = normalized_pending
             staged["last_final_ts"] = {s: t for s, t in st.get("last_final_ts", {}).items()}
             if not isinstance(staged["last_final_ts"], dict):
                 raise ValueError("last_final_ts must be a dict")
@@ -414,11 +536,14 @@ class Engine:
             for s, t in staged["last_bar_ts"].items():
                 _parse_ts_str(t, f"last_bar_ts[{s}]")
                 if s in staged["last_final_ts"]:
-                    try:
-                        behind = pd.Timestamp(t) < pd.Timestamp(
-                            staged["last_final_ts"][s])
-                    except TypeError:
-                        behind = False   # naive vs aware - incomparable, skip
+                    # v1.5.2 (spec P0-10, T134): naive timestamps are
+                    # NORMALISED to UTC (the documented historical
+                    # convention) and then compared - the old
+                    # `except TypeError: behind = False` silently accepted
+                    # an incomparable naive/aware pair as "not behind".
+                    behind = (_norm_ts(t, f"last_bar_ts[{s}]")
+                              < _norm_ts(staged["last_final_ts"][s],
+                                         f"last_final_ts[{s}]"))
                     if behind:
                         raise ValueError(
                             f"{s}: last_bar_ts precedes last_final_ts - "
@@ -444,7 +569,21 @@ class Engine:
                 cand = rs.get("candidate")
                 if cand is not None and cand not in REGIME_LABELS:
                     raise ValueError(f"regime state {s} has unknown candidate label")
-                int(rs.get("since", 0))
+                # v1.5.2 (spec P0-10): an INTEGER counter is not bool() and
+                # not a fractional float - the strict validator rejects
+                # True/1.5 and stores the NORMALIZED value (T133).
+                rs["since"] = _finite_int(rs.get("since", 0),
+                                          f"regime_state[{s}].since")
+            # v1.5.2 (spec P0-08): the idempotency ledger - committed
+            # event ids travel with the state (bounded), so a retry
+            # after a restart can never re-process a committed event.
+            staged["processed_events"] = st.get("processed_events", {})
+            if not isinstance(staged["processed_events"], dict):
+                raise ValueError("processed_events must be a dict")
+            for eid, tsv in staged["processed_events"].items():
+                if not isinstance(eid, str) or "|" not in eid:
+                    raise ValueError("processed_events keys must be event ids")
+                _parse_ts_str(str(tsv), f"processed_events[{eid}]")
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             # inconsistent state: refuse to resume trading from it (P0-06)
             # and keep a diagnostic copy of the refused file (spec P0-01)
@@ -478,8 +617,13 @@ class Engine:
             self.agents["data_quality"].states = dict(staged["dq_objects"])
         if staged["regime_state"]:
             self.agents["regime"]._state = staged["regime_state"]
+        self.processed_events = dict(staged.get("processed_events", {}))
+        if migrated_semantics:
+            self.journal("pending_orders_cancelled",
+                         {"reason": "v1.5.1 -> v1.5.2 semantics migration",
+                          "symbols": sorted(st.get("pending_orders", {}) or {})})
         if self.restore_note is None:
-            self.restore_note = "state restored (schema v3)"
+            self.restore_note = f"state restored (schema v{STATE_SCHEMA_VERSION})"
         self.journal("restore", {"note": self.restore_note,
                                  "schema": STATE_SCHEMA_VERSION})
 
@@ -511,6 +655,10 @@ class Engine:
             "dq_states": {s: st.to_dict()
                           for s, st in self.agents["data_quality"].states.items()},
             "regime_state": self.agents["regime"]._state,
+            # v1.5.2 (spec P0-08): the idempotency ledger persists with the
+            # state (bounded to the most recent 500 events) so a committed
+            # event is never re-processed after a restart (T115/T142).
+            "processed_events": dict(list(self.processed_events.items())[-2000:]),
             "saved_at": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -520,10 +668,16 @@ class Engine:
         breaker change (checkpoint_on_change), AND immediately when the
         pending-order queue or the candle guard changed (queue persistence
         - a crash right after queueing must never lose the order), and at
-        shutdown."""
+        shutdown.
+
+        v1.5.2 (spec 2.3): returns True/False. A FAILED save sets
+        durable_commit_pending (entries blocked until a snapshot lands);
+        a SUCCESSFUL save clears it (the in-memory committed state is now
+        durably consistent). A checkpoint is journaled ONLY after the
+        atomic swap actually succeeded."""
         path = self._state_file
         if not path:
-            return
+            return True
         try:
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
             tmp = path + ".tmp"
@@ -533,9 +687,16 @@ class Engine:
                 os.fsync(f.fileno())
             os.replace(tmp, path)  # atomic swap
             self.last_persist_error = None
+            self.durable_commit_pending = False
             self.journal("checkpoint", {"reason": reason})
+            return True
         except OSError as exc:
             self.last_persist_error = f"{type(exc).__name__}: {exc}"
+            self.durable_commit_pending = True
+            self.journal("checkpoint_failed",
+                         {"reason": reason,
+                          "error": f"{type(exc).__name__}: {exc}"[:200]})
+            return False
 
     # ---------------- safety gates ----------------
 
@@ -550,8 +711,13 @@ class Engine:
 
     @property
     def entries_allowed(self):
-        """P0-06/P0-08: entries need a safe restore, no fault latch."""
-        return self.state_restored_ok and not self.execution_fault_latch
+        """P0-06/P0-08 + v1.5.2 (spec 2.3): entries need a safe restore,
+        no fault latch, AND a durably persisted state - a cycle that
+        committed in memory while the snapshot failed (durable-commit-
+        pending) must not add exposure on top of a state that is not
+        provably on disk. Reduce/close stay allowed."""
+        return (self.state_restored_ok and not self.execution_fault_latch
+                and not self.durable_commit_pending)
 
     # ---------------- engine loop ----------------
 
@@ -560,128 +726,300 @@ class Engine:
 
         v1.5: candles fetched once, MTM before decisions, candle guard,
         two-phase cycle. v1.5.1: batch MTM after fills, restore/execution
-        gates seeded into every context."""
+        gates seeded into every context.
+
+        v1.5.2 (spec P0-08): EVERY cycle is a bounded TRANSACTION with
+        exactly one outcome (2.2):
+        - COMMITTED: all stages ran, the portfolio invariants held, the
+          events were registered in the idempotency ledger, the state was
+          saved (or durable_commit_pending latched the entries);
+        - ABORTED: any exception rolls the WHOLE transaction back - the
+          candle guard, the feed/simulator state, the portfolio, the
+          ledger, the pending queue, the fill/id sequence, the DQ states,
+          the regime hysteresis and the bus histories - so the same
+          market event is re-processed exactly once on the next attempt
+          (T110-T115). There is no silent third state where some symbols
+          filled while the guard does not reflect it."""
         with self._lock:
-            self.cycle += 1
-            now = datetime.now(timezone.utc).isoformat()
-            pf = self.agents["portfolio"]
-            feed = self.agents["data_feed"]
+            snap = self._txn_snapshot()
+            try:
+                self._cycle_body()
+            except Exception as exc:
+                attempted = snap["cycle"] + 1
+                self._txn_rollback(snap)
+                self.journal("cycle_aborted", {
+                    "cycle_attempted": attempted,
+                    "error": f"{type(exc).__name__}: {exc}"[:200],
+                    "rolled_back": True,
+                    "rollback_scope": ("engine counters, candle guard, "
+                                       "portfolio, ledger, pending queue, "
+                                       "fill/order ids, feed+simulator, "
+                                       "DQ states, regime hysteresis, bus "
+                                       "histories")})
+                raise
 
-            # 1) fetch/step the feed ONCE per symbol per cycle.
-            bars_by_sym, ts_by_sym = {}, {}
-            for sym in self.config.symbols:
-                fctx = {"agents": self.agents, "cycle": self.cycle,
-                        "symbol": sym, "time": now}
-                out = feed.run(fctx)
-                df = fctx.get("bars")
-                if df is None or len(df) == 0:
+    # ---------------- cycle transaction (spec P0-08) ----------------
+
+    def _txn_snapshot(self):
+        """Capture EVERY mutable state a cycle can change. The list below
+        was audited against the actual agents (spec 2.3: "يجب على المنفذ
+        فحص الـ Agents فعلياً لا افتراض"): engine counters + guard +
+        idempotency ledger + latches, portfolio (cash/positions/ledger/
+        peak/last_price/breaker/trade seq/equity curve), execution
+        (pending/fill seq), data feed (last_final_ts + simulator price/
+        drift/RNG/bars), data-quality states (incl. calendar trust and
+        audit trail), regime hysteresis, and the bus histories (the only
+        "external" effect an aborted cycle must not leave behind -
+        the engine has no external subscribers; see pipeline.build_engine)."""
+        a = self.agents
+        pf, ex = a["portfolio"], a["execution"]
+        feed, dq, rg = a["data_feed"], a["data_quality"], a["regime"]
+        sim_state = {}
+        if getattr(feed, "sim", None) is not None:
+            for sym, st in feed.sim.state.items():
+                sim_state[sym] = {
+                    "price": st["price"], "drift": st["drift"],
+                    "rng_state": copy.deepcopy(
+                        st["rng"].bit_generator.state),
+                    "bars": st["bars"].copy(),
+                }
+        return {
+            "cycle": self.cycle, "cycles_run": self.cycles_run,
+            "cycles_skipped": self.cycles_skipped,
+            "last_bar_ts": dict(self.last_bar_ts),
+            "processed_events": dict(self.processed_events),
+            "execution_fault_latch": self.execution_fault_latch,
+            "dq_severity_prev": dict(getattr(self, "_dq_severity_prev", {})),
+            "pf_cash": pf.cash, "pf_peak": pf.peak_equity,
+            "pf_breaker": pf.breaker_tripped,
+            "pf_trade_seq": pf._trade_seq,
+            "pf_positions": copy.deepcopy(pf.positions),
+            "pf_trades": list(pf.trades),
+            "pf_last_price": dict(pf.last_price),
+            "pf_equity_curve": list(pf.equity_curve),
+            "ex_pending": copy.deepcopy(ex.pending),
+            "ex_fill_seq": ex.fill_seq,
+            "feed_last_final_ts": dict(feed.last_final_ts),
+            "sim_state": sim_state,
+            "dq_states": {s: st.to_dict() for s, st in dq.states.items()},
+            "regime_state": copy.deepcopy(rg._state),
+            "bus_lens": {t: len(d) for t, d in self.bus.history.items()},
+        }
+
+    def _txn_rollback(self, snap):
+        """Restore EVERYTHING the snapshot captured - the aborted cycle
+        leaves no partial financial trace (T110/T111)."""
+        a = self.agents
+        pf, ex = a["portfolio"], a["execution"]
+        feed, dq, rg = a["data_feed"], a["data_quality"], a["regime"]
+        self.cycle = snap["cycle"]
+        self.cycles_run = snap["cycles_run"]
+        self.cycles_skipped = snap["cycles_skipped"]
+        self.last_bar_ts = dict(snap["last_bar_ts"])
+        self.processed_events = dict(snap["processed_events"])
+        self.execution_fault_latch = snap["execution_fault_latch"]
+        self._dq_severity_prev = dict(snap["dq_severity_prev"])
+        pf.cash = snap["pf_cash"]
+        pf.peak_equity = snap["pf_peak"]
+        pf.breaker_tripped = snap["pf_breaker"]
+        pf._trade_seq = snap["pf_trade_seq"]
+        pf.positions = copy.deepcopy(snap["pf_positions"])
+        pf.trades = list(snap["pf_trades"])
+        pf.last_price = dict(snap["pf_last_price"])
+        pf.equity_curve = list(snap["pf_equity_curve"])
+        ex.pending = copy.deepcopy(snap["ex_pending"])
+        ex.fill_seq = snap["ex_fill_seq"]
+        feed.last_final_ts = dict(snap["feed_last_final_ts"])
+        if getattr(feed, "sim", None) is not None and snap["sim_state"]:
+            for sym, sst in snap["sim_state"].items():
+                st = feed.sim.state.get(sym)
+                if st is None:
                     continue
-                bars_by_sym[sym] = df
-                # the feed reports the last FINAL-bar timestamp (never a
-                # positional index) - this is the candle guard's key
-                raw_ts = out.get("last_bar_ts") if isinstance(out, dict) else None
-                ts_by_sym[sym] = raw_ts or (str(df.index[-1]) if len(df.index) else str(len(df)))
+                st["price"] = sst["price"]
+                st["drift"] = sst["drift"]
+                st["rng"].bit_generator.state = copy.deepcopy(sst["rng_state"])
+                st["bars"] = sst["bars"].copy()
+        from .contracts import DataQualityState
+        dq.states = {s: DataQualityState.from_dict(d)
+                     for s, d in snap["dq_states"].items()}
+        rg._state = copy.deepcopy(snap["regime_state"])
+        # bus histories: an ABORTED cycle must not leave published events
+        # behind (T114) - truncate every topic to its pre-transaction depth
+        for t, ln in snap["bus_lens"].items():
+            d = self.bus.history.get(t)
+            while d is not None and len(d) > ln:
+                d.pop()
 
-            # 2) mark EVERY position to market BEFORE any decision.
-            closes = {s: float(df["close"].iloc[-1])
-                      for s, df in bars_by_sym.items() if len(df)}
-            if closes:
-                pf.mark_to_market(closes)
+    def _check_cycle_invariants(self):
+        """v1.5.2 (spec 2.3 step 4): the final consistency check BEFORE
+        commit - a cycle that would commit a non-finite portfolio value
+        is aborted, never persisted."""
+        pf = self.agents["portfolio"]
+        if not math.isfinite(pf.cash):
+            raise RuntimeError(f"cycle invariant: non-finite cash {pf.cash!r}")
+        for s, p in pf.positions.items():
+            for k in ("qty", "avg"):
+                v = float(p.get(k, 0.0) or 0.0)
+                if not math.isfinite(v):
+                    raise RuntimeError(
+                        f"cycle invariant: non-finite {k} for {s} ({v!r})")
+        for t in pf.trades[-10:]:
+            v = float(t.get("price", 0.0) or 0.0)
+            if not math.isfinite(v):
+                raise RuntimeError(
+                    f"cycle invariant: non-finite ledger price ({v!r})")
+        eq = pf.equity_value()
+        if not math.isfinite(eq):
+            raise RuntimeError(f"cycle invariant: non-finite equity {eq!r}")
 
-            # v1.5.2 (spec P0-02): the guard/pending baselines are captured
-            # BEFORE any mutation. The v1.5.1 code captured them AFTER the
-            # candle-guard update below, so a guard-only advance was
-            # invisible to the before/after comparison and never
-            # checkpointed. The guard's own progress IS the change that
-            # must be saved.
-            pending_before = json.dumps(self.agents["execution"].pending,
-                                        sort_keys=True, default=str)
-            guard_before = json.dumps(self.last_bar_ts,
-                                      sort_keys=True, default=str)
-            trades_before = len(pf.trades)
-            breaker_before = pf.breaker_tripped
+    def _cycle_body(self):
+        self.cycle += 1
+        now = datetime.now(timezone.utc).isoformat()
+        pf = self.agents["portfolio"]
+        feed = self.agents["data_feed"]
 
-            # 3) candle guard + two-phase cycle (spec 4.1/4.7):
-            fresh = {}
-            for sym in self.config.symbols:
-                if sym not in bars_by_sym:
-                    continue
-                ts = ts_by_sym[sym]
-                if ts == self.last_bar_ts.get(sym):
-                    # same candle as last cycle: re-analysing it creates no
-                    # new information, only duplicate orders and duplicate
-                    # fills at a stale "next open".
-                    continue
-                self.last_bar_ts[sym] = ts
-                fresh[sym] = {"bars": bars_by_sym[sym], "ts": ts}
-            processed_any = bool(fresh)
-            # v1.5.1 gates travel with every context: a failed restore
-            # (P0-06) or a latched execution fault (P0-01) blocks entries
-            # THIS cycle while reduce/close stay allowed.
-            startup_ok = self.entries_allowed
-            ctxs = {}
-            for sym, info in fresh.items():
-                ctxs[sym] = {"agents": self.agents, "cycle": self.cycle,
-                             "symbol": sym, "time": now, "bars": info["bars"],
-                             "bars_override": True, "bar_ts": info["ts"],
-                             "phase": "fill",
-                             "startup_state_ok": startup_ok}
-            for sym, ctx in ctxs.items():
-                self.agents["orchestrator"].run(ctx)          # fill phase
-            # v1.5.1 (spec P0-04): ONE synchronized mark-to-market with
-            # ALL fresh closes - never per-symbol (intermediate peaks would
-            # mix prices and make the breaker order-dependent, T37/T38).
-            if ctxs:
-                pf.mark_to_market({s: float(ctx["bars"]["close"].iloc[-1])
-                                   for s, ctx in ctxs.items()})
-            for sym, ctx in ctxs.items():
-                ctx["phase"] = "decide"
-                self.agents["orchestrator"].run(ctx)          # decide phase
-            # v1.5.1 (spec P0-01): execution fault latch - a queue failure
-            # latches for the NEXT cycle; a clean fill+queue cycle clears it.
-            queue_failures = [c.get("execution_queue_failure") for c in ctxs.values()
-                              if c.get("execution_queue_failure")]
-            if queue_failures:
-                self.execution_fault_latch = True
-                self.journal("execution_queue_failure",
-                             {"error": str(queue_failures[0])[:200]})
-            elif ctxs and all(
-                    (c.get("execution_queue") or {}).get("status") == "success"
-                    for c in ctxs.values()):
-                self.execution_fault_latch = False
-            # v1.5.1 hardening (item 7): DQ severity transitions are
-            # journaled - the audit trail starts at the engine level so a
-            # blocked/degraded/recovered symbol is always explainable.
-            self._check_dq_transitions()
-            # v1.5.1 (spec P1-01): checkpoint after any fill or breaker
-            # change, not only on the 20-cycle cadence.
-            # v1.5.2 (spec P0-02): the checkpoint triggers are NAMED and
-            # centralised - the candle guard change alone is a sufficient
-            # trigger (bar_guard_advanced), the pending queue change alone
-            # is one (pending_order_changed). The save happens only at the
-            # END of a successful cycle, so a cycle that fails mid-way
-            # never persists a guard that jumped over an unprocessed event.
-            triggers = []
-            if len(pf.trades) != trades_before or pf.breaker_tripped != breaker_before:
-                triggers.append("state_change")
-            if json.dumps(self.agents["execution"].pending,
-                          sort_keys=True, default=str) != pending_before:
-                triggers.append("pending_order_changed")
-            if json.dumps(self.last_bar_ts,
-                          sort_keys=True, default=str) != guard_before:
-                triggers.append("bar_guard_advanced")
-            if triggers:
-                self.save_state(reason="+".join(triggers))
-            if processed_any:
-                self.cycles_run += 1
-            else:
-                self.cycles_skipped += 1
+        # 1) fetch/step the feed ONCE per symbol per cycle.
+        bars_by_sym, ts_by_sym = {}, {}
+        for sym in self.config.symbols:
+            fctx = {"agents": self.agents, "cycle": self.cycle,
+                    "symbol": sym, "time": now}
+            out = feed.run(fctx)
+            df = fctx.get("bars")
+            if df is None or len(df) == 0:
+                continue
+            bars_by_sym[sym] = df
+            # the feed reports the last FINAL-bar timestamp (never a
+            # positional index) - this is the candle guard's key
+            raw_ts = out.get("last_bar_ts") if isinstance(out, dict) else None
+            ts_by_sym[sym] = raw_ts or (str(df.index[-1]) if len(df.index) else str(len(df)))
 
-            self.agents["monitor"].run({"agents": self.agents, "cycle": self.cycle})
-            if self.cycle % 10 == 0:
-                self.agents["report"].run({"agents": self.agents})
-            if self.cycle % 20 == 0:
-                self.save_state(reason="periodic_20_cycles")
+        # 2) mark EVERY position to market BEFORE any decision.
+        closes = {s: float(df["close"].iloc[-1])
+                  for s, df in bars_by_sym.items() if len(df)}
+        if closes:
+            pf.mark_to_market(closes)
+
+        # v1.5.2 (spec P0-02): the guard/pending baselines are captured
+        # BEFORE any mutation. The v1.5.1 code captured them AFTER the
+        # candle-guard update below, so a guard-only advance was
+        # invisible to the before/after comparison and never
+        # checkpointed. The guard's own progress IS the change that
+        # must be saved.
+        pending_before = json.dumps(self.agents["execution"].pending,
+                                    sort_keys=True, default=str)
+        guard_before = json.dumps(self.last_bar_ts,
+                                  sort_keys=True, default=str)
+        trades_before = len(pf.trades)
+        breaker_before = pf.breaker_tripped
+
+        # 3) candle guard + idempotency + two-phase cycle (spec 4.1/4.7):
+        fresh = {}
+        event_ids = {}
+        for sym in self.config.symbols:
+            if sym not in bars_by_sym:
+                continue
+            ts = ts_by_sym[sym]
+            eid = _event_id(sym, ts)
+            # same candle as last cycle, OR an event the idempotency
+            # ledger already committed (retry after abort/restart):
+            # re-analysing it creates no new information, only duplicate
+            # orders and duplicate fills (spec 2.3 idempotency, T115).
+            if ts == self.last_bar_ts.get(sym) or eid in self.processed_events:
+                continue
+            self.last_bar_ts[sym] = ts
+            event_ids[sym] = eid
+            fresh[sym] = {"bars": bars_by_sym[sym], "ts": ts}
+        processed_any = bool(fresh)
+        # v1.5.1 gates travel with every context: a failed restore
+        # (P0-06), a latched execution fault (P0-01) or an unpersisted
+        # committed state (v1.5.2 durable-commit-pending) blocks entries
+        # THIS cycle while reduce/close stay allowed.
+        startup_ok = self.entries_allowed
+        ctxs = {}
+        for sym, info in fresh.items():
+            ctxs[sym] = {"agents": self.agents, "cycle": self.cycle,
+                         "symbol": sym, "time": now, "bars": info["bars"],
+                         "bars_override": True, "bar_ts": info["ts"],
+                         "event_id": event_ids[sym],
+                         "phase": "fill",
+                         "startup_state_ok": startup_ok}
+        for sym, ctx in ctxs.items():
+            self.agents["orchestrator"].run(ctx)          # fill phase
+        # v1.5.1 (spec P0-04): ONE synchronized mark-to-market with
+        # ALL fresh closes - never per-symbol (intermediate peaks would
+        # mix prices and make the breaker order-dependent, T37/T38).
+        if ctxs:
+            pf.mark_to_market({s: float(ctx["bars"]["close"].iloc[-1])
+                               for s, ctx in ctxs.items()})
+        for sym, ctx in ctxs.items():
+            ctx["phase"] = "decide"
+            self.agents["orchestrator"].run(ctx)          # decide phase
+        # v1.5.1 (spec P0-01): execution fault latch - a queue failure
+        # latches for the NEXT cycle; a clean fill+queue cycle clears it.
+        queue_failures = [c.get("execution_queue_failure") for c in ctxs.values()
+                          if c.get("execution_queue_failure")]
+        if queue_failures:
+            self.execution_fault_latch = True
+            self.journal("execution_queue_failure",
+                         {"error": str(queue_failures[0])[:200]})
+        elif ctxs and all(
+                (c.get("execution_queue") or {}).get("status") == "success"
+                for c in ctxs.values()):
+            self.execution_fault_latch = False
+        # v1.5.1 hardening (item 7): DQ severity transitions are
+        # journaled - the audit trail starts at the engine level so a
+        # blocked/degraded/recovered symbol is always explainable.
+        self._check_dq_transitions()
+
+        # v1.5.2 (spec P0-08): COMMIT POINT - every stage succeeded and
+        # the portfolio invariants held; register the cycle's market
+        # events in the idempotency ledger (bounded to 2000 - spec 8.3:
+        # rotation must not drop evidence a 300-cycle audit still
+        # traces) and journal the commit. From here a retry is a NO-OP
+        # for these events.
+        self._check_cycle_invariants()
+        committed_ids = list(event_ids.values())
+        for eid in committed_ids:
+            self.processed_events[eid] = now
+        while len(self.processed_events) > 2000:
+            self.processed_events.pop(next(iter(self.processed_events)))
+        self.journal("cycle_committed", {"events": committed_ids,
+                                         "cycle": self.cycle})
+
+        # v1.5.1 (spec P1-01): checkpoint after any fill or breaker
+        # change, not only on the 20-cycle cadence.
+        # v1.5.2 (spec P0-02): the checkpoint triggers are NAMED and
+        # centralised - the candle guard change alone is a sufficient
+        # trigger (bar_guard_advanced), the pending queue change alone
+        # is one (pending_order_changed). The save happens only at the
+        # END of a successful cycle, so a cycle that fails mid-way
+        # never persists a guard that jumped over an unprocessed event.
+        # v1.5.2 (spec 2.3): a durable-commit-pending state retries the
+        # save EVERY cycle until a snapshot lands (T113).
+        triggers = []
+        if len(pf.trades) != trades_before or pf.breaker_tripped != breaker_before:
+            triggers.append("state_change")
+        if json.dumps(self.agents["execution"].pending,
+                      sort_keys=True, default=str) != pending_before:
+            triggers.append("pending_order_changed")
+        if json.dumps(self.last_bar_ts,
+                      sort_keys=True, default=str) != guard_before:
+            triggers.append("bar_guard_advanced")
+        if triggers or self.durable_commit_pending:
+            self.save_state(reason="+".join(triggers)
+                            or "durable_commit_retry")
+        if processed_any:
+            self.cycles_run += 1
+        else:
+            self.cycles_skipped += 1
+
+        # observational layers (health snapshot, periodic report) run
+        # AFTER the commit - they read committed state only.
+        self.agents["monitor"].run({"agents": self.agents, "cycle": self.cycle})
+        if self.cycle % 10 == 0:
+            self.agents["report"].run({"agents": self.agents})
+        if self.cycle % 20 == 0:
+            self.save_state(reason="periodic_20_cycles")
 
     def step(self):
         """One scheduler tick: the scheduler agent triggers a full cycle.
@@ -850,8 +1188,9 @@ class Engine:
         stale = []
         closed_ok = []
         calendar_unknown = []
+        calendar_unproven = []
         now = time.time()
-        from .sessions import session_context
+        from .sessions import session_assessment
         for sym in self.config.symbols:
             last = feed.last_final_ts.get(sym)
             if last is None:
@@ -861,17 +1200,23 @@ class Engine:
                 import pandas as pd
                 ts = pd.Timestamp(last)
                 age_min = (pd.Timestamp.now(tz="UTC") - ts).total_seconds() / 60.0
-                state, _ = session_context(
-                    self.config.symbol_class.get(sym, ""))
-                # v1.5.2 (spec P0-03): an UNKNOWN calendar proves nothing
-                # about freshness - it is neither "closed" nor "stale",
-                # it is UNPROVEN, reported separately (fail-closed abstention).
-                if state == "unknown_class":
+                # v1.5.2 (spec P0-09/T125): the SINGLE structured
+                # assessment drives the health facts - calendar_unproven
+                # (partial/unknown trust) is reported as its OWN reason,
+                # described as missing calendar EVIDENCE, never as corrupt
+                # OHLC or stale data (3.7).
+                ass = session_assessment(self.config.symbol_class.get(sym, ""))
+                trust = ass["calendar_trust"]
+                if trust == "unknown":
                     calendar_unknown.append(sym)
-                elif state != "open":
+                    calendar_unproven.append(f"{sym}:no_template")
+                    continue
+                if trust == "partial":
+                    calendar_unproven.append(f"{sym}:outside_holiday_coverage")
+                if ass["state"] != "open":
                     # v1.5.1 (spec P1-06): a correctly closed market is NOT
                     # stale data - reported separately, never critical.
-                    closed_ok.append(f"{sym}:{state}")
+                    closed_ok.append(f"{sym}:{ass['state']}")
                 elif age_min > self.config.staleness_limit_bars * self.config.bar_minutes:
                     stale.append(f"{sym}:{age_min:.0f}m")
             except Exception:
@@ -879,8 +1224,17 @@ class Engine:
         checks["stale_data"] = stale
         checks["market_closed"] = closed_ok
         checks["calendar_unknown"] = calendar_unknown
+        checks["calendar_unproven"] = calendar_unproven
+        if calendar_unproven:
+            reasons.append("calendar_unproven:" + ",".join(calendar_unproven))
         if stale:
             reasons.append("stale_data:" + ",".join(stale))
+        if self.last_persist_error:
+            checks["persist_error"] = self.last_persist_error
+            reasons.append("persistence:" + self.last_persist_error)
+        if self.durable_commit_pending:
+            checks["durable_commit_pending"] = True
+            reasons.append("durable_commit_pending")
         if self.last_persist_error:
             checks["persist_error"] = self.last_persist_error
             reasons.append("persistence:" + self.last_persist_error)
@@ -972,8 +1326,9 @@ class Engine:
                 # state are first-class snapshot fields the dashboard can
                 # show instead of guessing.
                 "mode": "OBSERVE" if not self.entries_allowed else "PAPER",
-                "mode_note": ("SAFE mode: entries blocked (failed restore or "
-                              "execution/scheduler fault latch) - reduce/close "
+                "mode_note": ("SAFE mode: entries blocked (failed restore, "
+                              "execution/scheduler fault latch, or an "
+                              "unpersisted committed state) - reduce/close "
                               "remain possible" if not self.entries_allowed
                               else "normal paper/simulation operation"),
                 "pending_orders": dict(self.agents["execution"].pending),
