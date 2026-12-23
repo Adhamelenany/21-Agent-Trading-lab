@@ -20,6 +20,9 @@ failures can never be mistaken for votes.
 """
 import time
 
+from .validation import (_finite_int, _finite_num, _parse_ts_str,
+                         _str_list)
+
 SEVERITY_ORDER = {"ok": 0, "warn": 1, "degraded": 2, "blocked": 3}
 
 AGENT_STATUSES = ("success", "abstain", "error", "skipped")
@@ -85,8 +88,17 @@ class DataQualityState:
         # verified | partial | unknown | not_applicable. The default is
         # "not_applicable" so replay/backtest pipelines that never run
         # the live staleness branch are NOT calendar-gated; the DQ agent
-        # sets the real value on every LIVE validation pass.
+        # sets the real value on every LIVE validation pass, and RESETS
+        # it to "unknown" at the START of every live assessment (spec
+        # FIC-03: a live evaluation never starts from not_applicable and
+        # never inherits verified from a previous cycle).
         self.calendar_trust = "not_applicable"
+        # FIC-03 5.4.5: session/coverage are SEPARATE facts from trust
+        # (verified does not mean open; not_applicable does not exempt
+        # freshness). The risk decision carries them for auditability.
+        self.session_state = None
+        self.calendar_coverage = None
+        self.calendar_assessed_at = None
 
     def _audit(self, event, **detail):
         self.audit.append({"t": time.time(), "event": event, **detail})
@@ -190,34 +202,94 @@ class DataQualityState:
                 # v1.5.2 (spec P0-09): the calendar trust travels with the
                 # state so the risk gate survives a restart (T125)
                 "calendar_trust": self.calendar_trust,
+                # FIC-03: the separated calendar facts travel with the
+                # state (the risk decision cites them; a restart keeps
+                # the last assessed session evidence for audit).
+                "session_state": self.session_state,
+                "calendar_coverage": self.calendar_coverage,
+                "calendar_assessed_at": self.calendar_assessed_at,
                 # v1.5.1 hardening (item 7): the audit trail persists with
                 # the state (bounded to the last 10 entries per record)
                 "audit": list(self.audit[-10:])}
 
     @classmethod
     def from_dict(cls, d):
-        """Restore a persisted state (spec P1-01); unknown shapes reject."""
+        """Restore a persisted state (spec P1-01 + FIC-06): EVERY field
+        passes the SHARED central validators (engine/validation.py) -
+        no scattered float()/int() casts. NaN/Infinity/bool/negative
+        values, non-string list items, non-dict audit entries and
+        unparseable audit timestamps REFUSE THE WHOLE RECORD (fail-
+        closed; the engine then refuses the full restore into SAFE mode
+        instead of applying a half-recovered state). Unknown shapes
+        reject."""
         if not isinstance(d, dict) or "symbol" not in d:
             raise ValueError("invalid DataQualityState record")
-        st = cls(d["symbol"])
+        symbol = d["symbol"]
+        if not isinstance(symbol, str) or not symbol.strip():
+            raise ValueError("DQ symbol must be a non-empty string")
+        st = cls(symbol)
         if d.get("severity") not in ("ok", "warn", "degraded", "blocked", None):
             raise ValueError("invalid DQ severity")
         st.severity = d.get("severity") or "ok"
         if d.get("status") not in ("raw_valid", "cleaned_usable", "degraded", "blocked", None):
             raise ValueError("invalid DQ status")
         st.status = d.get("status") or "raw_valid"
-        st.reason_codes = list(d.get("reason_codes") or [])
-        st.affected_features = list(d.get("affected_features") or [])
-        st.repaired_fields = list(d.get("repaired_fields") or [])
-        st.freshness_age = float(d.get("freshness_age") or 0.0)
-        st.consecutive_good_bars = int(d.get("consecutive_good_bars") or 0)
+        # FIC-06 8.2.5: list-of-string fields validate their ITEMS - a
+        # non-string item is corrupt state, never silently coerced.
+        st.reason_codes = _str_list(d.get("reason_codes"), "DQ reason_codes")
+        st.affected_features = _str_list(d.get("affected_features"),
+                                         "DQ affected_features")
+        st.repaired_fields = _str_list(d.get("repaired_fields"),
+                                       "DQ repaired_fields")
+        # FIC-06 8.2.2/8.2.3: central validators - finite, non-negative;
+        # an integer that is not bool and not fractional.
+        st.freshness_age = _finite_num(d.get("freshness_age", 0.0),
+                                       "DQ freshness_age", allow_negative=False)
+        st.consecutive_good_bars = _finite_int(d.get("consecutive_good_bars", 0),
+                                               "DQ consecutive_good_bars")
         # v1.5.2 (spec P0-09): calendar_trust restore - unknown values are
         # rejected as corrupt (fail-closed), not silently defaulted.
         trust = d.get("calendar_trust", "not_applicable")
         if trust not in ("verified", "partial", "unknown", "not_applicable"):
             raise ValueError("invalid DQ calendar_trust")
         st.calendar_trust = trust
-        # v1.5.1 hardening (item 7): restore the audit trail (only dict
-        # entries are accepted; anything else is dropped, not trusted)
-        st.audit = [a for a in (d.get("audit") or []) if isinstance(a, dict)][-20:]
+        # FIC-03: the separated session facts validate against their
+        # closed enums (None stays None - an old record legitimately has
+        # no assessment yet).
+        sess = d.get("session_state")
+        if sess is not None and sess not in (
+                "open", "closed_weekend", "closed_holiday",
+                "closed_overnight", "unknown_class"):
+            raise ValueError("invalid DQ session_state")
+        st.session_state = sess
+        cov = d.get("calendar_coverage")
+        if cov is not None and cov not in (
+                "full", "partial", "none", "not_applicable"):
+            raise ValueError("invalid DQ calendar_coverage")
+        st.calendar_coverage = cov
+        ass_at = d.get("calendar_assessed_at")
+        if ass_at is not None:
+            _parse_ts_str(ass_at, "DQ calendar_assessed_at")
+        st.calendar_assessed_at = ass_at
+        # FIC-06 8.2.6: the audit trail is validated, not filtered - a
+        # non-dict entry, a missing/unparseable timestamp or a non-string
+        # event REFUSES the record (the caller enters SAFE mode and keeps
+        # a diagnostic copy) instead of silently dropping the evidence.
+        audit = []
+        for i, a in enumerate(d.get("audit") or []):
+            if not isinstance(a, dict):
+                raise ValueError(f"DQ audit[{i}] is not a dict")
+            t = a.get("t")
+            if t is None:
+                raise ValueError(f"DQ audit[{i}] has no timestamp")
+            try:
+                float(t)
+                if float(t) != float(t):   # NaN check
+                    raise ValueError("NaN timestamp")
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"DQ audit[{i}] timestamp unparseable") from exc
+            if not isinstance(a.get("event"), str):
+                raise ValueError(f"DQ audit[{i}] event is not a string")
+            audit.append(a)
+        st.audit = audit[-20:]
         return st
