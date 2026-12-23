@@ -72,10 +72,22 @@ class DataQualityState:
         self.reset_reason = None
         self.reset_by = None
         self.reset_at = None
+        # v1.5.1 hardening (item 7): bounded AUDIT TRAIL - every severity
+        # raise, recovery step-down and explicit reset is recorded with a
+        # timestamp so any blocked/degraded symbol is always explainable.
+        # The trail travels inside to_dict/from_dict and therefore PERSISTS
+        # across restarts (max 20 entries, oldest dropped).
+        self.audit = []
+
+    def _audit(self, event, **detail):
+        self.audit.append({"t": time.time(), "event": event, **detail})
+        if len(self.audit) > 20:
+            self.audit = self.audit[-20:]
 
     def raise_severity(self, severity, reason_code, affected_features=None,
                        repaired=None, status=None):
-        if SEVERITY_ORDER.get(severity, 0) > SEVERITY_ORDER[self.severity]:
+        raised = SEVERITY_ORDER.get(severity, 0) > SEVERITY_ORDER[self.severity]
+        if raised:
             self.severity = severity
         if status is not None:
             order = {"raw_valid": 0, "cleaned_usable": 1, "degraded": 2, "blocked": 3}
@@ -90,6 +102,9 @@ class DataQualityState:
             if f not in self.repaired_fields:
                 self.repaired_fields.append(f)
         self.updated_at = time.time()
+        if raised:
+            self._audit("severity_raised", severity=severity,
+                        reason_code=reason_code)
 
     def note_clean_bar(self):
         """A clean validation pass: count consecutive good bars (P1-02)."""
@@ -104,6 +119,7 @@ class DataQualityState:
             return False
         order = ["ok", "warn", "degraded", "blocked"]
         idx = order.index(self.severity)
+        old_severity = self.severity
         self.severity = order[idx - 1]
         status_order = ["raw_valid", "cleaned_usable", "degraded", "blocked"]
         sidx = status_order.index(self.status)
@@ -120,10 +136,14 @@ class DataQualityState:
                 if f in self.affected_features:
                     self.affected_features.remove(f)
         self.updated_at = time.time()
+        self._audit("recovered", from_severity=old_severity,
+                    to_severity=self.severity,
+                    clean_bars=required_good_bars, by=by)
         return True
 
     def explicit_reset(self, by="manual", reason="operator reset"):
         """Documented manual reset (P1-02): who/when/why recorded."""
+        old_severity = self.severity
         self.severity = "ok"
         self.status = "raw_valid"
         self.reason_codes = []
@@ -134,6 +154,8 @@ class DataQualityState:
         self.reset_by = by
         self.reset_at = time.time()
         self.updated_at = time.time()
+        self._audit("explicit_reset", from_severity=old_severity,
+                    by=by, reason=reason)
 
     def blocks_new_entries(self):
         """Spec 4.6: corrupt OHLC / non-finite prices / duplicate
@@ -155,7 +177,10 @@ class DataQualityState:
                 "repaired_fields": list(self.repaired_fields),
                 "freshness_age": round(self.freshness_age, 3),
                 "consecutive_good_bars": int(self.consecutive_good_bars),
-                "reset_reason": self.reset_reason}
+                "reset_reason": self.reset_reason,
+                # v1.5.1 hardening (item 7): the audit trail persists with
+                # the state (bounded to the last 10 entries per record)
+                "audit": list(self.audit[-10:])}
 
     @classmethod
     def from_dict(cls, d):
@@ -174,4 +199,7 @@ class DataQualityState:
         st.repaired_fields = list(d.get("repaired_fields") or [])
         st.freshness_age = float(d.get("freshness_age") or 0.0)
         st.consecutive_good_bars = int(d.get("consecutive_good_bars") or 0)
+        # v1.5.1 hardening (item 7): restore the audit trail (only dict
+        # entries are accepted; anything else is dropped, not trusted)
+        st.audit = [a for a in (d.get("audit") or []) if isinstance(a, dict)][-20:]
         return st
