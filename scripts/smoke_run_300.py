@@ -398,7 +398,15 @@ def check_invariants(engine, res):
         sign = 1.0 if t.get("side") == "buy" else -1.0
         expected_price = float(ref) + sign * float(sbps) / 1e4 * float(ref)
         got_price = float(t.get("price") or 0.0)
-        if abs(expected_price - got_price) > max(1e-9, abs(ref) * 1e-8):
+        # tolerance: the LEDGER rounds every fill price to 6 decimals
+        # (portfolio contract) - |round(x,6) - x| <= 5e-7 - so the
+        # recomputation tolerance is 1e-6 ABSOLUTE (rounding + float
+        # noise), tight enough that any planted price mutation >= 1e-5
+        # fails and loose enough for the declared 6-decimal storage.
+        # The earlier per-price relative tolerance (ref*1e-8) was tighter
+        # than the storage rounding for sub-10 prices (EUR/USD ~1.08) and
+        # false-failed on clean data (found by the first 300-cycle run).
+        if abs(expected_price - got_price) > 1e-6:
             slip_bad.append({"fill_id": t.get("fill_id"),
                              "ref_price": ref, "slippage_bps": sbps,
                              "expected": round(expected_price, 6),
@@ -533,7 +541,7 @@ def main():
           f"- run_id: `{run_id}`",
           f"- window: {t0.isoformat()} -> {t1.isoformat()} "
           f"({doc['identity']['duration_sec']}s)",
-          f"- commit: `{doc['identity']['commit']} `"
+          f"- commit: `{doc['identity']['commit']}` "
           f"(branch {doc['identity']['branch']}, "
           f"work_tree_before_test {tree['state']} "
           f"[staged={tree.get('staged')} modified={tree.get('modified')} "
