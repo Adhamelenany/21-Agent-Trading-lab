@@ -161,7 +161,25 @@ class DataQualityAgent(BaseAgent):
             # freshness is UNPROVEN, the decision is fail-closed
             # (spec 5.3c: at-tafattul 'an al-qarar), and the abstention is
             # REPORTED (calendar_unknown), never silently skipped.
+            # FIC-03 5.3/5.4 (fail-closed): EVERY live evaluation RESETS
+            # the trust to "unknown" FIRST - a live assessment never
+            # starts from not_applicable and never inherits verified from
+            # a previous cycle. It is set to the assessed value ONLY after
+            # a successful assessment; ANY exception (session_assessment,
+            # normalisation, asset-class lookup) produces
+            # calendar_trust="unknown" + reason code calendar_assessment_error
+            # - the old `except ...: pass` left the PREVIOUS cycle's trust
+            # standing and turned an unprovable calendar into an implicit
+            # entry permission. not_applicable in live mode comes ONLY
+            # from a successful assessment of a class the contract exempts
+            # (crypto) - it never exempts freshness/provider checks.
             if not ctx.get("replay"):
+                st.calendar_trust = "unknown"
+                st.session_state = "unknown_class"
+                st.calendar_coverage = None
+                st.calendar_assessed_at = datetime.now(timezone.utc).isoformat()
+                if "calendar_assessment_error" in st.reason_codes:
+                    st.reason_codes.remove("calendar_assessment_error")
                 try:
                     last = df.index[-1]
                     if last.tzinfo is None:
@@ -191,6 +209,8 @@ class DataQualityAgent(BaseAgent):
                     # risk manager turns partial/unknown into an entry gate.
                     ass = session_assessment(asset_class, dq_now)
                     st.calendar_trust = ass["calendar_trust"]
+                    st.session_state = ass["state"]
+                    st.calendar_coverage = ass["calendar_coverage"]
                     if ass["calendar_trust"] == "unknown":
                         issues["calendar_unknown"] = 1
                     if ass["calendar_trust"] in ("partial", "unknown"):
@@ -214,8 +234,34 @@ class DataQualityAgent(BaseAgent):
                         grace = max(5 * median, pd.Timedelta(minutes=5))
                         if dq_now - last > grace:
                             issues["stale_bar"] = 1
-                except (TypeError, ValueError, IndexError):
-                    pass  # exotic index -> skip staleness, never crash the pipeline
+                except Exception as exc:
+                    # FIC-03 5.3: ANY assessment failure is an auditable
+                    # ABSTENTION (unknown trust), never a skipped check and
+                    # never a stale value from a previous cycle. The
+                    # exception is recorded on the state; no fresh entry
+                    # decision can be born from an unprovable calendar.
+                    st.calendar_trust = "unknown"
+                    st.session_state = "unknown_class"
+                    st.calendar_coverage = None
+                    issues["calendar_unknown"] = 1
+                    issues["calendar_unproven"] = 1
+                    if "calendar_unproven" not in st.reason_codes:
+                        st.reason_codes.append("calendar_unproven")
+                    if "calendar_assessment_error" not in st.reason_codes:
+                        st.reason_codes.append("calendar_assessment_error")
+                    st._audit("calendar_assessment_error",
+                              error=f"{type(exc).__name__}: {exc}"[:120])
+        elif not ctx.get("replay") and rows_in > 0 and \
+                all(c in df.columns for c in CORE):
+            # FIC-03 5.4.2: a LIVE frame whose index is NOT a
+            # DatetimeIndex cannot prove freshness - trust is unknown
+            # (fail-closed), never not_applicable and never stale-verified.
+            st.calendar_trust = "unknown"
+            st.session_state = "unknown_class"
+            issues["calendar_unknown"] = 1
+            issues["calendar_unproven"] = 1
+            if "calendar_unproven" not in st.reason_codes:
+                st.reason_codes.append("calendar_unproven")
 
         # v1.4: a DatetimeIndex is PRESERVED end to end. The unconditional
         # reset_index silently broke every session-aware feature downstream
