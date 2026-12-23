@@ -74,120 +74,30 @@ from .config import SEMANTICS_VERSION
 
 
 # ------------------------------------------------------------------
-# v1.5.2 (spec P0-01): CENTRAL validation helpers. Every numeric field
-# of a restored state passes through ONE of these - never a scattered
-# float()/int() cast, which silently accepts NaN, Infinity, bools
-# (bool is a subclass of int) and numeric-looking garbage strings.
+# v1.5.2 Final Integrity Closure (spec FIC-06): the validation helpers
+# moved to engine/validation.py - THE shared module used by the engine
+# AND DataQualityState.from_dict (no scattered float()/int() casts).
+# The historical engine-level names stay importable for compatibility.
 # ------------------------------------------------------------------
 
-_NUM_RE = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$")
+from .validation import (_finite_int, _finite_num, _iso_utc, _norm_ts,  # noqa: F401
+                         _parse_ts_str, _reject_json_constant, _strict_bool,
+                         EVENT_ID_VERSION, make_event_id, migrate_legacy_event_id,
+                         parse_event_id)
+
 _FILL_ID_RE = re.compile(r"^F(\d{6,})$")
 _TRADE_ID_RE = re.compile(r"^T(\d{4,})$")
 
 
-def _event_id(symbol, bar_ts, timeframe="1m"):
-    """v1.5.2 (spec 2.3): the STABLE identity of one market event - the
-    symbol, its timeframe and the FINAL candle timestamp. This id (not
-    fill_id, which identifies the fill) drives idempotency: a committed
-    event is never re-analysed, re-decided or re-filled, on retry or
-    after restart. `ts` is stringified so the key is JSON-stable."""
-    return f"{symbol}|{timeframe}|{bar_ts}"
-
-
-def _finite_num(value, field, allow_negative=True, allow_zero=True):
-    """Validate ONE numeric state field and return it as a finite float.
-
-    Rejects (with a field-specific message, no state is touched):
-    - NaN / +Infinity / -Infinity (in JSON literals OR numeric strings);
-    - bools (bool is a subclass of int in Python - 1 == True would pass
-      a plain float() cast);
-    - empty or non-numeric strings;
-    - non-number types (dict/list/None).
-    Domain bounds (allow_negative / allow_zero) follow the CONTRACT of
-    the field, not a blanket positivity rule: position quantities are
-    signed (the sign IS the side), pending-order quantities are positive
-    because the side travels in its own field (spec P0-01 3.2c)."""
-    if isinstance(value, bool):
-        raise ValueError(f"{field}: bool is not a valid number")
-    if isinstance(value, str):
-        if not value.strip():
-            raise ValueError(f"{field}: empty string is not a number")
-        if not _NUM_RE.match(value.strip()):
-            raise ValueError(f"{field}: {value[:40]!r} is not a plain number")
-        value = float(value)
-    if not isinstance(value, (int, float)):
-        raise ValueError(f"{field}: {type(value).__name__} is not a number")
-    v = float(value)
-    if not math.isfinite(v):
-        raise ValueError(f"{field}: non-finite value (NaN/Infinity)")
-    if not allow_negative and v < 0:
-        raise ValueError(f"{field}: negative value violates the field contract")
-    if not allow_zero and v == 0:
-        raise ValueError(f"{field}: zero value violates the field contract")
-    return v
-
-
-def _finite_int(value, field, allow_negative=False):
-    """Validate an integer state field (rejects bools and float debris)."""
-    if isinstance(value, bool):
-        raise ValueError(f"{field}: bool is not a valid integer")
-    if isinstance(value, str):
-        if not re.match(r"^[+-]?\d+$", value.strip()):
-            raise ValueError(f"{field}: {value[:40]!r} is not an integer")
-        value = int(value)
-    if isinstance(value, float):
-        if not math.isfinite(value) or value != int(value):
-            raise ValueError(f"{field}: {value!r} is not an integer")
-        value = int(value)
-    if not isinstance(value, int):
-        raise ValueError(f"{field}: {type(value).__name__} is not an integer")
-    if not allow_negative and value < 0:
-        raise ValueError(f"{field}: negative value violates the field contract")
-    return value
-
-
-def _parse_ts_str(value, field):
-    """A persisted timestamp must be a non-empty string that pandas can
-    parse - unparseable garbage is refused, never trusted."""
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{field}: timestamp must be a non-empty string")
-    try:
-        import pandas as _pd
-        _pd.Timestamp(value)
-    except Exception as exc:
-        raise ValueError(f"{field}: unparseable timestamp {value[:40]!r}") from exc
-    return value
-
-
-def _strict_bool(value, field):
-    """v1.5.2 (spec P0-10, T131): a persisted BOOLEAN is true/false ONLY.
-    Python's bool() accepts the STRING "false" as True and coerces 0/1 -
-    both silently flip engine state. The field contract wins."""
-    if not isinstance(value, bool):
-        raise ValueError(f"{field}: {value!r} is not a JSON boolean "
-                         "(true/false only - no 0/1, no \"false\" strings)")
-    return value
-
-
-def _norm_ts(value, field):
-    """v1.5.2 (spec P0-10, T134): normalise a persisted timestamp to an
-    aware UTC pandas Timestamp. A NAIVE stamp is interpreted as UTC (the
-    documented historical convention of this state file). Comparison can
-    therefore never hit the naive/aware TypeError - an unparseable value
-    is a REFUSAL, never a silently skipped check."""
-    import pandas as _pd
-    ts = _pd.Timestamp(value)
-    if ts.tzinfo is None:
-        ts = ts.tz_localize("UTC")
-    return ts.tz_convert("UTC")
-
-
-def _reject_json_constant(name):
-    """Strict JSON decode (spec P0-01 3.2a): Python's json module ACCEPTS
-    the non-standard literals NaN / Infinity / -Infinity by default, so a
-    corrupt file could smuggle non-finite floats past the parser. With
-    parse_constant wired to this hook they abort the load instead."""
-    raise ValueError(f"non-standard JSON constant {name} in state file")
+def _event_id(symbol, bar_ts, timeframe):
+    """v1.5.2 Final Integrity Closure (spec FIC-02): the STABLE identity
+    of one market event - evt:v2|SYMBOL|TIMEFRAME|TIMESTAMP. The
+    timeframe is MANDATORY (no default): the old `timeframe="1m"` default
+    silently stamped a 5m/15m/60m event with a 1m identity whenever a
+    caller forgot the argument (spec 4.1). The timestamp is normalised
+    to UTC so naive/aware equivalents share ONE identity. `ts` is
+    stringified so the key is JSON-stable."""
+    return make_event_id(symbol, bar_ts, timeframe)
 
 
 def _preserve_corrupt_state(path, note):
@@ -207,13 +117,19 @@ def _preserve_corrupt_state(path, note):
 # migration is explicit: the new fields simply default to empty. Any
 # other version is refused (no partial restore, trading stays blocked).
 # v1.5.2 (spec P0-08/P0-13): schema 4 adds the idempotency ledger
-# (processed_events) and the v1.5.2 semantics identity. Migrations are
-# explicit: 2 (v1.5) and 3 (v1.5.1) both upgrade with defaults for the
-# new fields; anything else is refused (SAFE mode).
-STATE_SCHEMA_VERSION = 4
+# (processed_events) and the v1.5.2 semantics identity.
+# v1.5.2 Final Integrity Closure (spec FIC-01/02/12): schema 5 adds the
+# monotonic per-(symbol,timeframe) bar WATERMARKS, the event counters
+# and the execution order_seq; the persisted event ids are explicitly
+# re-encoded from the legacy 3-field format to the versioned evt:v2
+# identity (lossless - same three fields, timestamp re-normalised UTC).
+# All migrations are explicit; anything else is refused (SAFE mode).
+STATE_SCHEMA_VERSION = 5
 MIGRATIONS = {
-    2: "v2->v4: add last_bar_ts/dq_states/regime_state/latches/processed_events (defaults)",
-    3: "v3->v4: add processed_events idempotency ledger (defaults)",
+    2: "v2->v5: add last_bar_ts/dq_states/regime_state/latches/processed_events (defaults)",
+    3: "v3->v5: add processed_events idempotency ledger (defaults)",
+    4: "v4->v5: event ids re-encoded to evt:v2 (lossless, explicit) + "
+       "bar_watermarks/event counters/order_seq added (defaults)",
 }
 # v1.5.2 (spec P0-13): semantics strings of PREVIOUS engines whose state
 # is migrated EXPLICITLY (positions/ledger preserved, pending orders
@@ -221,6 +137,12 @@ MIGRATIONS = {
 # SAFE mode.
 PREV_SEMANTICS = {
     "v1.5.1-staged-risk-decision-batch-mtm-leg-lifecycle-fail-closed-quorum",
+    # v1.5.2 Final Integrity Closure (spec FIC-12): the semantics this
+    # closure REPLACES. Its states migrate EXPLICITLY (positions/ledger
+    # preserved; event ids re-encoded to evt:v2; watermarks seeded from
+    # the migrated last_committed events; pending orders preserved - the
+    # v1.5.2 provenance contract still applies to them).
+    "v1.5.2-event-clock-fill-provenance-calendar-gates-transactional-cycle",
 }
 
 
@@ -266,6 +188,29 @@ class Engine:
         #   snapshot lands on disk (spec 2.3 "سياسة فشل الحفظ").
         self.processed_events = {}
         self.durable_commit_pending = False
+        # v1.5.2 Final Integrity Closure (spec FIC-01): the LONG-TERM
+        # ordering barrier per (symbol, timeframe) - "sym|tf" -> ISO UTC
+        # ts of the last COMMITTED event. Unlike the bounded
+        # processed_events ledger (rotated at 2000), the watermark NEVER
+        # forgets: an old event re-arriving after ledger rotation is
+        # still rejected as LATE. It advances only inside the cycle
+        # transaction (rolled back on abort, persisted with the state).
+        self.bar_watermarks = {}
+        # FIC-01 3.3.8: the event classification counters are first-class
+        # health facts (totals over the engine's lifetime).
+        self.event_counters = {"new": 0, "duplicate": 0, "late": 0,
+                               "invalid": 0, "revision": 0}
+        # FIC-05: cycle-transaction identity + commit/abort bookkeeping.
+        self.cycle_attempts_total = 0
+        self.cycle_aborts_total = 0
+        self.post_commit_errors_total = 0
+        self.cycle_transaction_status = "idle"
+        self.last_transaction_id = None
+        self.last_commit_ts = None
+        self.last_durable_commit_ts = None
+        self.last_abort = None
+        self.last_feed_meta = {}
+        self._txn_committed = False
         self._load_state()
 
     # ---------------- persistence ----------------
@@ -577,13 +522,61 @@ class Engine:
             # v1.5.2 (spec P0-08): the idempotency ledger - committed
             # event ids travel with the state (bounded), so a retry
             # after a restart can never re-process a committed event.
+            # FIC-02 4.3.5/4.3.6 + FIC-12: every id must match the
+            # versioned evt:v2 identity; LEGACY 3-field ids from older
+            # deployments are re-encoded EXPLICITLY (lossless migration,
+            # journaled + noted - never a silent reinterpretation) and
+            # any id matching NEITHER format refuses the whole restore.
             staged["processed_events"] = st.get("processed_events", {})
             if not isinstance(staged["processed_events"], dict):
                 raise ValueError("processed_events must be a dict")
+            migrated_events = {}
+            legacy_ids = 0
             for eid, tsv in staged["processed_events"].items():
-                if not isinstance(eid, str) or "|" not in eid:
-                    raise ValueError("processed_events keys must be event ids")
                 _parse_ts_str(str(tsv), f"processed_events[{eid}]")
+                try:
+                    parse_event_id(eid)
+                    migrated_events[eid] = tsv
+                except ValueError:
+                    new_eid = migrate_legacy_event_id(eid)
+                    legacy_ids += 1
+                    migrated_events[new_eid] = tsv
+            staged["processed_events"] = migrated_events
+            staged["legacy_event_ids"] = legacy_ids
+            # FIC-01: the persisted WATERMARKS (per sym|tf). A state file
+            # without them (legacy) seeds them from the migrated ledger
+            # (the last committed event per stream) so pre-migration
+            # events can never re-enter as NEW.
+            staged["bar_watermarks"] = st.get("bar_watermarks", {})
+            if not isinstance(staged["bar_watermarks"], dict):
+                raise ValueError("bar_watermarks must be a dict")
+            for key, tsv in staged["bar_watermarks"].items():
+                if not isinstance(key, str) or "|" not in key:
+                    raise ValueError("bar_watermarks keys must be sym|tf")
+                _parse_ts_str(str(tsv), f"bar_watermarks[{key}]")
+            if not staged["bar_watermarks"] and migrated_events:
+                seeded = {}
+                for eid in migrated_events:
+                    _, sym, tf, iso_ts = parse_event_id(eid)
+                    key = f"{sym}|{tf}"
+                    if key not in seeded or iso_ts > seeded[key]:
+                        seeded[key] = iso_ts
+                staged["bar_watermarks"] = seeded
+            # FIC-01 3.3.8: the classification counters travel with the
+            # state (totals, never reset by a restart).
+            staged["event_counters"] = st.get("event_counters", {})
+            if not isinstance(staged["event_counters"], dict):
+                raise ValueError("event_counters must be a dict")
+            counters = {"new": 0, "duplicate": 0, "late": 0,
+                        "invalid": 0, "revision": 0}
+            for k, v in staged["event_counters"].items():
+                if k not in counters:
+                    raise ValueError(f"event_counters has unknown key {k!r}")
+                counters[k] = _finite_int(v, f"event_counters[{k}]")
+            staged["event_counters"] = counters
+            # FIC-04: the execution ORDER seq persists with the state -
+            # order ids never repeat across restarts or migrations.
+            staged["order_seq"] = _finite_int(st.get("order_seq", 0), "order_seq")
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             # inconsistent state: refuse to resume trading from it (P0-06)
             # and keep a diagnostic copy of the refused file (spec P0-01)
@@ -618,10 +611,21 @@ class Engine:
         if staged["regime_state"]:
             self.agents["regime"]._state = staged["regime_state"]
         self.processed_events = dict(staged.get("processed_events", {}))
+        self.bar_watermarks = dict(staged.get("bar_watermarks", {}))
+        self.event_counters = dict(staged.get("event_counters", {}))
+        self.agents["execution"].order_seq = staged.get("order_seq", 0)
         if migrated_semantics:
             self.journal("pending_orders_cancelled",
                          {"reason": "v1.5.1 -> v1.5.2 semantics migration",
                           "symbols": sorted(st.get("pending_orders", {}) or {})})
+        if staged.get("legacy_event_ids"):
+            # FIC-02/FIC-12: the explicit, journaled ledger migration
+            self.journal("event_ids_migrated",
+                         {"count": staged["legacy_event_ids"],
+                          "to_format": EVENT_ID_VERSION})
+            self.restore_note = (self.restore_note or "")
+            self.restore_note += (f" [migrated {staged['legacy_event_ids']} "
+                                  f"legacy event ids to {EVENT_ID_VERSION}]")
         if self.restore_note is None:
             self.restore_note = f"state restored (schema v{STATE_SCHEMA_VERSION})"
         self.journal("restore", {"note": self.restore_note,
@@ -659,6 +663,13 @@ class Engine:
             # state (bounded to the most recent 500 events) so a committed
             # event is never re-processed after a restart (T115/T142).
             "processed_events": dict(list(self.processed_events.items())[-2000:]),
+            # FIC-01: the watermark barrier + the event counters travel
+            # with the state - a restart never forgets the ordering.
+            "bar_watermarks": {k: str(t) for k, t in self.bar_watermarks.items()},
+            "event_counters": dict(self.event_counters),
+            # FIC-04: the order-id counter persists (fills never repeat
+            # order ids across restarts, symmetric with fill_seq).
+            "order_seq": self.agents["execution"].order_seq,
             "saved_at": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -688,9 +699,15 @@ class Engine:
             os.replace(tmp, path)  # atomic swap
             self.last_persist_error = None
             self.durable_commit_pending = False
+            # FIC-05: the DURABLE commit moment is a first-class fact.
+            self.last_durable_commit_ts = datetime.now(timezone.utc).isoformat()
             self.journal("checkpoint", {"reason": reason})
             return True
-        except OSError as exc:
+        except (OSError, TypeError, ValueError) as exc:
+            # FIC-05 7.3: a SERIALIZATION failure (TypeError/ValueError
+            # inside json.dump) is a SAVE FAILURE exactly like os.replace
+            # failing - it latches durable_commit_pending and is visible
+            # in health; it never leaves the flag in a wrong state.
             self.last_persist_error = f"{type(exc).__name__}: {exc}"
             self.durable_commit_pending = True
             self.journal("checkpoint_failed",
@@ -733,44 +750,104 @@ class Engine:
         - COMMITTED: all stages ran, the portfolio invariants held, the
           events were registered in the idempotency ledger, the state was
           saved (or durable_commit_pending latched the entries);
-        - ABORTED: any exception rolls the WHOLE transaction back - the
-          candle guard, the feed/simulator state, the portfolio, the
-          ledger, the pending queue, the fill/id sequence, the DQ states,
-          the regime hysteresis and the bus histories - so the same
-          market event is re-processed exactly once on the next attempt
+        - ABORTED: any PRE-COMMIT exception rolls the WHOLE transaction
+          back - the candle guard, the watermarks, the feed/simulator
+          state + frames, the portfolio (incl. the one-equity-point
+          guard), the aggregator votes, the ledger, the pending queue,
+          the fill/order id sequences, the DQ states, the regime
+          hysteresis and the FULL bus histories - so the same market
+          event is re-processed exactly once on the next attempt
           (T110-T115). There is no silent third state where some symbols
-          filled while the guard does not reflect it."""
+          filled while the guard does not reflect it.
+
+        FIC-05 7.2: the transaction has DECLARED phases (BEGIN/COLLECT/
+        PROCESS/VALIDATE/PREPARE_COMMIT in _cycle_body, then
+        DURABLE_COMMIT = the atomic save, then PUBLISH/OBSERVE). The
+        commit boundary is the moment the cycle's events are registered
+        in the ledger (engine._txn_committed = True):
+        - any failure BEFORE it -> full rollback + cycle_aborted record;
+        - any failure AFTER it (save failure -> durable_commit_pending;
+          monitor/report/observer failure -> post_commit_observation_error)
+          NEVER rolls the committed state back - memory and disk cannot
+          be diverged by a monitoring-layer bug (7.1)."""
         with self._lock:
+            import uuid
+            self.cycle_attempts_total += 1
+            self.last_transaction_id = (
+                f"txn-{self.cycle + 1}-"
+                f"{uuid.uuid4().hex[:8]}")
+            self.cycle_transaction_status = "in_progress"
+            self._txn_committed = False
+            # FIC-04 6.4 (limited alternative path): no subscriber may be
+            # registered DURING the transaction - the bus histories are
+            # snapshotted/restored by content, and an external subscriber
+            # invoked before commit would be an unrollback-able effect.
+            self.bus.transaction_active = True
             snap = self._txn_snapshot()
             try:
                 self._cycle_body()
             except Exception as exc:
+                if self._txn_committed:
+                    # POST-COMMIT failure: the cycle's decision stands.
+                    self.cycle_transaction_status = "committed"
+                    self.post_commit_errors_total += 1
+                    self.journal("post_commit_observation_error", {
+                        "cycle": self.cycle,
+                        "transaction_id": self.last_transaction_id,
+                        "stage": "observe/publish",
+                        "error": f"{type(exc).__name__}: {exc}"[:200],
+                        "rolled_back": False})
+                    self.bus.transaction_active = False
+                    return          # decision unchanged, nothing re-raised
                 attempted = snap["cycle"] + 1
                 self._txn_rollback(snap)
+                self.cycle_aborts_total += 1
+                self.cycle_transaction_status = "aborted"
+                self.last_abort = {
+                    "cycle": attempted, "ts": datetime.now(timezone.utc).isoformat(),
+                    "error": f"{type(exc).__name__}: {exc}"[:200]}
                 self.journal("cycle_aborted", {
                     "cycle_attempted": attempted,
+                    "transaction_id": self.last_transaction_id,
                     "error": f"{type(exc).__name__}: {exc}"[:200],
                     "rolled_back": True,
                     "rollback_scope": ("engine counters, candle guard, "
-                                       "portfolio, ledger, pending queue, "
-                                       "fill/order ids, feed+simulator, "
-                                       "DQ states, regime hysteresis, bus "
-                                       "histories")})
+                                       "watermarks, portfolio, ledger, "
+                                       "pending queue, fill/order ids, "
+                                       "feed+frames+simulator, DQ states, "
+                                       "regime hysteresis, aggregator votes, "
+                                       "bus histories (full content)")})
+                self.bus.transaction_active = False
+                # FIC-05 7.3: a durable-commit-pending state retries the
+                # save on a controlled cadence - an aborted cycle must not
+                # starve it (the rolled-back state IS the last committed
+                # state, so persisting it is safe).
+                if self.durable_commit_pending:
+                    self.save_state("durable_commit_retry_after_abort")
                 raise
+            self.bus.transaction_active = False
+            self.cycle_transaction_status = "committed"
 
     # ---------------- cycle transaction (spec P0-08) ----------------
 
     def _txn_snapshot(self):
-        """Capture EVERY mutable state a cycle can change. The list below
-        was audited against the actual agents (spec 2.3: "يجب على المنفذ
-        فحص الـ Agents فعلياً لا افتراض"): engine counters + guard +
-        idempotency ledger + latches, portfolio (cash/positions/ledger/
-        peak/last_price/breaker/trade seq/equity curve), execution
-        (pending/fill seq), data feed (last_final_ts + simulator price/
-        drift/RNG/bars), data-quality states (incl. calendar trust and
-        audit trail), regime hysteresis, and the bus histories (the only
-        "external" effect an aborted cycle must not leave behind -
-        the engine has no external subscribers; see pipeline.build_engine)."""
+        """Capture EVERY mutable state a cycle can change (spec FIC-04:
+        the transaction participant inventory). Audited against the
+        actual agents: engine counters + guard + watermarks + idempotency
+        ledger + event counters + latches, portfolio (cash/positions/
+        ledger/peak/last_price/breaker/trade seq/equity curve AND the
+        one-equity-point guard _last_eq_key), execution (pending + fill
+        seq AND order seq), data feed (last_final_ts + frames + simulator
+        price/drift/RNG/bars), aggregator votes, data-quality states
+        (incl. calendar trust and audit trail), regime hysteresis, and
+        the FULL CONTENT of the bus histories - never just their lengths
+        (a deque(maxlen) that rotates during the cycle loses the popped
+        element, so a length-based rollback restores the wrong content).
+        BaseAgent telemetry (status/last_output/runs/...) is deliberately
+        NOT part of the committed transaction: it is ATTEMPT telemetry
+        (FIC-13) - it records the last attempt including failures and is
+        labelled as such in BaseAgent.snapshot(), never shown as the
+        committed decision state."""
         a = self.agents
         pf, ex = a["portfolio"], a["execution"]
         feed, dq, rg = a["data_feed"], a["data_quality"], a["regime"]
@@ -788,22 +865,33 @@ class Engine:
             "cycles_skipped": self.cycles_skipped,
             "last_bar_ts": dict(self.last_bar_ts),
             "processed_events": dict(self.processed_events),
+            "bar_watermarks": dict(self.bar_watermarks),
+            "event_counters": dict(self.event_counters),
             "execution_fault_latch": self.execution_fault_latch,
             "dq_severity_prev": dict(getattr(self, "_dq_severity_prev", {})),
             "pf_cash": pf.cash, "pf_peak": pf.peak_equity,
             "pf_breaker": pf.breaker_tripped,
             "pf_trade_seq": pf._trade_seq,
+            "pf_last_eq_key": pf._last_eq_key,
             "pf_positions": copy.deepcopy(pf.positions),
             "pf_trades": list(pf.trades),
             "pf_last_price": dict(pf.last_price),
             "pf_equity_curve": list(pf.equity_curve),
             "ex_pending": copy.deepcopy(ex.pending),
             "ex_fill_seq": ex.fill_seq,
+            "ex_order_seq": ex.order_seq,
+            # FIC-04: the feed's RAW frames (mutated by every live
+            # process() call) - an aborted cycle must not leave a frame
+            # of an aborted candle presented as committed data.
+            "feed_frames": {s: df.copy() for s, df in feed.frames.items()},
             "feed_last_final_ts": dict(feed.last_final_ts),
             "sim_state": sim_state,
+            # FIC-04: the aggregator's per-symbol consensus votes
+            "agg_by_symbol": copy.deepcopy(a["aggregator"].by_symbol),
             "dq_states": {s: st.to_dict() for s, st in dq.states.items()},
             "regime_state": copy.deepcopy(rg._state),
-            "bus_lens": {t: len(d) for t, d in self.bus.history.items()},
+            # FIC-04 6.4: FULL bus history CONTENT (not lengths)
+            "bus_hist": {t: list(d) for t, d in self.bus.history.items()},
         }
 
     def _txn_rollback(self, snap):
@@ -817,18 +905,23 @@ class Engine:
         self.cycles_skipped = snap["cycles_skipped"]
         self.last_bar_ts = dict(snap["last_bar_ts"])
         self.processed_events = dict(snap["processed_events"])
+        self.bar_watermarks = dict(snap["bar_watermarks"])
+        self.event_counters = dict(snap["event_counters"])
         self.execution_fault_latch = snap["execution_fault_latch"]
         self._dq_severity_prev = dict(snap["dq_severity_prev"])
         pf.cash = snap["pf_cash"]
         pf.peak_equity = snap["pf_peak"]
         pf.breaker_tripped = snap["pf_breaker"]
         pf._trade_seq = snap["pf_trade_seq"]
+        pf._last_eq_key = snap["pf_last_eq_key"]
         pf.positions = copy.deepcopy(snap["pf_positions"])
         pf.trades = list(snap["pf_trades"])
         pf.last_price = dict(snap["pf_last_price"])
         pf.equity_curve = list(snap["pf_equity_curve"])
         ex.pending = copy.deepcopy(snap["ex_pending"])
         ex.fill_seq = snap["ex_fill_seq"]
+        ex.order_seq = snap["ex_order_seq"]
+        feed.frames = {s: df.copy() for s, df in snap["feed_frames"].items()}
         feed.last_final_ts = dict(snap["feed_last_final_ts"])
         if getattr(feed, "sim", None) is not None and snap["sim_state"]:
             for sym, sst in snap["sim_state"].items():
@@ -839,16 +932,19 @@ class Engine:
                 st["drift"] = sst["drift"]
                 st["rng"].bit_generator.state = copy.deepcopy(sst["rng_state"])
                 st["bars"] = sst["bars"].copy()
+        a["aggregator"].by_symbol = copy.deepcopy(snap["agg_by_symbol"])
         from .contracts import DataQualityState
         dq.states = {s: DataQualityState.from_dict(d)
                      for s, d in snap["dq_states"].items()}
         rg._state = copy.deepcopy(snap["regime_state"])
-        # bus histories: an ABORTED cycle must not leave published events
-        # behind (T114) - truncate every topic to its pre-transaction depth
-        for t, ln in snap["bus_lens"].items():
-            d = self.bus.history.get(t)
-            while d is not None and len(d) > ln:
-                d.pop()
+        # bus histories (FIC-04 6.4): restore the FULL CONTENT of every
+        # topic - a deque(maxlen) rotated during the cycle cannot be
+        # repaired by popping to a remembered length.
+        for t in list(self.bus.history.keys()):
+            self.bus.history[t].clear()
+        for t, items in snap["bus_hist"].items():
+            self.bus.history[t].clear()
+            self.bus.history[t].extend(items)
 
     def _check_cycle_invariants(self):
         """v1.5.2 (spec 2.3 step 4): the final consistency check BEFORE
@@ -885,6 +981,9 @@ class Engine:
                     "symbol": sym, "time": now}
             out = feed.run(fctx)
             df = fctx.get("bars")
+            # FIC-01 REVISION detection: the envelope's revision_id (when
+            # the provider declares one) travels with the feed output.
+            self.last_feed_meta[sym] = (out or {}).get("bar_meta") or {}
             if df is None or len(df) == 0:
                 continue
             bars_by_sym[sym] = df
@@ -912,21 +1011,73 @@ class Engine:
         trades_before = len(pf.trades)
         breaker_before = pf.breaker_tripped
 
-        # 3) candle guard + idempotency + two-phase cycle (spec 4.1/4.7):
+        # 3) candle guard + idempotency + WATERMARK ordering + event
+        #    classification (FIC-01/02, spec 3.2): every candle is first
+        #    NORMALISED to an aware UTC stamp, then classified into
+        #    NEW | DUPLICATE | LATE | REVISION | INVALID. The watermark
+        #    per (symbol, timeframe) is the LONG-TERM ordering barrier -
+        #    unlike the bounded processed_events ledger it never forgets,
+        #    so a late candle re-arriving after ledger rotation is still
+        #    rejected (it never reaches Risk/Execution, never touches
+        #    last_bar_ts/watermark, and is counted + journaled).
+        timeframe = f"{self.config.bar_minutes:g}m"
         fresh = {}
         event_ids = {}
         for sym in self.config.symbols:
             if sym not in bars_by_sym:
                 continue
-            ts = ts_by_sym[sym]
-            eid = _event_id(sym, ts)
-            # same candle as last cycle, OR an event the idempotency
-            # ledger already committed (retry after abort/restart):
-            # re-analysing it creates no new information, only duplicate
-            # orders and duplicate fills (spec 2.3 idempotency, T115).
-            if ts == self.last_bar_ts.get(sym) or eid in self.processed_events:
+            raw_ts = ts_by_sym[sym]
+            try:
+                # FIC-01 3.3.2: normalise BEFORE identity/comparison - a
+                # naive and an aware stamp of the same moment produce ONE
+                # identity; an unparseable stamp is INVALID, never trusted.
+                ts = _iso_utc(raw_ts)
+            except (ValueError, TypeError) as exc:
+                self.event_counters["invalid"] += 1
+                self.journal("event_invalid", {
+                    "symbol": sym, "timeframe": timeframe,
+                    "raw_ts": str(raw_ts)[:40],
+                    "reason": f"unparseable timestamp: {exc}"[:160]})
+                continue
+            eid = _event_id(sym, ts, timeframe)
+            wm_key = f"{sym}|{timeframe}"
+            wm = self.bar_watermarks.get(wm_key)
+            feed_meta = self.last_feed_meta.get(sym, {})
+            revision_id = ((feed_meta.get("finality") or {}).get("revision_id")
+                           or feed_meta.get("revision_id"))
+            if eid in self.processed_events or ts == self.last_bar_ts.get(sym) \
+                    or ts == wm:
+                # FIC-01 3.2 DUPLICATE: same identity already committed
+                # (or the very candle the guard/watermark sits on) - a
+                # no-op: no analysis, no fill, no order, no counter
+                # except the duplicate total (T115).
+                if revision_id and eid in self.processed_events:
+                    # FIC-01 3.2 REVISION policy (documented: REFUSE): the
+                    # provider re-declared a candle that was already
+                    # committed. It is never processed as a new candle and
+                    # never silently re-decided; it is counted + journaled.
+                    self.event_counters["revision"] += 1
+                    self.journal("event_revision_refused", {
+                        "symbol": sym, "timeframe": timeframe, "ts": ts,
+                        "revision_id": str(revision_id)[:60],
+                        "policy": "refuse (committed candle; no new "
+                                  "decision on the same bar)"})
+                    continue
+                self.event_counters["duplicate"] += 1
+                continue
+            if wm is not None and ts < wm:
+                # FIC-01 3.2 LATE: strictly older than the last committed
+                # event of this stream - refused from the trading path,
+                # the guard and the watermark stay untouched.
+                self.event_counters["late"] += 1
+                self.journal("event_late_rejected", {
+                    "symbol": sym, "timeframe": timeframe, "ts": ts,
+                    "watermark": wm,
+                    "reason": "candle older than the last committed event"})
                 continue
             self.last_bar_ts[sym] = ts
+            self.bar_watermarks[wm_key] = ts
+            self.event_counters["new"] += 1
             event_ids[sym] = eid
             fresh[sym] = {"bars": bars_by_sym[sym], "ts": ts}
         processed_any = bool(fresh)
@@ -941,6 +1092,10 @@ class Engine:
                          "symbol": sym, "time": now, "bars": info["bars"],
                          "bars_override": True, "bar_ts": info["ts"],
                          "event_id": event_ids[sym],
+                         # FIC-03 5.4.1: the execution mode is EXPLICIT -
+                         # the risk manager's calendar gate is fail-closed
+                         # for missing trust ONLY in this (live) mode.
+                         "execution_mode": "live",
                          "phase": "fill",
                          "startup_state_ok": startup_ok}
         for sym, ctx in ctxs.items():
@@ -984,7 +1139,17 @@ class Engine:
         while len(self.processed_events) > 2000:
             self.processed_events.pop(next(iter(self.processed_events)))
         self.journal("cycle_committed", {"events": committed_ids,
-                                         "cycle": self.cycle})
+                                         "cycle": self.cycle,
+                                         "transaction_id":
+                                             self.last_transaction_id})
+        # FIC-05: THE COMMIT BOUNDARY. Everything before this point is
+        # pre-commit (a failure rolls the whole transaction back);
+        # everything after (durable save, monitor, report) can no longer
+        # roll the in-memory committed state back - a save failure
+        # latches durable_commit_pending, an observation failure is
+        # recorded as post_commit_observation_error.
+        self._txn_committed = True
+        self.last_commit_ts = now
 
         # v1.5.1 (spec P1-01): checkpoint after any fill or breaker
         # change, not only on the 20-cycle cadence.
@@ -1230,14 +1395,11 @@ class Engine:
         if stale:
             reasons.append("stale_data:" + ",".join(stale))
         if self.last_persist_error:
-            checks["persist_error"] = self.last_persist_error
+            checks["last_persist_error"] = self.last_persist_error
             reasons.append("persistence:" + self.last_persist_error)
         if self.durable_commit_pending:
             checks["durable_commit_pending"] = True
             reasons.append("durable_commit_pending")
-        if self.last_persist_error:
-            checks["persist_error"] = self.last_persist_error
-            reasons.append("persistence:" + self.last_persist_error)
         if not self.state_restored_ok:
             checks["state_restored_ok"] = False
             reasons.append("state_restore_failed")
@@ -1246,6 +1408,39 @@ class Engine:
         if self.execution_fault_latch:
             checks["execution_fault_latch"] = True
             reasons.append("execution_fault_latched")
+        # v1.5.2 Final Integrity Closure (FIC-05/13/14): the cycle
+        # transaction, the event classification counters and the
+        # attempt-vs-committed distinction are INDEPENDENT health facts.
+        checks["cycle_transaction_status"] = self.cycle_transaction_status
+        checks["cycle_attempts_total"] = self.cycle_attempts_total
+        checks["committed_cycle_count"] = self.cycles_run
+        if self.last_abort:
+            checks["last_abort"] = self.last_abort
+        if self.cycle_aborts_total:
+            checks["cycle_aborts_total"] = self.cycle_aborts_total
+        if self.post_commit_errors_total:
+            checks["post_commit_errors_total"] = self.post_commit_errors_total
+        if self.last_transaction_id:
+            checks["last_transaction_id"] = self.last_transaction_id
+        if self.last_commit_ts:
+            checks["last_commit_ts"] = self.last_commit_ts
+        if self.last_durable_commit_ts:
+            checks["last_durable_commit_ts"] = self.last_durable_commit_ts
+        checks["late_events_total"] = self.event_counters.get("late", 0)
+        checks["duplicate_events_total"] = self.event_counters.get("duplicate", 0)
+        checks["invalid_events_total"] = self.event_counters.get("invalid", 0)
+        checks["revision_events_total"] = self.event_counters.get("revision", 0)
+        # FIC-14: feed facts - the source, the last finality envelope and
+        # the last final candle per symbol, straight from the feed agent.
+        checks["feed_source"] = self.config.source
+        fin = [f"{s}:{bool((m or {}).get('is_final', True))}"
+               for s, m in self.last_feed_meta.items()]
+        if fin:
+            checks["feed_finality"] = fin
+        checks["last_final_ts"] = {s: str(t) for s, t
+                                   in agents["data_feed"].last_final_ts.items()}
+        if self.post_commit_errors_total:
+            reasons.append("post_commit_observation_error")
         # v1.5.2 (spec P0-04): the scheduler's health separates the ACTIVE
         # fault from the HISTORICAL error record. An active fault degrades
         # health; a recovered historical error stays visible in `checks`
@@ -1316,10 +1511,23 @@ class Engine:
                            "slowest": (self.agents["monitor"].last_output or {}).get("slowest")},
                 "candle_guard": {
                     "last_bar_ts": dict(self.last_bar_ts),
+                    "bar_watermarks": dict(self.bar_watermarks),
                     "cycles_run": self.cycles_run,
                     "cycles_skipped": self.cycles_skipped,
                     "note": "pipeline runs once per unique candle timestamp; "
                             "fills happen at the next NEW candle's open",
+                },
+                # FIC-05/13: the committed-vs-attempt facts the dashboard
+                # must never conflate.
+                "transaction": {
+                    "status": self.cycle_transaction_status,
+                    "last_transaction_id": self.last_transaction_id,
+                    "last_commit_ts": self.last_commit_ts,
+                    "last_durable_commit_ts": self.last_durable_commit_ts,
+                    "attempts_total": self.cycle_attempts_total,
+                    "aborts_total": self.cycle_aborts_total,
+                    "last_abort": self.last_abort,
+                    "event_counters": dict(self.event_counters),
                 },
                 # v1.5.1 (spec V16-H foundation): truth panels - the operating
                 # mode, the pending-vs-filled distinction and the restore
