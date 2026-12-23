@@ -1,72 +1,138 @@
 #!/usr/bin/env bash
-# Automated, reproducible test verification (hardening item 8 / spec G6).
+# v1.5.2 (spec P0-06): credible, machine-generated test verification.
 #
-# Creates a CLEAN virtual environment, installs the project requirements,
-# collects the tests, runs the full suite, and writes the REAL pytest
-# numbers (collected / passed / failed / skipped + environment versions)
-# to docs/test-report-v1.5.1.md. Never invents a passing count - the
-# report is generated from the actual pytest output.
+# What this script guarantees (and does NOT overclaim):
+# - it records the FULL source identity (commit SHA, branch, whether the
+#   work tree is clean or dirty) and the exact environment (Python,
+#   platform, pytest and key package versions, requirements hash);
+# - the numbers in the report are PARSED FROM THE ACTUAL pytest output
+#   (passed / failed / skipped / xfail / errors + the real exit code) -
+#   never a hand-written count;
+# - a non-zero pytest exit code produces a report that says FAILED and
+#   the script exits non-zero - a success report is impossible on a
+#   failed or interrupted run;
+# - the NETWORK claim is accurate: the setup phase DOES install packages
+#   from PyPI (network is used); the test phase itself is a local run
+#   whose engine defaults to the offline simulator source and makes no
+#   network calls. This is NOT claimed to be "network-isolated".
 #
 # Usage (from the repo root):  bash scripts/run_full_tests.sh
+# Env: QENGINE_TEST_VENV (venv path), QENGINE_TEST_REPORT (report path)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VENV="${QENGINE_TEST_VENV:-/tmp/qengine-venv}"
-REPORT="$ROOT/docs/test-report-v1.5.1.md"
+REPORT="${QENGINE_TEST_REPORT:-$ROOT/docs/test-report-v1.5.2.md}"
+PYTEST_LOG="/tmp/pytest-v152.log"
 
-echo "[1/4] clean virtual environment -> $VENV"
+# ---------------------------------------------------------------- [1]
+# source identity - the report is bound to the tested SOURCE, not to the
+# commit that happens to exist when the report is written later
+echo "[1/5] source identity"
+GITSHA=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo "(not a git checkout)")
+BRANCH=$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
+if git -C "$ROOT" diff --quiet 2>/dev/null && git -C "$ROOT" diff --cached --quiet 2>/dev/null; then
+    TREE_STATE="clean"
+else
+    TREE_STATE="dirty"
+fi
+N_DIRTY=$(git -C "$ROOT" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+REQ_HASH=$(sha256sum "$ROOT/requirements.txt" 2>/dev/null | awk '{print $1}' || echo "n/a")
+DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+# ---------------------------------------------------------------- [2]
+# dependency setup (SEPARATE from the test phase; it uses the network)
+echo "[2/5] clean virtual environment -> $VENV (network: PyPI install)"
 rm -rf "$VENV"
-python3 -m venv "$VENV"
-"$VENV/bin/pip" install -q --disable-pip-version-check \
-    -r "$ROOT/requirements.txt" pytest
+if ! python3 -m venv "$VENV" 2>/tmp/venv-setup.log; then
+    echo "FATAL: venv creation failed - NO test report is written" >&2
+    exit 2
+fi
+if ! "$VENV/bin/pip" install -q --disable-pip-version-check \
+        -r "$ROOT/requirements.txt" pytest 2>/tmp/pip-install.log; then
+    echo "FATAL: dependency installation failed - NO success report is written" >&2
+    tail -5 /tmp/pip-install.log >&2 || true
+    printf '# Dependency installation FAILED at %s - no test run happened.\n' "$DATE" > "$REPORT"
+    exit 2
+fi
 
 cd "$ROOT"
 PY="$VENV/bin/python"
 
-echo "[2/4] pytest --collect-only"
+# ---------------------------------------------------------------- [3]
+echo "[3/5] pytest --collect-only"
 COLLECTED=$("$PY" -m pytest --collect-only -q backend/tests/ 2>/dev/null | tail -1 | awk '{print $1}')
+COLLECTED=${COLLECTED:-0}
 
-echo "[3/4] pytest (full suite)"
+# ---------------------------------------------------------------- [4]
+echo "[4/5] pytest (full suite)"
 set +e
-"$PY" -m pytest backend/tests/ -q -p no:cacheprovider --tb=short > /tmp/pytest-final.log 2>&1
+"$PY" -m pytest backend/tests/ -q -p no:cacheprovider --tb=short > "$PYTEST_LOG" 2>&1
 RC=$?
 set -e
-tail -1 /tmp/pytest-final.log
+tail -1 "$PYTEST_LOG"
 
-echo "[4/4] writing $REPORT"
+# ---------------------------------------------------------------- [5]
+# results are EXTRACTED from the pytest summary line, including errors
+# and xfail - a broken summary line means the numbers default to 0 and
+# the report says so instead of inventing a pass count.
+echo "[5/5] writing $REPORT"
+SUMMARY=$(tail -1 "$PYTEST_LOG")
+# pipefail-safe counter: a metric absent from the summary (grep exits 1)
+# must count as 0, not abort the script before the report is written
+count() { (echo "$SUMMARY" | grep -o "[0-9]* $1" || true) | awk '{print $1}' | head -1; }
+PASSED=$(count passed);   PASSED=${PASSED:-0}
+FAILED=$(count failed);   FAILED=${FAILED:-0}
+SKIPPED=$(count skipped); SKIPPED=${SKIPPED:-0}
+XFAILED=$(count xfailed); XFAILED=${XFAILED:-0}
+ERRORS=$(count errors);   ERRORS=${ERRORS:-0}
+
 PYVER=$("$PY" -c "import sys; print(f'{sys.version.split()[0]}')")
+PLATFORM=$("$PY" -c "import platform; print(f'{platform.system()}/{platform.machine()}')")
+PTVER=$("$PY" -m pytest --version 2>/dev/null | head -1 | awk '{print $2}')
 PDVER=$("$PY" -c "import pandas; print(pandas.__version__)")
 NPVER=$("$PY" -c "import numpy; print(numpy.__version__)")
 FAVER=$("$PY" -c "import fastapi; print(fastapi.__version__)")
-SUMMARY=$(tail -1 /tmp/pytest-final.log)
-PASSED=$(echo "$SUMMARY" | grep -o '[0-9]* passed' | awk '{print $1}' || echo 0)
-FAILED=$(echo "$SUMMARY" | grep -o '[0-9]* failed' | awk '{print $1}' || echo 0)
-SKIPPED=$(echo "$SUMMARY" | grep -o '[0-9]* skipped' | awk '{print $1}' || echo 0)
-PASSED=${PASSED:-0}; FAILED=${FAILED:-0}; SKIPPED=${SKIPPED:-0}
-GITSHA=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo "(not a git checkout)")
-DATE=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
+
+VERDICT="PASSED"
+[ "$RC" -ne 0 ] && VERDICT="FAILED (pytest exit code $RC)"
+[ "$TREE_STATE" = "dirty" ] && VERDICT="$VERDICT - WARNING: work tree was DIRTY (uncommitted changes present at test time)"
 
 cat > "$REPORT" <<EOF
-# Test Report - v1.5.1 hardening (auto-generated)
+# Test Report - v1.5.2 remediation (auto-generated by scripts/run_full_tests.sh)
 
-> Generated by \`scripts/run_full_tests.sh\` in a CLEAN virtual environment.
-> Do not edit the numbers by hand - re-run the script instead.
+> Every number below is EXTRACTED from the real pytest output. Do not edit
+> by hand - re-run the script. A non-zero exit code marks the verdict FAILED.
 
 | Item | Value |
 | --- | --- |
+| Verdict | $VERDICT |
+| tested_source_commit | $GITSHA |
+| branch | $BRANCH |
+| work tree | $TREE_STATE ($N_DIRTY changed entries) |
 | Generated | $DATE |
-| Commit | $GITSHA |
 | Python | $PYVER |
+| platform | $PLATFORM |
+| pytest | $PTVER |
 | pandas / numpy | $PDVER / $NPVER |
 | fastapi | $FAVER |
+| requirements.txt sha256 | $REQ_HASH |
 | Collected | $COLLECTED |
 | Passed | $PASSED |
 | Failed | $FAILED |
 | Skipped | $SKIPPED |
+| xfailed | $XFAILED |
+| Errors | $ERRORS |
 | pytest exit code | $RC |
-| Network access | blocked by default; tests run offline (simulator source) |
 
-## pytest summary line
+## Network statement (accurate, no overclaiming)
+
+The SETUP phase installs the dependencies from PyPI over the network.
+The TEST phase is a local run: the engine's default source is the
+offline simulator and the tests make no network calls. This run is NOT
+claimed to be network-isolated.
+
+## pytest summary line (raw)
 
 \`\`\`
 $SUMMARY
@@ -74,16 +140,17 @@ $SUMMARY
 
 ## Scope
 
-- \`backend/tests/test_engine_suite.py\` - engine/agent behaviour (T01-T28 era)
+- \`backend/tests/test_engine_suite.py\` - engine/agent behaviour
 - \`backend/tests/test_adversarial_v15.py\` - v1.5 adversarial suite
 - \`backend/tests/test_review_compliance.py\` - review compliance checks
 - \`backend/tests/test_api_surface_merge.py\` - REST surface (TestClient)
 - \`backend/tests/test_v151_spec.py\` - v1.5.1 spec acceptance T29-T58
-- \`backend/tests/test_v151_hardening.py\` - hardening order items 1-7
-  (per-part state corruption, event clock, immediate queue/guard
-  checkpoint, real supervisor loop, real session close times, fill_id,
-  DQ audit trail)
+- \`backend/tests/test_v151_hardening.py\` - v1.5.1 hardening order
+- \`backend/tests/test_v152_remediation.py\` - v1.5.2 remediation P0-01..P0-05
+  (strict state validation + atomic refusal, guard-only checkpoint,
+  DST-correct calendar + calendar_unknown abstention, scheduler
+  recovery matrix, event-clock contract)
 EOF
 
-echo "report written: $REPORT (exit code $RC)"
+echo "report written: $REPORT (verdict: $VERDICT)"
 exit $RC
