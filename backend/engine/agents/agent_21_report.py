@@ -29,6 +29,12 @@ TRADE lifecycle), never from a partial-close leg record; the report
 discloses the FULL basis - distinct trade ids, fills, completed and OPEN
 lifecycles are four different counts, and win rate / PF / expectancy are
 computed on completed lifecycles only, net of every allocated fee.
+
+v1.5.1 hardening (item 6): n_fill_events - the count of DISTINCT
+execution events (via fill_id; the two ledger legs of a flip share one
+id) is disclosed next to the ledger-record count, so "how many times did
+we actually execute" is honestly separated from "how many ledger rows
+exist".
 """
 import numpy as np
 
@@ -56,11 +62,16 @@ def compute_metrics(equity, trades, bars_per_year=98280.0, equity_points=None):
     # discloses the full basis: distinct trade ids, fills, open lifecycles.
     groups = {}
     n_fills = 0
+    fill_ids = set()
     for t in trades:
         tid = t.get("trade_id")
         if not tid:
             continue
         n_fills += 1
+        # v1.5.1 hardening (item 6): distinct EXECUTION events behind the
+        # ledger records (the two legs of a flip share one fill_id)
+        if t.get("fill_id"):
+            fill_ids.add(t["fill_id"])
         g = groups.setdefault(tid, {"net": 0.0, "closed": False,
                                     "duration": None, "mae": None, "mfe": None})
         g["net"] += float(t.get("realized_pnl", 0.0)) - float(t.get("commission", 0.0))
@@ -121,6 +132,11 @@ def compute_metrics(equity, trades, bars_per_year=98280.0, equity_points=None):
            # on completed lifecycles only, net of every allocated fee.
            "distinct_trade_ids": len(groups),
            "n_fills": n_fills if groups else len(trades),
+           # v1.5.1 hardening (item 6): distinct execution EVENTS - the two
+           # ledger legs of a flip share one fill_id, so this is the honest
+           # "how many times did we actually execute" count.
+           "n_fill_events": len(fill_ids) if fill_ids else (
+               n_fills if groups else len(trades)),
            "n_completed_trade_lifecycles": len(completed) if groups else len(trades),
            "n_open_trade_lifecycles": len(open_lifecycles) if groups else 0,
            "n_completed_trades": len(completed) if groups else len(trades),

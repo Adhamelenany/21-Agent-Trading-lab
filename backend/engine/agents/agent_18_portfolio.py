@@ -30,6 +30,11 @@ closed, the TRADE LIFECYCLE is not (the position still holds quantity
 under the same trade id). trade_closed=True ONLY when the net position
 reaches zero (full close, or the closing leg of a flip). Metrics derive
 completed trades from trade_closed, never from a leg record.
+
+v1.5.1 hardening (item 6, spec P1-03): every ledger record carries the
+fill_id of the execution event that produced it - the split legs of one
+flip both carry the SAME fill id (one execution event, two ledger
+records), so cash movement vs ledger reconciles 1:1.
 """
 from ..base_agent import BaseAgent
 
@@ -116,6 +121,11 @@ class PortfolioAgent(BaseAgent):
         pos = self.positions.setdefault(sym, {"qty": 0.0, "avg": 0.0})
         fee_total = float(fill.get("commission", 0.0))
         stop_dist = float(fill.get("stop_dist") or 0.0)
+        # v1.5.1 hardening (item 6, spec P1-03): every ledger record carries
+        # the fill_id of the execution event that produced it - the split
+        # legs of one flip both carry the SAME fill id (one execution event,
+        # two ledger records), so cash movement vs ledger reconciles 1:1.
+        fill_id = fill.get("fill_id")
         cur = pos["qty"]
         fill_ts = fill.get("time")
         fill_cycle = fill.get("cycle")
@@ -155,6 +165,7 @@ class PortfolioAgent(BaseAgent):
                    "realized_pnl": round(realized, 4),
                    "time": fill_ts, "cycle": fill_cycle,
                    "note": fill.get("note"),
+                   "fill_id": fill_id,
                    "entry_price": round(float(pos.get("avg", 0.0)), 6),
                    "mae_pct": round(float(pos.get("mae", 0.0)), 6),
                    "mfe_pct": round(float(pos.get("mfe", 0.0)), 6),
@@ -184,6 +195,7 @@ class PortfolioAgent(BaseAgent):
                     "commission": round(fee_total * (1.0 - frac_closed), 6),
                     "realized_pnl": 0.0, "time": fill_ts, "cycle": fill_cycle,
                     "note": fill.get("note"),
+                    "fill_id": fill_id,
                     **_lifecycle(tid2, fill_ts, fill_cycle, False)})
                 pos["qty"] = new_qty
                 if stop_dist > 0:
@@ -221,6 +233,7 @@ class PortfolioAgent(BaseAgent):
                 "qty": round(abs(signed), 6), "price": round(price, 6),
                 "commission": round(fee_total, 6), "realized_pnl": 0.0,
                 "time": fill_ts, "cycle": fill_cycle, "note": fill.get("note"),
+                "fill_id": fill_id,
                 "closed": False, "leg_closed": False, "trade_closed": False,
                 "trade_id": tid,
                 **({"entry_time": fill_ts, "entry_cycle": fill_cycle} if cur == 0 else {})})
