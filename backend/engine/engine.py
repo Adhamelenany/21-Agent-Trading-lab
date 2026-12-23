@@ -39,6 +39,23 @@ v1.5.1 (spec P0-04/05/06/08 + P1-01/02):
   stale_data - a correctly closed market never raises health critical.
 - SNAPSHOT TRUTH FIELDS (V16-H foundation): mode (OBSERVE/PAPER),
   mode_note, pending_orders and last_restore are first-class fields.
+
+v1.5.1 HARDENING (post-audit batch, execution order items 1/3/6/7):
+- FULLY ATOMIC RESTORE (item 1): every state part (positions, trades,
+  last_price, equity_curve, pending_orders, last_final_ts, last_bar_ts,
+  DQ states, regime hysteresis) is parsed and SHAPE-VALIDATED in the
+  STAGING phase - the DQ states used to be parsed during the APPLY
+  phase, so a rejected DQ record could leave a partial restore behind;
+  now a corrupt field in ANY part aborts the whole restore (T41a-T41j).
+- IMMEDIATE QUEUE/GUARD CHECKPOINT (item 3): the moment the pending
+  order queue or the candle guard changes, the state is checkpointed
+  (previously only on fill/breaker change or the 20-cycle cadence - a
+  crash right after queueing lost the queued order).
+- DQ TRANSITION JOURNAL (item 7): every DQ severity transition is
+  journaled; the per-symbol DQ states (with their audit trails) are
+  first-class snapshot fields.
+- FILL_ID PERSISTENCE (item 6): the execution agent's fill-id counter
+  travels with the snapshot so fill ids never repeat across restarts.
 """
 import copy
 import json
@@ -157,26 +174,83 @@ class Engine:
                                  f"{SEMANTICS_VERSION!r} - SAFE mode")
             return
         # ---- stage the candidate state (nothing applied yet) ----
+        # v1.5.1 hardening (spec P0-05/P1-01): EVERY part is parsed and
+        # shape-validated HERE, before anything is applied - including the
+        # DQ states (previously parsed during the apply phase, which could
+        # leave a PARTIAL restore behind) and the regime hysteresis state.
+        # A corrupt field in any part aborts the whole restore (T41/T41a-j).
+        REGIME_LABELS = ("trending_up", "trending_down", "ranging",
+                         "high_volatility")
         try:
             staged = {}
             staged["cycle"] = int(st.get("cycle", 0))
             staged["cash"] = float(st.get("cash"))
             staged["peak_equity"] = float(st.get("peak_equity"))
             staged["trade_seq"] = int(st.get("trade_seq", 0))
+            staged["fill_seq"] = int(st.get("fill_seq", 0))
             staged["positions"] = st.get("positions", {})
+            if not isinstance(staged["positions"], dict):
+                raise ValueError("positions must be a dict")
+            for s, p in staged["positions"].items():
+                if not isinstance(p, dict):
+                    raise ValueError(f"position {s} must be a dict")
+                float(p.get("qty", 0.0))
+                float(p.get("avg", 0.0))
             staged["trades"] = list(st.get("trades", []))
+            for t in staged["trades"]:
+                if not isinstance(t, dict):
+                    raise ValueError("trade ledger records must be dicts")
             staged["last_price"] = {s: float(v)
                                     for s, v in st.get("last_price", {}).items()}
             staged["breaker_tripped"] = bool(st.get("breaker_tripped", False))
             staged["equity_curve"] = list(st.get("equity_curve", []))
+            for p in staged["equity_curve"]:
+                if not isinstance(p, dict):
+                    raise ValueError("equity_curve records must be dicts")
+                float(p.get("equity", 0.0))
             staged["pending_orders"] = st.get("pending_orders", {})
+            if not isinstance(staged["pending_orders"], dict):
+                raise ValueError("pending_orders must be a dict")
+            for s, o in staged["pending_orders"].items():
+                if not isinstance(o, dict):
+                    raise ValueError(f"pending order {s} must be a dict")
+                if o.get("side") not in ("buy", "sell"):
+                    raise ValueError(f"pending order {s} has invalid side")
+                float(o.get("qty", 0.0))
             staged["last_final_ts"] = {s: t for s, t in st.get("last_final_ts", {}).items()}
+            if not isinstance(staged["last_final_ts"], dict):
+                raise ValueError("last_final_ts must be a dict")
+            for s, t in staged["last_final_ts"].items():
+                if not isinstance(t, str):
+                    raise ValueError(f"last_final_ts[{s}] must be a string")
             staged["last_bar_ts"] = {s: t for s, t in st.get("last_bar_ts", {}).items()}
+            if not isinstance(staged["last_bar_ts"], dict):
+                raise ValueError("last_bar_ts must be a dict")
+            for s, t in staged["last_bar_ts"].items():
+                if not isinstance(t, str):
+                    raise ValueError(f"last_bar_ts[{s}] must be a string")
             staged["dq_states"] = st.get("dq_states", {})
+            if not isinstance(staged["dq_states"], dict):
+                raise ValueError("dq_states must be a dict")
+            # DQ states are fully parsed into objects IN THE STAGING PHASE
+            # (v1.5.1 hardening): a rejected DQ record can no longer leave
+            # a partially applied restore behind.
+            from .contracts import DataQualityState
+            staged["dq_objects"] = {
+                s: DataQualityState.from_dict(d)
+                for s, d in staged["dq_states"].items()}
             staged["regime_state"] = st.get("regime_state", {})
-            for s, p in staged["positions"].items():
-                float(p.get("qty", 0.0))
-                float(p.get("avg", 0.0))
+            if not isinstance(staged["regime_state"], dict):
+                raise ValueError("regime_state must be a dict")
+            for s, rs in staged["regime_state"].items():
+                if not isinstance(rs, dict):
+                    raise ValueError(f"regime state {s} must be a dict")
+                if rs.get("current") not in REGIME_LABELS:
+                    raise ValueError(f"regime state {s} has unknown current label")
+                cand = rs.get("candidate")
+                if cand is not None and cand not in REGIME_LABELS:
+                    raise ValueError(f"regime state {s} has unknown candidate label")
+                int(rs.get("since", 0))
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             # inconsistent state: refuse to resume trading from it (P0-06)
             self.state_restored_ok = False
@@ -204,19 +278,14 @@ class Engine:
         pf._trade_seq = staged["trade_seq"]
         pf.equity_curve = staged["equity_curve"]
         self.agents["execution"].pending = staged["pending_orders"]
+        self.agents["execution"].fill_seq = staged["fill_seq"]
         for s, t in staged["last_final_ts"].items():
             feed.last_final_ts[s] = t
         self.last_bar_ts = dict(staged["last_bar_ts"])
         if staged["dq_states"]:
-            try:
-                from .contracts import DataQualityState
-                dq = self.agents["data_quality"]
-                dq.states = {s: DataQualityState.from_dict(d)
-                             for s, d in staged["dq_states"].items()}
-            except ValueError as exc:
-                self.state_restored_ok = False
-                self.restore_note = f"DQ state rejected: {exc} - SAFE mode"
-                return
+            # already validated into objects during staging - the apply
+            # phase can no longer fail halfway (v1.5.1 hardening)
+            self.agents["data_quality"].states = dict(staged["dq_objects"])
         if staged["regime_state"]:
             self.agents["regime"]._state = staged["regime_state"]
         if self.restore_note is None:
@@ -240,6 +309,10 @@ class Engine:
             "trade_seq": pf._trade_seq,
             "equity_curve": pf.equity_curve[-1000:],
             "pending_orders": self.agents["execution"].pending,
+            # v1.5.1 hardening (spec P1-01 / agent_19 queue persistence): the
+            # execution agent's fill-id counter travels with the snapshot so
+            # fill ids never repeat across restarts.
+            "fill_seq": self.agents["execution"].fill_seq,
             "last_final_ts": {s: str(t) for s, t in feed.last_final_ts.items()},
             # v1.5.1 (spec P0-05): the candle guard's key is PERSISTED - a
             # restart on the same last candle must not re-analyse it (T39)
@@ -254,7 +327,10 @@ class Engine:
     def save_state(self, reason="periodic"):
         """v1.5.1 (spec P1-01): atomic snapshot + a journal checkpoint
         event. Called every 20 cycles AND after any fill/close/flip or
-        breaker change (checkpoint_on_change), and at shutdown."""
+        breaker change (checkpoint_on_change), AND immediately when the
+        pending-order queue or the candle guard changed (queue persistence
+        - a crash right after queueing must never lose the order), and at
+        shutdown."""
         path = self._state_file
         if not path:
             return
@@ -349,6 +425,16 @@ class Engine:
                              "startup_state_ok": startup_ok}
             trades_before = len(pf.trades)
             breaker_before = pf.breaker_tripped
+            # v1.5.1 hardening (spec P1-01, item 3): signatures of the
+            # pending-order queue and the candle guard BEFORE the cycle -
+            # if either changed, the state is checkpointed immediately
+            # after the cycle (a crash between queueing and the next fill
+            # must never lose a queued order, and a crash right after a
+            # new candle must not make the guard re-analyse it).
+            pending_before = json.dumps(self.agents["execution"].pending,
+                                        sort_keys=True, default=str)
+            guard_before = json.dumps(self.last_bar_ts,
+                                      sort_keys=True, default=str)
             for sym, ctx in ctxs.items():
                 self.agents["orchestrator"].run(ctx)          # fill phase
             # v1.5.1 (spec P0-04): ONE synchronized mark-to-market with
@@ -372,10 +458,23 @@ class Engine:
                     (c.get("execution_queue") or {}).get("status") == "success"
                     for c in ctxs.values()):
                 self.execution_fault_latch = False
+            # v1.5.1 hardening (item 7): DQ severity transitions are
+            # journaled - the audit trail starts at the engine level so a
+            # blocked/degraded/recovered symbol is always explainable.
+            self._check_dq_transitions()
             # v1.5.1 (spec P1-01): checkpoint after any fill or breaker
-            # change, not only on the 20-cycle cadence.
+            # change, not only on the 20-cycle cadence. v1.5.1 hardening:
+            # ALSO after any change to the pending-order queue or the
+            # candle guard (immediate queue/guard persistence).
             if len(pf.trades) != trades_before or pf.breaker_tripped != breaker_before:
                 self.save_state(reason="state_change_after_cycle")
+            else:
+                pending_after = json.dumps(self.agents["execution"].pending,
+                                           sort_keys=True, default=str)
+                guard_after = json.dumps(self.last_bar_ts,
+                                         sort_keys=True, default=str)
+                if pending_after != pending_before or guard_after != guard_before:
+                    self.save_state(reason="orders_or_guard_changed")
             if processed_any:
                 self.cycles_run += 1
             else:
@@ -391,6 +490,19 @@ class Engine:
         """One scheduler tick: the scheduler agent triggers a full cycle.
         v1.5.1 (spec P0-08): the supervisor wraps this - see run.py."""
         self.agents["scheduler"].run({"engine": self, "cycle": self.cycle})
+
+    def _check_dq_transitions(self):
+        """v1.5.1 hardening (item 7): journal every data-quality severity
+        transition so the operational log always explains WHY a symbol is
+        blocked/degraded and WHEN it recovered. Called once per cycle."""
+        dq_now = {s: st.severity
+                  for s, st in self.agents["data_quality"].states.items()}
+        prev = getattr(self, "_dq_severity_prev", {})
+        for s, sev in dq_now.items():
+            if prev.get(s) != sev:
+                self.journal("dq_transition", {"symbol": s,
+                                               "from": prev.get(s), "to": sev})
+        self._dq_severity_prev = dq_now
 
     # ---------------- isolated research runs ----------------
 
@@ -649,6 +761,10 @@ class Engine:
                               "remain possible" if not self.entries_allowed
                               else "normal paper/simulation operation"),
                 "pending_orders": dict(self.agents["execution"].pending),
+                # v1.5.1 hardening (item 7): per-symbol DQ states (with the
+                # bounded audit trail) are first-class snapshot fields
+                "data_quality_states": {s: st.to_dict() for s, st in
+                                        self.agents["data_quality"].states.items()},
                 "last_restore": self.restore_note,
             }
 

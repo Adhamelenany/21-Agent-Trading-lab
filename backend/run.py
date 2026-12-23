@@ -26,6 +26,11 @@ monitoring layers could still raise). The supervisor:
   state checkpoint before exiting.
 A surviving thread alone is NOT evidence of engine health - health
 exposes scheduler_exception / fault counts (engine.health_status()).
+
+v1.5.1 hardening (item 4): the loop body is extracted into
+`supervised_loop` so the REAL loop (exception handling, fault counting,
+latching, backoff, graceful checkpoint) is itself testable - the tests
+drive the same function main() runs, not a reimplementation of it.
 """
 import signal
 import threading
@@ -36,6 +41,62 @@ import uvicorn
 
 from api.server import create_app
 from engine.pipeline import build_engine
+
+
+def supervised_loop(engine, stop, base_interval=None, on_exit=None):
+    """The REAL supervised scheduler loop (spec P0-08 + hardening item 4).
+
+    Runs until `stop` is set. Every tick is engine.step(); an exception is
+    recorded (type/time/cycle) on the engine, counted, journaled, and
+    after config.scheduler_fault_tolerance CONSECUTIVE failures the fault
+    latch blocks entries. Backoff grows exponentially after failures.
+    On exit `on_exit` is called (the graceful shutdown checkpoint).
+
+    Returns a summary dict so tests can assert the loop's final state."""
+    tolerance = max(int(getattr(engine.config, "scheduler_fault_tolerance", 3)), 1)
+    base = float(base_interval if base_interval is not None
+                 else engine.config.cycle_seconds)
+    backoff = 0.0
+
+    def _tick():
+        """One supervised tick: exceptions never escape the loop."""
+        engine.step()
+        if engine.scheduler_fault_count:
+            engine.scheduler_fault_count = 0   # a clean tick resets the count
+
+    while not stop.is_set():
+        t0 = time.perf_counter()
+        try:
+            _tick()
+            backoff = 0.0
+        except Exception as exc:                     # noqa: BLE001
+            # spec P0-08: record type / stack / time / cycle, update
+            # health, latch after tolerance, back off exponentially.
+            engine.last_scheduler_error = \
+                f"cycle={engine.cycle} {type(exc).__name__}: {exc}"
+            engine.scheduler_fault_count += 1
+            engine.journal("scheduler_exception",
+                           {"error": engine.last_scheduler_error[:300],
+                            "count": engine.scheduler_fault_count})
+            print(f"[supervisor] scheduler exception "
+                  f"({engine.scheduler_fault_count}/{tolerance}): "
+                  f"{engine.last_scheduler_error}")
+            traceback.print_exc()
+            if engine.scheduler_fault_count >= tolerance:
+                engine.execution_fault_latch = True   # blocks entries
+                engine.journal("scheduler_fault_latched", {})
+        # base interval + capped exponential backoff after failures
+        interval = base + backoff
+        delay = max(0.0, interval - (time.perf_counter() - t0))
+        stop.wait(delay)
+        if engine.scheduler_fault_count:
+            backoff = min(backoff * 2.0 or base * 2.0, 30.0)
+    # graceful exit: one final committed checkpoint (spec P0-08)
+    if on_exit:
+        on_exit()
+    return {"latched": engine.execution_fault_latch,
+            "fault_count": engine.scheduler_fault_count,
+            "last_error": engine.last_scheduler_error}
 
 
 def main():
@@ -52,47 +113,9 @@ def main():
         except (ValueError, OSError):
             pass  # not the main thread / unsupported platform
 
-    tolerance = max(int(getattr(engine.config, "scheduler_fault_tolerance", 3)), 1)
-
-    def supervised_step():
-        """One supervised tick: exceptions never escape the loop."""
-        engine.step()
-        if engine.scheduler_fault_count:
-            engine.scheduler_fault_count = 0   # a clean tick resets the count
-
-    def loop():
-        backoff = 0.0
-        while not stop.is_set():
-            t0 = time.perf_counter()
-            try:
-                supervised_step()
-                backoff = 0.0
-            except Exception as exc:                     # noqa: BLE001
-                # spec P0-08: record type / stack / time / cycle, update
-                # health, latch after tolerance, back off exponentially.
-                engine.last_scheduler_error = \
-                    f"cycle={engine.cycle} {type(exc).__name__}: {exc}"
-                engine.scheduler_fault_count += 1
-                engine.journal("scheduler_exception",
-                               {"error": engine.last_scheduler_error[:300],
-                                "count": engine.scheduler_fault_count})
-                print(f"[supervisor] scheduler exception "
-                      f"({engine.scheduler_fault_count}/{tolerance}): "
-                      f"{engine.last_scheduler_error}")
-                traceback.print_exc()
-                if engine.scheduler_fault_count >= tolerance:
-                    engine.execution_fault_latch = True   # blocks entries
-                    engine.journal("scheduler_fault_latched", {})
-            # base interval + capped exponential backoff after failures
-            interval = engine.config.cycle_seconds + backoff
-            delay = max(0.0, interval - (time.perf_counter() - t0))
-            stop.wait(delay)
-            if engine.scheduler_fault_count:
-                backoff = min(backoff * 2.0 or engine.config.cycle_seconds * 2.0, 30.0)
-        # graceful exit: one final committed checkpoint (spec P0-08)
-        engine.shutdown()
-
-    threading.Thread(target=loop, daemon=True).start()
+    threading.Thread(target=supervised_loop, daemon=True,
+                     kwargs={"engine": engine, "stop": stop,
+                             "on_exit": engine.shutdown}).start()
     host = getattr(engine.config, "api_host", "127.0.0.1")
     print(f"Quantitative Engine API -> http://{host}:8000  (docs at /docs)")
     if host not in ("127.0.0.1", "localhost"):
