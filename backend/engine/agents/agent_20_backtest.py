@@ -250,6 +250,11 @@ class BacktestAgent(BaseAgent):
                             "bar_ts": str(window.index[-1]) if len(window.index) else ts_str,
                             "bar_final": True,   # replay frames are final-only (declared)
                             "replay": True, "votes": [],
+                            # FIC-03 5.4.8: the backtest declares its mode
+                            # EXPLICITLY - the risk calendar gate uses the
+                            # documented replay exemption (never not_
+                            # applicable leaking into a live decision).
+                            "execution_mode": "replay",
                             "agent_failures": [],
                             "vote_allow": ctx.get("vote_allow"),
                             "phase": "fill"}

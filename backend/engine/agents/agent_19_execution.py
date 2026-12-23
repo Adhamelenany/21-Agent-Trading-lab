@@ -116,6 +116,17 @@ class ExecutionAgent(BaseAgent):
                "signal_ts": order.get("signal_ts"),
                "fill_bar_ts": bar_ts,
                "fill_kind": fill_kind,
+               # FIC-09 11.2: the fill carries the COMPUTATIONAL INPUTS of
+               # its own price model - the reference price BEFORE slippage,
+               # the slippage bps actually applied (incl. the stop
+               # multiplier) and the commission bps - so the smoke run can
+               # RECOMPUTE the fill price and the commission from these
+               # inputs instead of trusting the declared evidence string.
+               "ref_price": price,
+               "slippage_bps": round(slippage_bps, 4),
+               "commission_bps": round(commission_bps, 4),
+               "cost_multiplier": float(getattr(self.config,
+                                                "cost_multiplier", 1.0)),
                # v1.5.1 (spec P1-07): provenance of the fill price model -
                # OHLC bars cannot resolve the intra-bar path, so stop fills
                # declare their CONSERVATIVE PROXY evidence type explicitly.
