@@ -81,6 +81,20 @@ from .agent_18_portfolio import PortfolioAgent
 from .agent_19_execution import ExecutionAgent
 from .agent_21_report import compute_metrics
 
+
+def assert_same_semantics(result_a, result_b):
+    """v1.5.2 (spec P0-13, T161): refuse a SILENT comparison between two
+    run results produced under different engine semantics. Callers that
+    genuinely want a cross-version diff must catch this and compare
+    explicitly, with the mismatch documented."""
+    sa = (result_a or {}).get("semantics")
+    sb = (result_b or {}).get("semantics")
+    if sa != sb:
+        raise ValueError(
+            f"semantics mismatch: {sa!r} vs {sb!r} - results are not "
+            "comparable under one semantics id (spec P0-13)")
+    return True
+
 WARMUP = 150  # bars needed before sma50/zscore100/macd features are valid
 
 
@@ -291,6 +305,11 @@ class BacktestAgent(BaseAgent):
                            "time": str(common[-1]),
                            "cycle": len(common) - 1,
                            "trade_id": pos.get("trade_id"),
+                           # v1.5.2 (spec 5.3): a forced end-of-test
+                           # liquidation is a DISTINCT fill kind - it must
+                           # never be mistaken for an operational fill.
+                           "fill_kind": "forced_liquidation",
+                           "fill_evidence": "bar_open",
                            "note": "forced liquidation at backtest end"})
             forced += 1
 

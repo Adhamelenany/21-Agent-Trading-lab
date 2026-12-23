@@ -79,6 +79,11 @@ class RiskManagerAgent(BaseAgent):
         one_bar_loss = pf.equity * vol * 1.65
         one_bar_es = pf.equity * vol * 2.33
         trace = []
+        # v1.5.2 (spec P0-09): the calendar trust is read ONCE, before any
+        # return path - every RiskDecision carries it (3.5).
+        dq_early = ctx.get("data_quality_state") or {}
+        cal_trust = dq_early.get("calendar_trust", "not_applicable") \
+            if isinstance(dq_early, dict) else "not_applicable"
 
         if pf.breaker_active:
             # Flatten, don't just gate: a breaker that leaves exposure on is
@@ -94,7 +99,7 @@ class RiskManagerAgent(BaseAgent):
                    "var_1d": round(one_bar_loss, 2),
                    "one_bar_parametric_loss_proxy": round(one_bar_loss, 2),
                    "one_bar_expected_shortfall": round(one_bar_es, 2), "breaker": True,
-                   "action": "CLOSE" if close else "HOLD",
+                   "calendar_trust": cal_trust, "action": "CLOSE" if close else "HOLD",
                    "allow_new_entry": False, "allow_increase": False,
                    "allow_reduce": True, "allow_close": True,
                    "allow_reverse": False,
@@ -144,6 +149,17 @@ class RiskManagerAgent(BaseAgent):
         elif severity in ("degraded", "cleaned"):
             conf_factor *= float(dq.get("confidence_factor", 0.7))
             trace.append("dq_degraded_confidence_discount")
+        # v1.5.2 (spec P0-09): CALENDAR/SESSION EVIDENCE GATE. partial/unknown
+        # trust means the engine CANNOT PROVE the day is a trading day (or
+        # has no template at all) - OPEN/INCREASE/REVERSE are refused with
+        # an auditable reason. Reduce/close pass (3.3: never weaken the
+        # de-risking path because of missing calendar evidence). The trust
+        # grade comes from the DQ state's own field (the Session Calendar
+        # Service is its only producer) - the risk manager never guesses
+        # and never re-calls the calendar itself.
+        if cal_trust in ("partial", "unknown"):
+            block_reasons.append("calendar_unproven")
+            trace.append(f"calendar_trust:{cal_trust}")
         # v1.5.1 (P0-06): restoration gate - an engine that could not
         # safely restore its state must not trade until an explicit,
         # logged override (engine.clear_safe_mode). Reduce/close pass.
@@ -207,7 +223,7 @@ class RiskManagerAgent(BaseAgent):
                            else "safety_gates",
                    "one_bar_parametric_loss_proxy": round(one_bar_loss, 2),
                    "one_bar_expected_shortfall": round(one_bar_es, 2),
-                   "action": action,
+                   "calendar_trust": cal_trust, "action": action,
                    "allow_new_entry": False, "allow_increase": False,
                    "allow_reduce": True, "allow_close": True,
                    "allow_reverse": False,
@@ -244,7 +260,7 @@ class RiskManagerAgent(BaseAgent):
                    "var_1d": round(one_bar_loss, 2),
                    "one_bar_parametric_loss_proxy": round(one_bar_loss, 2),
                    "one_bar_expected_shortfall": round(one_bar_es, 2),
-                   "breaker": False, "action": action,
+                   "breaker": False, "calendar_trust": cal_trust, "action": action,
                    "allow_new_entry": allow_new_entry,
                    "allow_increase": allow_increase,
                    "allow_reduce": True, "allow_close": True,
@@ -269,7 +285,7 @@ class RiskManagerAgent(BaseAgent):
                        "var_1d": round(one_bar_loss, 2),
                        "one_bar_parametric_loss_proxy": round(one_bar_loss, 2),
                        "one_bar_expected_shortfall": round(one_bar_es, 2),
-                       "breaker": False, "action": "HOLD",
+                       "breaker": False, "calendar_trust": cal_trust, "action": "HOLD",
                        "allow_new_entry": False, "allow_increase": False,
                        "allow_reduce": True, "allow_close": True,
                        "allow_reverse": False,
@@ -289,7 +305,7 @@ class RiskManagerAgent(BaseAgent):
                    "var_1d": round(one_bar_loss, 2),
                    "one_bar_parametric_loss_proxy": round(one_bar_loss, 2),
                    "one_bar_expected_shortfall": round(one_bar_es, 2),
-                   "breaker": False, "action": "REVERSE",
+                   "breaker": False, "calendar_trust": cal_trust, "action": "REVERSE",
                    "allow_new_entry": True, "allow_increase": True,
                    "allow_reduce": True, "allow_close": True,
                    "allow_reverse": True,
@@ -314,7 +330,7 @@ class RiskManagerAgent(BaseAgent):
                        "var_1d": round(one_bar_loss, 2),
                        "one_bar_parametric_loss_proxy": round(one_bar_loss, 2),
                        "one_bar_expected_shortfall": round(one_bar_es, 2),
-                       "breaker": False, "action": "HOLD",
+                       "breaker": False, "calendar_trust": cal_trust, "action": "HOLD",
                        "allow_new_entry": False, "allow_increase": False,
                        "allow_reduce": True, "allow_close": True,
                        "allow_reverse": False,
@@ -334,7 +350,7 @@ class RiskManagerAgent(BaseAgent):
                    "var_1d": round(one_bar_loss, 2),
                    "one_bar_parametric_loss_proxy": round(one_bar_loss, 2),
                    "one_bar_expected_shortfall": round(one_bar_es, 2),
-                   "breaker": False, "action": action,
+                   "breaker": False, "calendar_trust": cal_trust, "action": action,
                    "allow_new_entry": True, "allow_increase": True,
                    "allow_reduce": True, "allow_close": True,
                    "allow_reverse": True,
@@ -352,7 +368,7 @@ class RiskManagerAgent(BaseAgent):
                "var_1d": round(one_bar_loss, 2),
                "one_bar_parametric_loss_proxy": round(one_bar_loss, 2),
                "one_bar_expected_shortfall": round(one_bar_es, 2),
-               "breaker": False, "action": "HOLD",
+               "breaker": False, "calendar_trust": cal_trust, "action": "HOLD",
                "allow_new_entry": allow_new_entry,
                "allow_increase": allow_increase,
                "allow_reduce": True, "allow_close": True,

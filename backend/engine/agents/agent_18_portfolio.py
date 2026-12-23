@@ -126,6 +126,13 @@ class PortfolioAgent(BaseAgent):
         # legs of one flip both carry the SAME fill id (one execution event,
         # two ledger records), so cash movement vs ledger reconciles 1:1.
         fill_id = fill.get("fill_id")
+        # v1.5.2 (spec 5.3/8.2): the FULL provenance chain travels into the
+        # ledger - event_id, order_id, signal_ts, fill_bar_ts, fill_kind
+        # and fill_evidence. The ledger is not the only home of signal
+        # details (8.2), but every record is traceable back to its event.
+        provenance = {k: fill.get(k) for k in
+                      ("event_id", "order_id", "signal_ts", "fill_bar_ts",
+                       "fill_kind", "fill_evidence")}
         cur = pos["qty"]
         fill_ts = fill.get("time")
         fill_cycle = fill.get("cycle")
@@ -166,6 +173,7 @@ class PortfolioAgent(BaseAgent):
                    "time": fill_ts, "cycle": fill_cycle,
                    "note": fill.get("note"),
                    "fill_id": fill_id,
+                   **provenance,
                    "entry_price": round(float(pos.get("avg", 0.0)), 6),
                    "mae_pct": round(float(pos.get("mae", 0.0)), 6),
                    "mfe_pct": round(float(pos.get("mfe", 0.0)), 6),
@@ -196,6 +204,7 @@ class PortfolioAgent(BaseAgent):
                     "realized_pnl": 0.0, "time": fill_ts, "cycle": fill_cycle,
                     "note": fill.get("note"),
                     "fill_id": fill_id,
+                    **provenance,
                     **_lifecycle(tid2, fill_ts, fill_cycle, False)})
                 pos["qty"] = new_qty
                 if stop_dist > 0:
@@ -234,6 +243,7 @@ class PortfolioAgent(BaseAgent):
                 "commission": round(fee_total, 6), "realized_pnl": 0.0,
                 "time": fill_ts, "cycle": fill_cycle, "note": fill.get("note"),
                 "fill_id": fill_id,
+                **provenance,
                 "closed": False, "leg_closed": False, "trade_closed": False,
                 "trade_id": tid,
                 **({"entry_time": fill_ts, "entry_cycle": fill_cycle} if cur == 0 else {})})

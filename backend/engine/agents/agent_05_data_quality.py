@@ -53,7 +53,8 @@ import pandas as pd
 
 from ..base_agent import BaseAgent
 from ..contracts import DataQualityState
-from ..sessions import session_context, last_expected_session_close
+from ..sessions import (session_context, session_assessment,
+                        last_expected_session_close)
 
 CORE = ["open", "high", "low", "close"]
 
@@ -88,7 +89,8 @@ class DataQualityAgent(BaseAgent):
         issues = {"nan_rows": 0, "bad_prices": 0, "ohlc_violations": 0,
                   "bad_volume": 0, "duplicate_ts": 0, "non_monotonic": 0,
                   "time_gaps": 0, "stale_bar": 0, "volume_column_missing": 0,
-                  "market_closed": 0, "calendar_unknown": 0}
+                  "market_closed": 0, "calendar_unknown": 0,
+                  "calendar_unproven": 0}
         # v1.5.1 (spec P0-09): volume is an OPTIONAL column - an asset or
         # provider may not offer it. Its ABSENCE is an explicit degraded
         # finding (volume_missing), never an exception and never a silent
@@ -165,20 +167,52 @@ class DataQualityAgent(BaseAgent):
                     if last.tzinfo is None:
                         last = last.tz_localize(timezone.utc)
                     asset_class = self.config.symbol_class.get(ctx.get("symbol", ""), "")
-                    state, note = session_context(asset_class)
-                    if state == "unknown_class":
+                    # v1.5.2 (spec 5.5): the DECLARED deterministic clock -
+                    # a fixed-anchor run judges freshness against ITS OWN
+                    # timeline, never against wall clock (which would
+                    # misreport every anchored bar as stale). None = live.
+                    anchor = getattr(self.config, "dq_time_anchor", None)
+                    if anchor:
+                        # the declared deterministic clock ADVANCES with the
+                        # engine cycle (one bar per cycle) so it tracks the
+                        # simulated market timeline - a frozen clock would
+                        # judge every later bar against a stale moment
+                        dq_now = (pd.Timestamp(anchor, tz="UTC")
+                                  + pd.Timedelta(
+                                      minutes=float(ctx.get("cycle", 0))
+                                      * float(self.config.bar_minutes))
+                                  ).to_pydatetime()
+                    else:
+                        dq_now = datetime.now(timezone.utc)
+                    # v1.5.2 (spec P0-09): the SINGLE structured assessment
+                    # - session_open vs calendar_coverage vs freshness
+                    # provability are three DIFFERENT facts (8.1). The trust
+                    # grade lands on the DQ state as an explicit field; the
+                    # risk manager turns partial/unknown into an entry gate.
+                    ass = session_assessment(asset_class, dq_now)
+                    st.calendar_trust = ass["calendar_trust"]
+                    if ass["calendar_trust"] == "unknown":
                         issues["calendar_unknown"] = 1
-                    elif state != "open":
-                        expected = last_expected_session_close(asset_class)
+                    if ass["calendar_trust"] in ("partial", "unknown"):
+                        # no freshness verdict is possible: the holiday
+                        # table cannot prove this date is a trading day
+                        # (or there is no template at all). Reported as
+                        # its OWN reason code - NOT folded into severity
+                        # (spec 3.3: never mislabel unproven as corrupt).
+                        issues["calendar_unproven"] = 1
+                        if "calendar_unproven" not in st.reason_codes:
+                            st.reason_codes.append("calendar_unproven")
+                    elif ass["state"] != "open":
+                        expected = last_expected_session_close(asset_class,
+                                                               dq_now)
                         if last >= expected - pd.Timedelta(minutes=15):
                             issues["market_closed"] = 1
                         else:
                             issues["stale_bar"] = 1   # closed, but the last bar predates the close
                     else:
-                        now = datetime.now(timezone.utc)
                         median = diffs.median() if len(diffs) else pd.Timedelta(minutes=1)
                         grace = max(5 * median, pd.Timedelta(minutes=5))
-                        if now - last > grace:
+                        if dq_now - last > grace:
                             issues["stale_bar"] = 1
                 except (TypeError, ValueError, IndexError):
                     pass  # exotic index -> skip staleness, never crash the pipeline
