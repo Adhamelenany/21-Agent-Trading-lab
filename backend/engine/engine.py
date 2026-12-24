@@ -124,12 +124,14 @@ def _preserve_corrupt_state(path, note):
 # re-encoded from the legacy 3-field format to the versioned evt:v2
 # identity (lossless - same three fields, timestamp re-normalised UTC).
 # All migrations are explicit; anything else is refused (SAFE mode).
-STATE_SCHEMA_VERSION = 5
+STATE_SCHEMA_VERSION = 6
 MIGRATIONS = {
-    2: "v2->v5: add last_bar_ts/dq_states/regime_state/latches/processed_events (defaults)",
-    3: "v3->v5: add processed_events idempotency ledger (defaults)",
-    4: "v4->v5: event ids re-encoded to evt:v2 (lossless, explicit) + "
+    2: "v2->v6: add last_bar_ts/dq_states/regime_state/latches/processed_events (defaults)",
+    3: "v3->v6: add processed_events idempotency ledger (defaults)",
+    4: "v4->v6: event ids re-encoded to evt:v2 (lossless, explicit) + "
        "bar_watermarks/event counters/order_seq added (defaults)",
+    5: "v5->v6: add last_committed_feed_meta + last_mark_ts (defaults) "
+       "[v1.5.2-RC-02: mark barrier + attempt/committed metadata]",
 }
 # v1.5.2 (spec P0-13): semantics strings of PREVIOUS engines whose state
 # is migrated EXPLICITLY (positions/ledger preserved, pending orders
@@ -143,6 +145,13 @@ PREV_SEMANTICS = {
     # the migrated last_committed events; pending orders preserved - the
     # v1.5.2 provenance contract still applies to them).
     "v1.5.2-event-clock-fill-provenance-calendar-gates-transactional-cycle",
+    # v1.5.2-RC-02 (spec P1-03/P0-01): the semantics this RC batch
+    # REPLACES. Its states migrate EXPLICITLY (positions/ledger/counters
+    # preserved; pending orders CANCELLED - the eligibility-contract and
+    # session-deferral semantics change fill eligibility, so pre-RC-02
+    # queued orders are unprovable under the new contract; journaled).
+    "v1.5.2-integrity-closure-evt-v2-identity-watermark-"
+    "failclosed-calendar-transactional-commit",
 }
 
 
@@ -210,6 +219,21 @@ class Engine:
         self.last_durable_commit_ts = None
         self.last_abort = None
         self.last_feed_meta = {}
+        # v1.5.2-RC-02 (spec P1-01): ATTEMPT vs COMMITTED feed metadata -
+        # the attempt record is telemetry (labelled as such in health);
+        # last_committed_feed_meta is updated ONLY at the commit boundary
+        # and participates in the transaction snapshot/rollback.
+        self.last_attempt_feed_meta = {}
+        self.last_committed_feed_meta = {}
+        self.last_attempt_status = None
+        # v1.5.2-RC-02 (spec 5.3 Phase F / 5.4): the MARK BARRIER facts -
+        # marked (eligible prices only) vs held_last_valid (no eligible
+        # candle this cycle). A rejected candle never refreshes a mark.
+        self.mark_status = "never_marked"
+        self.last_mark_ts = None
+        self.last_rejections = {}     # symbol -> last rejection record
+        # v1.5.2-RC-02 (spec P1-05): cycles refused by the bus guard.
+        self.bus_guard_refusals = 0
         self._txn_committed = False
         self._load_state()
 
@@ -577,6 +601,22 @@ class Engine:
             # FIC-04: the execution ORDER seq persists with the state -
             # order ids never repeat across restarts or migrations.
             staged["order_seq"] = _finite_int(st.get("order_seq", 0), "order_seq")
+            # v1.5.2-RC-02 (spec P1-01): the committed feed metadata is a
+            # dict of symbol -> metadata dict; anything else refuses.
+            staged["last_committed_feed_meta"] = st.get(
+                "last_committed_feed_meta", {})
+            if not isinstance(staged["last_committed_feed_meta"], dict):
+                raise ValueError("last_committed_feed_meta must be a dict")
+            for s, m in staged["last_committed_feed_meta"].items():
+                if not isinstance(m, dict):
+                    raise ValueError(
+                        f"last_committed_feed_meta[{s}] must be a dict")
+            # v1.5.2-RC-02 (spec 5.4): the last accepted mark timestamps.
+            staged["last_mark_ts"] = st.get("last_mark_ts", {})
+            if not isinstance(staged["last_mark_ts"], dict):
+                raise ValueError("last_mark_ts must be a dict")
+            for s, t in staged["last_mark_ts"].items():
+                _parse_ts_str(str(t), f"last_mark_ts[{s}]")
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             # inconsistent state: refuse to resume trading from it (P0-06)
             # and keep a diagnostic copy of the refused file (spec P0-01)
@@ -614,6 +654,9 @@ class Engine:
         self.bar_watermarks = dict(staged.get("bar_watermarks", {}))
         self.event_counters = dict(staged.get("event_counters", {}))
         self.agents["execution"].order_seq = staged.get("order_seq", 0)
+        self.last_committed_feed_meta = dict(
+            staged.get("last_committed_feed_meta", {}))
+        pf.last_mark_ts = dict(staged.get("last_mark_ts", {}))
         if migrated_semantics:
             self.journal("pending_orders_cancelled",
                          {"reason": "v1.5.1 -> v1.5.2 semantics migration",
@@ -670,6 +713,12 @@ class Engine:
             # FIC-04: the order-id counter persists (fills never repeat
             # order ids across restarts, symmetric with fill_seq).
             "order_seq": self.agents["execution"].order_seq,
+            # v1.5.2-RC-02 (spec P1-01): the COMMITTED feed metadata and
+            # the last accepted mark timestamps travel with the state -
+            # a restart never mistakes attempt metadata for committed.
+            "last_committed_feed_meta": self.last_committed_feed_meta,
+            "last_mark_ts": {s: str(t) for s, t in
+                             self.agents["portfolio"].last_mark_ts.items()},
             "saved_at": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -771,6 +820,26 @@ class Engine:
           NEVER rolls the committed state back - memory and disk cannot
           be diverged by a monitoring-layer bug (7.1)."""
         with self._lock:
+            # v1.5.2-RC-02 (spec P1-05 10.2): the no-unauthorized-
+            # subscriber invariant is ENFORCED at cycle start - an
+            # external subscriber registered before the transaction would
+            # observe events of a cycle that may be aborted. The cycle is
+            # REFUSED here, before ANY mutation (no counters, no snapshot,
+            # no transaction state change).
+            if self.bus.has_unauthorized_subscribers():
+                self.bus_guard_refusals += 1
+                topics = [t for t, h in self.bus._subs.items()
+                          if h and t not in self.bus.allowed_internal_subscribers]
+                self.journal("bus_guard_refusal", {
+                    "topics": topics,
+                    "reason": "unauthorized event-bus subscribers - cycle "
+                              "refused before any mutation (spec P1-05)"})
+                raise RuntimeError(
+                    "cycle refused: unauthorized event-bus subscribers on "
+                    f"topics {topics} - declare them in "
+                    "bus.allowed_internal_subscribers or remove them "
+                    "(spec P1-05; the full Outbox is mandatory before any "
+                    "external integration)")
             import uuid
             self.cycle_attempts_total += 1
             self.last_transaction_id = (
@@ -790,6 +859,13 @@ class Engine:
                 if self._txn_committed:
                     # POST-COMMIT failure: the cycle's decision stands.
                     self.cycle_transaction_status = "committed"
+                    # v1.5.2-RC-02 (spec P1-01): the cycle DID commit - the
+                    # observation failure is post-commit only.
+                    self.last_attempt_status = {
+                        "ts": datetime.now(timezone.utc).isoformat(),
+                        "transaction_id": self.last_transaction_id,
+                        "status": "committed",
+                        "post_commit_error": f"{type(exc).__name__}: {exc}"[:160]}
                     self.post_commit_errors_total += 1
                     self.journal("post_commit_observation_error", {
                         "cycle": self.cycle,
@@ -803,6 +879,13 @@ class Engine:
                 self._txn_rollback(snap)
                 self.cycle_aborts_total += 1
                 self.cycle_transaction_status = "aborted"
+                # v1.5.2-RC-02 (spec P1-01): the attempt status is ABORTED
+                # - the attempt metadata stays attempt-only telemetry.
+                self.last_attempt_status = {
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "transaction_id": self.last_transaction_id,
+                    "status": "aborted",
+                    "error": f"{type(exc).__name__}: {exc}"[:160]}
                 self.last_abort = {
                     "cycle": attempted, "ts": datetime.now(timezone.utc).isoformat(),
                     "error": f"{type(exc).__name__}: {exc}"[:200]}
@@ -827,6 +910,11 @@ class Engine:
                 raise
             self.bus.transaction_active = False
             self.cycle_transaction_status = "committed"
+            # v1.5.2-RC-02 (spec P1-01): the attempt became a COMMIT.
+            self.last_attempt_status = {
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "transaction_id": self.last_transaction_id,
+                "status": "committed"}
 
     # ---------------- cycle transaction (spec P0-08) ----------------
 
@@ -892,6 +980,15 @@ class Engine:
             "regime_state": copy.deepcopy(rg._state),
             # FIC-04 6.4: FULL bus history CONTENT (not lengths)
             "bus_hist": {t: list(d) for t, d in self.bus.history.items()},
+            # v1.5.2-RC-02 (spec P1-01 + 5.3 F): the COMMITTED feed
+            # metadata and the mark-barrier facts participate in the
+            # transaction - an aborted cycle leaves no partial metadata
+            # or mark timestamp behind.
+            "last_committed_feed_meta": copy.deepcopy(
+                self.last_committed_feed_meta),
+            "pf_last_mark_ts": dict(pf.last_mark_ts),
+            "mark_status": self.mark_status,
+            "last_mark_ts": self.last_mark_ts,
         }
 
     def _txn_rollback(self, snap):
@@ -945,6 +1042,13 @@ class Engine:
         for t, items in snap["bus_hist"].items():
             self.bus.history[t].clear()
             self.bus.history[t].extend(items)
+        # v1.5.2-RC-02 (spec P1-01): the committed feed metadata and the
+        # mark-barrier facts roll back with everything else.
+        self.last_committed_feed_meta = copy.deepcopy(
+            snap["last_committed_feed_meta"])
+        pf.last_mark_ts = dict(snap["pf_last_mark_ts"])
+        self.mark_status = snap["mark_status"]
+        self.last_mark_ts = snap["last_mark_ts"]
 
     def _check_cycle_invariants(self):
         """v1.5.2 (spec 2.3 step 4): the final consistency check BEFORE
@@ -968,6 +1072,46 @@ class Engine:
         if not math.isfinite(eq):
             raise RuntimeError(f"cycle invariant: non-finite equity {eq!r}")
 
+    def _price_integrity(self, df, sym, timeframe, meta):
+        """v1.5.2-RC-02 (spec 5.3 Phase D + 5.2 rules 1-9): the ENGINE-LEVEL
+        price-integrity gate on the NEW candidate event's last row -
+        BEFORE the mark barrier, the fill phase and any decision. Returns
+        (ok, reason). Volume absence is deliberately NOT a price fault
+        (spec 5.3 D: missing volume restricts the Volume Agent, it never
+        corrupts a valid price)."""
+        import pandas as _pd
+        if df is None or len(df) == 0:
+            return False, "empty_frame"
+        for k in ("open", "high", "low", "close"):
+            if k not in df.columns:
+                return False, f"missing_column:{k}"
+        row = df.iloc[-1]
+        vals = {}
+        for k in ("open", "high", "low", "close"):
+            v = row[k]
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                return False, f"unparseable_{k}"
+            if _pd.isna(v) or not math.isfinite(f):
+                return False, f"non_finite_{k}"
+            if f <= 0:
+                return False, f"non_positive_{k}"
+            vals[k] = f
+        if vals["high"] < max(vals["open"], vals["close"]) \
+                or vals["low"] > min(vals["open"], vals["close"]) \
+                or vals["high"] < vals["low"]:
+            return False, "ohlc_relation_violation"
+        # spec 5.2 rule 8: the source/symbol/timeframe identity must match
+        # the settings contract - a declared mismatch refuses the event.
+        m_sym = meta.get("symbol")
+        m_tf = meta.get("timeframe")
+        if m_sym is not None and str(m_sym) != str(sym):
+            return False, f"meta_symbol_mismatch ({m_sym}!={sym})"
+        if m_tf is not None and str(m_tf) != str(timeframe):
+            return False, f"meta_timeframe_mismatch ({m_tf}!={timeframe})"
+        return True, "ok"
+
     def _cycle_body(self):
         self.cycle += 1
         now = datetime.now(timezone.utc).isoformat()
@@ -975,6 +1119,11 @@ class Engine:
         feed = self.agents["data_feed"]
 
         # 1) fetch/step the feed ONCE per symbol per cycle.
+        #    v1.5.2-RC-02 (spec 5.3 Phase B): this is the COLLECT RAW FEED
+        #    phase - the frame, the metadata and the candidate timestamp
+        #    land in the ATTEMPT records only. portfolio.last_price and
+        #    peak_equity are NOT touched here, and the attempt metadata is
+        #    never published to Health as committed data.
         bars_by_sym, ts_by_sym = {}, {}
         for sym in self.config.symbols:
             fctx = {"agents": self.agents, "cycle": self.cycle,
@@ -983,7 +1132,14 @@ class Engine:
             df = fctx.get("bars")
             # FIC-01 REVISION detection: the envelope's revision_id (when
             # the provider declares one) travels with the feed output.
-            self.last_feed_meta[sym] = (out or {}).get("bar_meta") or {}
+            meta = (out or {}).get("bar_meta") or {}
+            self.last_feed_meta[sym] = meta
+            # v1.5.2-RC-02 (spec P1-01): the ATTEMPT record - labelled
+            # attempt telemetry, never shown as the last committed feed.
+            self.last_attempt_feed_meta[sym] = {
+                "meta": meta,
+                "transaction_id": self.last_transaction_id,
+                "attempt_ts": now}
             if df is None or len(df) == 0:
                 continue
             bars_by_sym[sym] = df
@@ -992,18 +1148,16 @@ class Engine:
             raw_ts = out.get("last_bar_ts") if isinstance(out, dict) else None
             ts_by_sym[sym] = raw_ts or (str(df.index[-1]) if len(df.index) else str(len(df)))
 
-        # 2) mark EVERY position to market BEFORE any decision.
-        closes = {s: float(df["close"].iloc[-1])
-                  for s, df in bars_by_sym.items() if len(df)}
-        if closes:
-            pf.mark_to_market(closes)
-
-        # v1.5.2 (spec P0-02): the guard/pending baselines are captured
-        # BEFORE any mutation. The v1.5.1 code captured them AFTER the
-        # candle-guard update below, so a guard-only advance was
-        # invisible to the before/after comparison and never
-        # checkpointed. The guard's own progress IS the change that
-        # must be saved.
+        # 2) v1.5.2-RC-02 (spec P0-01): THE EARLY MARK-TO-MARKET IS REMOVED.
+        #    The v1.5.2 cycle marked the portfolio from the RAW last closes
+        #    BEFORE classifying the events - a candle about to be rejected
+        #    as duplicate/late/revision/invalid had ALREADY moved
+        #    last_price, equity_value, peak_equity, the drawdown measure
+        #    and the breaker inputs of every other symbol. No unclassified
+        #    price reaches the portfolio in this batch: the only
+        #    mark_to_market call is the SYNCHRONIZED MARK BARRIER below
+        #    (Phase F), fed exclusively by mark-eligible accepted events.
+        #    The baselines are captured before any mutation (spec P0-02).
         pending_before = json.dumps(self.agents["execution"].pending,
                                     sort_keys=True, default=str)
         guard_before = json.dumps(self.last_bar_ts,
@@ -1057,6 +1211,10 @@ class Engine:
                     # committed. It is never processed as a new candle and
                     # never silently re-decided; it is counted + journaled.
                     self.event_counters["revision"] += 1
+                    self.last_rejections[sym] = {
+                        "status": "revision", "ts": ts,
+                        "timeframe": timeframe,
+                        "revision_id": str(revision_id)[:60], "at": now}
                     self.journal("event_revision_refused", {
                         "symbol": sym, "timeframe": timeframe, "ts": ts,
                         "revision_id": str(revision_id)[:60],
@@ -1064,22 +1222,73 @@ class Engine:
                                   "decision on the same bar)"})
                     continue
                 self.event_counters["duplicate"] += 1
+                self.last_rejections[sym] = {
+                    "status": "duplicate", "ts": ts,
+                    "timeframe": timeframe, "at": now}
                 continue
             if wm is not None and ts < wm:
                 # FIC-01 3.2 LATE: strictly older than the last committed
                 # event of this stream - refused from the trading path,
                 # the guard and the watermark stay untouched.
                 self.event_counters["late"] += 1
+                self.last_rejections[sym] = {
+                    "status": "late", "ts": ts,
+                    "timeframe": timeframe, "watermark": wm, "at": now}
                 self.journal("event_late_rejected", {
                     "symbol": sym, "timeframe": timeframe, "ts": ts,
                     "watermark": wm,
                     "reason": "candle older than the last committed event"})
                 continue
+            prev_guard = self.last_bar_ts.get(sym)
+            prev_wm = self.bar_watermarks.get(wm_key)
             self.last_bar_ts[sym] = ts
             self.bar_watermarks[wm_key] = ts
             self.event_counters["new"] += 1
             event_ids[sym] = eid
-            fresh[sym] = {"bars": bars_by_sym[sym], "ts": ts}
+            # v1.5.2-RC-02 (spec 5.3 Phase D): PRICE INTEGRITY + FEED
+            # FINALITY run BEFORE the guard/watermark mutation above is
+            # allowed to stand for the trading path - a failing candidate
+            # is INVALID, its guard/watermark/counters untouched, and it
+            # can never reach Mark/Fill/Decision.
+            # (The checks below run on the NEW event only - duplicate/
+            # late/revision were already refused above.)
+            ok, reason = self._price_integrity(bars_by_sym[sym], sym,
+                                               timeframe, feed_meta)
+            if not ok or feed_meta.get("is_final") is False:
+                # v1.5.2-RC-02 (spec 5.3 Phase C/D): a rejected event must
+                # leave NO trace - the guard and the watermark are restored
+                # to their EXACT pre-classification values (never popped),
+                # the 'new' counter is undone, and the rejection is recorded
+                # per symbol (health fact 13.2) + journaled.
+                if prev_guard is None:
+                    self.last_bar_ts.pop(sym, None)
+                else:
+                    self.last_bar_ts[sym] = prev_guard
+                if prev_wm is None:
+                    self.bar_watermarks.pop(wm_key, None)
+                else:
+                    self.bar_watermarks[wm_key] = prev_wm
+                self.event_counters["new"] -= 1
+                event_ids.pop(sym, None)
+                self.event_counters["invalid"] += 1
+                if not ok:
+                    rej_reason = reason
+                else:
+                    # spec 5.2 rule 6: a non-final candle (or unknown
+                    # finality in a mode requiring proven finality) is
+                    # refused before the portfolio - it can never enter
+                    # Mark/Fill/Decision.
+                    rej_reason = "feed_not_final (is_final=false)"
+                self.last_rejections[sym] = {
+                    "status": "invalid", "reason": rej_reason,
+                    "ts": ts, "timeframe": timeframe, "at": now}
+                self.journal("event_invalid", {
+                    "symbol": sym, "timeframe": timeframe, "ts": ts,
+                    "reason": rej_reason})
+                continue
+            fresh[sym] = {"bars": bars_by_sym[sym], "ts": ts,
+                          "price_integrity": "valid",
+                          "feed_finality": "final"}
         processed_any = bool(fresh)
         # v1.5.1 gates travel with every context: a failed restore
         # (P0-06), a latched execution fault (P0-01) or an unpersisted
@@ -1093,19 +1302,43 @@ class Engine:
                          "bars_override": True, "bar_ts": info["ts"],
                          "event_id": event_ids[sym],
                          # FIC-03 5.4.1: the execution mode is EXPLICIT -
-                         # the risk manager's calendar gate is fail-closed
-                         # for missing trust ONLY in this (live) mode.
-                         "execution_mode": "live",
+                         # derived from the config (spec P1-03 8.3), never
+                         # a hard-coded "live" - and the risk manager's
+                         # calendar gate is fail-closed for missing trust
+                         # ONLY in live mode.
+                         "execution_mode": self.config.execution_mode,
+                         # v1.5.2-RC-02 (spec 5.3 Phase C/D seeds): the
+                         # classification verdicts travel into the DQ
+                         # eligibility contract.
+                         "event_status": "new",
+                         "price_integrity": info["price_integrity"],
+                         "feed_finality": info["feed_finality"],
                          "phase": "fill",
                          "startup_state_ok": startup_ok}
         for sym, ctx in ctxs.items():
             self.agents["orchestrator"].run(ctx)          # fill phase
-        # v1.5.1 (spec P0-04): ONE synchronized mark-to-market with
-        # ALL fresh closes - never per-symbol (intermediate peaks would
-        # mix prices and make the breaker order-dependent, T37/T38).
-        if ctxs:
-            pf.mark_to_market({s: float(ctx["bars"]["close"].iloc[-1])
-                               for s, ctx in ctxs.items()})
+        # v1.5.2-RC-02 (spec 5.3 Phase F): THE SYNCHRONIZED MARK BARRIER.
+        # ONE mark_to_market per cycle, fed ONLY by the symbols whose DQ
+        # eligibility contract says mark_eligible (accepted event + proven
+        # price integrity + final candle + non-blocked DQ). A duplicate/
+        # late/revision/invalid/provisional price NEVER enters here; a
+        # symbol without an eligible candle HOLDS its last valid mark
+        # (held_last_valid), and one symbol's rejection can never move
+        # the valuation of the others.
+        mark_prices = {}
+        for s, ctx in ctxs.items():
+            contract = ctx.get("data_quality_contract") or {}
+            if contract.get("mark_eligible") is True:
+                mark_prices[s] = float(ctx["bars"]["close"].iloc[-1])
+        if mark_prices:
+            pf.mark_to_market(mark_prices, ts=now)
+            self.mark_status = "marked"
+            self.last_mark_ts = now
+        else:
+            # spec 5.4: no eligible price -> hold the last accepted mark;
+            # its age is a health fact (mark_age_sec), never silently
+            # refreshed and never replaced by a rejected candidate.
+            self.mark_status = "held_last_valid"
         for sym, ctx in ctxs.items():
             ctx["phase"] = "decide"
             self.agents["orchestrator"].run(ctx)          # decide phase
@@ -1138,6 +1371,13 @@ class Engine:
             self.processed_events[eid] = now
         while len(self.processed_events) > 2000:
             self.processed_events.pop(next(iter(self.processed_events)))
+        # v1.5.2-RC-02 (spec P1-01): at the SAME commit boundary the
+        # attempt metadata of the accepted events becomes the COMMITTED
+        # metadata - never before (an abort would leak it), never after
+        # (an observation failure must not promote attempt data).
+        for s in event_ids:
+            m = self.last_attempt_feed_meta.get(s) or {}
+            self.last_committed_feed_meta[s] = copy.deepcopy(m.get("meta") or {})
         self.journal("cycle_committed", {"events": committed_ids,
                                          "cycle": self.cycle,
                                          "transaction_id":
@@ -1430,11 +1670,48 @@ class Engine:
         checks["duplicate_events_total"] = self.event_counters.get("duplicate", 0)
         checks["invalid_events_total"] = self.event_counters.get("invalid", 0)
         checks["revision_events_total"] = self.event_counters.get("revision", 0)
+        checks["new_events_total"] = self.event_counters.get("new", 0)
+        # v1.5.2-RC-02 (spec 13): the separated feed/mark/session facts.
+        checks["execution_mode"] = self.config.execution_mode
+        checks["feed_last_committed"] = {
+            s: (m or {}).get("timestamp")
+            for s, m in self.last_committed_feed_meta.items()}
+        checks["feed_last_attempt"] = {
+            s: ((m.get("meta") or {}).get("timestamp"))
+            for s, m in self.last_attempt_feed_meta.items()}
+        checks["feed_attempt_status"] = self.last_attempt_status
+        checks["mark_status"] = self.mark_status
+        pf_mark = agents["portfolio"].last_mark_ts
+        if self.last_mark_ts:
+            try:
+                lm = datetime.fromisoformat(self.last_mark_ts)
+                checks["mark_age_sec"] = round(
+                    (datetime.now(timezone.utc) - lm).total_seconds(), 1)
+            except (TypeError, ValueError):
+                pass
+        if pf_mark:
+            checks["mark_age_per_symbol"] = {
+                s: (round((datetime.now(timezone.utc)
+                           - datetime.fromisoformat(str(t))).total_seconds(), 1)
+                    if t else None)
+                for s, t in pf_mark.items()}
+        if self.last_rejections:
+            checks["last_rejections"] = dict(self.last_rejections)
+        if self.bar_watermarks:
+            checks["bar_watermarks"] = dict(self.bar_watermarks)
+        if self.bus.unauthorized_subscriber_refusals:
+            checks["unauthorized_subscriber_refusals"] = \
+                self.bus.unauthorized_subscriber_refusals
+        if self.bus_guard_refusals:
+            checks["bus_guard_refusals"] = self.bus_guard_refusals
         # FIC-14: feed facts - the source, the last finality envelope and
         # the last final candle per symbol, straight from the feed agent.
         checks["feed_source"] = self.config.source
+        # v1.5.2-RC-02 (spec P1-01): the FINALITY shown here is the
+        # COMMITTED envelope - attempt metadata is reported separately
+        # above (feed_last_attempt), never in its place.
         fin = [f"{s}:{bool((m or {}).get('is_final', True))}"
-               for s, m in self.last_feed_meta.items()]
+               for s, m in self.last_committed_feed_meta.items()]
         if fin:
             checks["feed_finality"] = fin
         checks["last_final_ts"] = {s: str(t) for s, t
@@ -1495,6 +1772,9 @@ class Engine:
                 "time": datetime.now(timezone.utc).isoformat(),
                 "uptime_sec": round(time.time() - self.started_at, 1),
                 "source": self.config.source,
+                # v1.5.2-RC-02 (spec P1-03): the EXPLICIT execution mode -
+                # the dashboard never describes a simulation as live.
+                "execution_mode": self.config.execution_mode,
                 "symbols": self.config.symbols,
                 "semantics_version": SEMANTICS_VERSION,
                 "candles": candles,
@@ -1528,6 +1808,12 @@ class Engine:
                     "aborts_total": self.cycle_aborts_total,
                     "last_abort": self.last_abort,
                     "event_counters": dict(self.event_counters),
+                    # v1.5.2-RC-02: the mark-barrier facts (spec 5.4)
+                    "mark_status": self.mark_status,
+                    "last_mark_ts": self.last_mark_ts,
+                    "last_rejections": dict(self.last_rejections),
+                    "feed_last_committed": dict(self.last_committed_feed_meta),
+                    "feed_attempt_status": self.last_attempt_status,
                 },
                 # v1.5.1 (spec V16-H foundation): truth panels - the operating
                 # mode, the pending-vs-filled distinction and the restore
