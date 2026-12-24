@@ -1,0 +1,214 @@
+{
+  "run_id": "NR-20261224-015854",
+  "started_utc": "2026-12-24T01:58:54.020922+00:00",
+  "cycles_before_injection": 30,
+  "config_fingerprint": {
+    "symbols": [
+      "BTC/USD",
+      "AAPL",
+      "EUR/USD"
+    ],
+    "execution_mode": "simulator",
+    "sim_anchor": "2026-01-01T00:00:00Z"
+  },
+  "financial_state_before": {
+    "last_price": {
+      "BTC/USD": 59263.06582067557,
+      "AAPL": 203.0984484735763,
+      "EUR/USD": 1.0805602012042936
+    },
+    "equity": 100012.87885570935,
+    "peak": 100047.88275947674,
+    "breaker": false,
+    "cash": 105448.32240832053,
+    "trades": 8,
+    "equity_curve_len": 30,
+    "equity_last": {
+      "t": "2026-12-24T01:58:53.968143+00:00",
+      "cycle": 30,
+      "equity": 100012.88,
+      "gross": 5435.44
+    }
+  },
+  "financial_state_after": {
+    "last_price": {
+      "BTC/USD": 59263.06582067557,
+      "AAPL": 203.0984484735763,
+      "EUR/USD": 1.0805602012042936
+    },
+    "equity": 100012.87885570935,
+    "peak": 100047.88275947674,
+    "breaker": false,
+    "cash": 105448.32240832053,
+    "trades": 8,
+    "equity_curve_len": 30,
+    "equity_last": {
+      "t": "2026-12-24T01:58:53.968143+00:00",
+      "cycle": 30,
+      "equity": 100012.88,
+      "gross": 5435.44
+    }
+  },
+  "financial_state_unchanged": true,
+  "counters_before": {
+    "new": 90,
+    "duplicate": 0,
+    "late": 0,
+    "invalid": 0,
+    "revision": 0
+  },
+  "counters_after": {
+    "new": 90,
+    "duplicate": 15,
+    "late": 1,
+    "invalid": 4,
+    "revision": 1
+  },
+  "new_committed_event_ids_during_injections": [],
+  "injections": [
+    {
+      "event": "late + extreme price (9e99)",
+      "expected": "LATE refused, no financial effect",
+      "financial_state_unchanged": true,
+      "counters": {
+        "new": 90,
+        "duplicate": 2,
+        "late": 1,
+        "invalid": 0,
+        "revision": 0
+      },
+      "mark_status": "held_last_valid",
+      "rejection": {
+        "status": "late",
+        "ts": "2025-12-31T23:29:00+00:00",
+        "timeframe": "1m",
+        "watermark": "2026-01-01T00:29:00+00:00",
+        "at": "2026-12-24T01:58:54.014665+00:00"
+      }
+    },
+    {
+      "event": "duplicate + different price",
+      "expected": "DUPLICATE refused, no financial effect",
+      "financial_state_unchanged": true,
+      "counters": {
+        "new": 90,
+        "duplicate": 5,
+        "late": 1,
+        "invalid": 0,
+        "revision": 0
+      },
+      "mark_status": "held_last_valid",
+      "rejection": {
+        "status": "duplicate",
+        "ts": "2026-01-01T00:29:00+00:00",
+        "timeframe": "1m",
+        "at": "2026-12-24T01:58:54.015624+00:00"
+      }
+    },
+    {
+      "event": "revision of a committed candle",
+      "expected": "REVISION refused, no financial effect",
+      "financial_state_unchanged": true,
+      "counters": {
+        "new": 90,
+        "duplicate": 7,
+        "late": 1,
+        "invalid": 0,
+        "revision": 1
+      },
+      "mark_status": "held_last_valid",
+      "rejection": {
+        "status": "revision",
+        "ts": "2026-01-01T00:29:00+00:00",
+        "timeframe": "1m",
+        "revision_id": "rev-x",
+        "at": "2026-12-24T01:58:54.016514+00:00"
+      }
+    },
+    {
+      "event": "invalid OHLC (high < open)",
+      "expected": "INVALID refused, no financial effect",
+      "financial_state_unchanged": true,
+      "counters": {
+        "new": 90,
+        "duplicate": 9,
+        "late": 1,
+        "invalid": 1,
+        "revision": 1
+      },
+      "mark_status": "held_last_valid",
+      "rejection": {
+        "status": "invalid",
+        "reason": "ohlc_relation_violation",
+        "ts": "2026-01-01T00:34:00+00:00",
+        "timeframe": "1m",
+        "at": "2026-12-24T01:58:54.017428+00:00"
+      }
+    },
+    {
+      "event": "NaN close",
+      "expected": "INVALID refused, no financial effect",
+      "financial_state_unchanged": true,
+      "counters": {
+        "new": 90,
+        "duplicate": 11,
+        "late": 1,
+        "invalid": 2,
+        "revision": 1
+      },
+      "mark_status": "held_last_valid",
+      "rejection": {
+        "status": "invalid",
+        "reason": "non_finite_close",
+        "ts": "2026-01-01T00:34:00+00:00",
+        "timeframe": "1m",
+        "at": "2026-12-24T01:58:54.018567+00:00"
+      }
+    },
+    {
+      "event": "non-positive price (close=0)",
+      "expected": "INVALID refused, no financial effect",
+      "financial_state_unchanged": true,
+      "counters": {
+        "new": 90,
+        "duplicate": 13,
+        "late": 1,
+        "invalid": 3,
+        "revision": 1
+      },
+      "mark_status": "held_last_valid",
+      "rejection": {
+        "status": "invalid",
+        "reason": "non_positive_open",
+        "ts": "2026-01-01T00:34:00+00:00",
+        "timeframe": "1m",
+        "at": "2026-12-24T01:58:54.019526+00:00"
+      }
+    },
+    {
+      "event": "provisional candle (is_final=false)",
+      "expected": "INVALID(feed_not_final) refused",
+      "financial_state_unchanged": true,
+      "counters": {
+        "new": 90,
+        "duplicate": 15,
+        "late": 1,
+        "invalid": 4,
+        "revision": 1
+      },
+      "mark_status": "held_last_valid",
+      "rejection": {
+        "status": "invalid",
+        "reason": "feed_not_final (is_final=false)",
+        "ts": "2026-01-01T00:34:00+00:00",
+        "timeframe": "1m",
+        "at": "2026-12-24T01:58:54.020531+00:00"
+      }
+    }
+  ],
+  "verdict": "PASS",
+  "classification": "Negative Smoke/Operational Test - engine integrity evidence ONLY: NOT a backtest, NOT an edge/profitability proof, NOT paper-trading evidence (spec 12.5/18)",
+  "delta_equity": 0.0,
+  "delta_peak": 0.0,
+  "delta_cash": 0.0
+}

@@ -50,6 +50,8 @@ v1.5.1 (spec P0-02/P0-03/P0-06) - STAGED DECISION REDESIGN:
   close still pass.
 - A MANUAL CLOSE (ctx["manual_close"]) passes every entry gate.
 """
+from datetime import datetime, timedelta, timezone
+
 from ..base_agent import BaseAgent
 from ..contracts import CONFLICT_ORDER
 
@@ -99,6 +101,40 @@ class RiskManagerAgent(BaseAgent):
             cal_trust = "unknown" if mode == "live" else "not_applicable"
         session_state = dq_early.get("session_state")
         calendar_coverage = dq_early.get("calendar_coverage")
+        # v1.5.2-RC-02 (spec P1-02 7.2/7.3): the DECISION and the EXECUTION
+        # are separate facts. The session evidence comes ONLY from the DQ
+        # state (the Session Calendar Service is its single producer - the
+        # risk manager never re-computes the calendar). A closed or
+        # unassessable session in LIVE/PAPER forbids NEW exposure and
+        # defers (never fakes) the execution of risk-reducing orders; in
+        # SIMULATOR/REPLAY the timeline is the disclosed simulated/replayed
+        # clock (agent_04 time-acceleration contract), so the session facts
+        # travel with the decision WITHOUT gating it.
+        session_checked_at = datetime.now(timezone.utc).isoformat()
+        session_closed_now = (
+            mode in ("live", "paper")
+            and (not isinstance(session_state, str)
+                 or session_state.startswith("closed")
+                 or session_state in ("unknown", "unknown_class")))
+        _ttl = float(getattr(self.config, "deferred_order_ttl_sec", 900.0))
+
+        def _exec_facts(has_order, reducing):
+            """P1-02 7.3 execution facts: order_executable_now /
+            execution_deferred / defer_until_session_open / expiry."""
+            if not has_order:
+                return {"execution_deferred": False,
+                        "order_executable_now": False,
+                        "defer_until_session_open": False}
+            if session_closed_now and reducing:
+                return {"execution_deferred": True,
+                        "order_executable_now": False,
+                        "defer_until_session_open": True,
+                        "defer_expiry_ts": (datetime.now(timezone.utc)
+                                            + timedelta(seconds=_ttl)
+                                            ).isoformat()}
+            return {"execution_deferred": False,
+                    "order_executable_now": not session_closed_now,
+                    "defer_until_session_open": False}
 
         if pf.breaker_active:
             # Flatten, don't just gate: a breaker that leaves exposure on is
@@ -116,7 +152,11 @@ class RiskManagerAgent(BaseAgent):
                    "one_bar_expected_shortfall": round(one_bar_es, 2), "breaker": True,
                    "calendar_trust": cal_trust, "session_state": session_state,
                    "calendar_coverage": calendar_coverage,
-                   "decision_mode": mode, "action": "CLOSE" if close else "HOLD",
+                   "decision_mode": mode,
+                   "session_checked_at": session_checked_at,
+                   "entry_block_reason": "circuit_breaker",
+                   **_exec_facts(close is not None, True),
+                   "action": "CLOSE" if close else "HOLD",
                    "allow_new_entry": False, "allow_increase": False,
                    "allow_reduce": True, "allow_close": True,
                    "allow_reverse": False,
@@ -184,6 +224,26 @@ class RiskManagerAgent(BaseAgent):
         # logged override (engine.clear_safe_mode). Reduce/close pass.
         if not ctx.get("startup_state_ok", True):
             block_reasons.append("state_restore_failed")
+        # v1.5.2-RC-02 (spec P1-02 7.2): SESSION POLICY on entries. In
+        # live/paper a closed session (or an unassessable one) can never
+        # produce a NEW executable order; REDUCE/CLOSE are never gated by
+        # this (their execution is deferred by the queue policy, not
+        # refused). Crypto's not_applicable calendar does NOT exempt the
+        # session check itself - a crypto session is always "open" by its
+        # own template, and every other quality/freshness check still
+        # applies (spec 7.2 not_applicable clause).
+        if mode in ("live", "paper"):
+            if isinstance(session_state, str) and session_state.startswith("closed"):
+                block_reasons.append("session_closed")
+            if not isinstance(session_state, str) or session_state in (
+                    "unknown", "unknown_class"):
+                block_reasons.append("session_unknown")
+        # v1.5.2-RC-02 (spec 5.3 Phase G): entry_eligible is an INDEPENDENT
+        # contract fact produced by DQ - when present it can only REFUSE a
+        # new exposure, never grant one that the gates above refused.
+        dq_contract = ctx.get("data_quality_contract") or {}
+        if dq_contract and not dq_contract.get("entry_eligible", True):
+            block_reasons.append("entry_not_eligible")
 
         allow_new_entry = not block_reasons
         allow_reduce = allow_close = True          # gates NEVER block de-risking
@@ -244,7 +304,11 @@ class RiskManagerAgent(BaseAgent):
                    "one_bar_expected_shortfall": round(one_bar_es, 2),
                    "calendar_trust": cal_trust, "session_state": session_state,
                    "calendar_coverage": calendar_coverage,
-                   "decision_mode": mode, "action": action,
+                   "decision_mode": mode,
+                   "session_checked_at": session_checked_at,
+                   "entry_block_reason": block_reasons[0] if block_reasons else None,
+                   **_exec_facts(False, False),
+                   "action": action,
                    "allow_new_entry": False, "allow_increase": False,
                    "allow_reduce": True, "allow_close": True,
                    "allow_reverse": False,
@@ -283,7 +347,11 @@ class RiskManagerAgent(BaseAgent):
                    "one_bar_expected_shortfall": round(one_bar_es, 2),
                    "breaker": False, "calendar_trust": cal_trust, "session_state": session_state,
                    "calendar_coverage": calendar_coverage,
-                   "decision_mode": mode, "action": action,
+                   "decision_mode": mode,
+                   "session_checked_at": session_checked_at,
+                   "entry_block_reason": block_reasons[0] if block_reasons else None,
+                   **_exec_facts(True, True),
+                   "action": action,
                    "allow_new_entry": allow_new_entry,
                    "allow_increase": allow_increase,
                    "allow_reduce": True, "allow_close": True,
@@ -310,7 +378,11 @@ class RiskManagerAgent(BaseAgent):
                        "one_bar_expected_shortfall": round(one_bar_es, 2),
                        "breaker": False, "calendar_trust": cal_trust, "session_state": session_state,
                        "calendar_coverage": calendar_coverage,
-                       "decision_mode": mode, "action": "HOLD",
+                       "decision_mode": mode,
+                       "session_checked_at": session_checked_at,
+                       "entry_block_reason": "gross_exposure_cap",
+                       **_exec_facts(False, False),
+                       "action": "HOLD",
                        "allow_new_entry": False, "allow_increase": False,
                        "allow_reduce": True, "allow_close": True,
                        "allow_reverse": False,
@@ -332,7 +404,11 @@ class RiskManagerAgent(BaseAgent):
                    "one_bar_expected_shortfall": round(one_bar_es, 2),
                    "breaker": False, "calendar_trust": cal_trust, "session_state": session_state,
                    "calendar_coverage": calendar_coverage,
-                   "decision_mode": mode, "action": "REVERSE",
+                   "decision_mode": mode,
+                   "session_checked_at": session_checked_at,
+                   "entry_block_reason": None,
+                   **_exec_facts(True, False),
+                   "action": "REVERSE",
                    "allow_new_entry": True, "allow_increase": True,
                    "allow_reduce": True, "allow_close": True,
                    "allow_reverse": True,
@@ -359,7 +435,11 @@ class RiskManagerAgent(BaseAgent):
                        "one_bar_expected_shortfall": round(one_bar_es, 2),
                        "breaker": False, "calendar_trust": cal_trust, "session_state": session_state,
                        "calendar_coverage": calendar_coverage,
-                       "decision_mode": mode, "action": "HOLD",
+                       "decision_mode": mode,
+                       "session_checked_at": session_checked_at,
+                       "entry_block_reason": "gross_exposure_cap",
+                       **_exec_facts(False, False),
+                       "action": "HOLD",
                        "allow_new_entry": False, "allow_increase": False,
                        "allow_reduce": True, "allow_close": True,
                        "allow_reverse": False,
@@ -381,7 +461,11 @@ class RiskManagerAgent(BaseAgent):
                    "one_bar_expected_shortfall": round(one_bar_es, 2),
                    "breaker": False, "calendar_trust": cal_trust, "session_state": session_state,
                    "calendar_coverage": calendar_coverage,
-                   "decision_mode": mode, "action": action,
+                   "decision_mode": mode,
+                   "session_checked_at": session_checked_at,
+                   "entry_block_reason": None,
+                   **_exec_facts(True, False),
+                   "action": action,
                    "allow_new_entry": True, "allow_increase": True,
                    "allow_reduce": True, "allow_close": True,
                    "allow_reverse": True,
@@ -401,7 +485,11 @@ class RiskManagerAgent(BaseAgent):
                "one_bar_expected_shortfall": round(one_bar_es, 2),
                "breaker": False, "calendar_trust": cal_trust, "session_state": session_state,
                "calendar_coverage": calendar_coverage,
-               "decision_mode": mode, "action": "HOLD",
+               "decision_mode": mode,
+               "session_checked_at": session_checked_at,
+               "entry_block_reason": block_reasons[0] if block_reasons else None,
+               **_exec_facts(False, False),
+               "action": "HOLD",
                "allow_new_entry": allow_new_entry,
                "allow_increase": allow_increase,
                "allow_reduce": True, "allow_close": True,

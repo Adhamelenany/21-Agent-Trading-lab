@@ -148,3 +148,11 @@ audited against main@c43dc8d. 19 fixes, all P0 items closed:
 | FIC-13/14 | خلط المحاولة بالمعتمد | telemetry_kind=attempt + حقول health مستقلة |
 
 **الأدلة:** 334/334 في venv نظيف (`docs/test-report-v1.5.2-closure.md`، raw log في `docs/evidence/` بـ sha256)؛ ثنائي smoke 300×2 متطابق (`SR-20261223-131737` + `SR-20261223-131757`، شجرة نظيفة قبل كليهما، كل الـ invariants PASS)؛ G01–G16 كلها PASS — التفاصيل في `docs/v1.5.2-integrity-closure-report.md`. القرار: **CLOSED**. SEMANTICS_VERSION ارتقى (ترحيل 4→5 صريح journaled) — لا مقارنة صامتة عبر الحد.
+
+## E20 — دفعة v1.5.2-RC-02: حاجز العلام وعقد الأهلية (RC01–RC16) | Mark Barrier & Eligibility Contract
+
+**التاريخ:** 2026-12-24 | **المرجع:** مواصفة TIL-v1.5.2-RC-02 على main@2b7011c | **التصنيف:** سلامة هندسية — صفر تغيير على الاستراتيجية/العتبات/الوكلاء/التكاليف.
+
+الخلل المثبت (P0-01): `_cycle_body` كان يعلّم المحفظة من آخر صف خام لكل إطار **قبل** تصنيف الحدث — شمعة سترفض لاحقاً (late/duplicate/revision/invalid/provisional) تكون قد حرّكت last_price/equity/peak/مدخلات breaker. الإصلاح: إزالة العلامة المبكرة، بوابة سلامة سعرية للمحرك قبل أي mutation، عقد أهلية DQ صريح (mark_eligible افتراضه **False**)، حاجز علام موحد للرموز المؤهلة فقط، و`held_last_valid` مع عمر العلام عند غياب شمعة مؤهلة. ثم P1: attempt/committed metadata مع snapshot/rollback، سياسة الجلسات (منع OPEN/INCREASE/REVERSE في جلسة مغلقة live/paper، تأجيل REDUCE/CLOSE بـ TTL بلا أسعار قديمة)، execution_mode صريح من config بلا live مثبت، حرس Bus مفروض قبل أي mutation، عقد تعريف أداة + بوابة رفض XAUUSD (RC16) وتصميم المرحلة F بفجوات معلنة.
+
+**الأدلة:** 374/374 في venv نظيف بشجرة نظيفة (`docs/test-report-v1.5.2-rc02.md`، منها 40 اختبار RC جديد؛ raw log بـ sha256)؛ عدوي 8/8 مكتشفة (`docs/evidence/mutation-log-v152-rc02.json`)؛ ثنائي smoke 300×2 متطابق (`SR-20261224-015652` + `SR-20261224-015707`)؛ **سلبي** `NR-20261224-015854`: 7 حقن مرفوضة بأسعار متطرفة → الحالة المالية بلا أي تغيير وصفر أحداث في الـ ledger. البوابات RC01–RC16 كلها PASS — التفاصيل في `docs/v1.5.2-rc02-closure-report.md`. SEMANTICS_VERSION ارتقى (ترحيل 5→6 صريح journaled؛ أوامر الدلالات السابقة تُلغى معلنة). لا إعلان ربحية ولا Paper/Live readiness.

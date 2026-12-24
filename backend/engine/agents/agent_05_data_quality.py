@@ -82,6 +82,89 @@ class DataQualityAgent(BaseAgent):
         """Explicit re-validation (never called implicitly)."""
         self.states[symbol] = DataQualityState(symbol)
 
+    def _eligibility_contract(self, ctx, st, issues, status, rows_in, rows_out):
+        """v1.5.2-RC-02 (spec 4 + 5.3 Phase D): the EXPLICIT eligibility
+        contract for this cycle's candle - the state dictionary the spec
+        section 4 mandates. The DEFAULT for mark_eligible is False: a
+        caller that does not provide the identity/finality seeds (the
+        engine's classification phases) can never accidentally become
+        mark-eligible. All four eligibility facts are INDEPENDENT.
+
+        Seeds (set by the engine):
+        - ctx["event_status"]:     new | duplicate | late | revision | invalid
+        - ctx["feed_finality"]:    final | provisional | unknown
+        - ctx["price_integrity"]:  valid | invalid | unknown
+        """
+        event_status = ctx.get("event_status")
+        feed_finality = ctx.get("feed_finality")
+        price_integrity = ctx.get("price_integrity")
+        severe_bad = bool(issues.get("ohlc_violations") or issues.get("bad_prices")
+                          or issues.get("nan_rows") or issues.get("duplicate_ts")
+                          or issues.get("non_monotonic") or issues.get("stale_bar"))
+        if price_integrity == "unknown" and severe_bad:
+            price_integrity = "invalid"
+        # Replay/backtest contexts (declared execution_mode="replay", or the
+        # legacy ctx["replay"] flag) have no engine-side classification
+        # phases: the historical candle IS the event, final by the declared
+        # replay contract (spec 5.4.8 exemption). The live/engine path MUST
+        # seed the identity facts - a missing seed there is "unknown"
+        # (fail-closed, mark_eligible=False), never an implicit permission.
+        is_replay = bool(ctx.get("replay")
+                         or ctx.get("execution_mode") == "replay")
+        if event_status is None:
+            event_status = "new" if is_replay else "unknown"
+        if feed_finality is None:
+            feed_finality = "final" if is_replay else "unknown"
+        if price_integrity is None:
+            if is_replay:
+                price_integrity = "invalid" if severe_bad else "valid"
+            else:
+                price_integrity = "invalid" if severe_bad else "unknown"
+        reasons = []
+        # spec 5.3 Phase D: the price-integrity verdict is the engine's
+        # authoritative gate; the DQ frame findings can only REJECT, never
+        # upgrade an invalid price to valid.
+        if price_integrity == "invalid":
+            reasons.append("price_integrity_invalid")
+        if event_status != "new":
+            reasons.append(f"event_{event_status}")
+        if feed_finality != "final":
+            reasons.append(f"feed_finality_{feed_finality}")
+        if rows_in == 0 or rows_out == 0:
+            reasons.append("empty_frame")
+        if st.severity == "blocked":
+            reasons.append("dq_blocked")
+        mark_eligible = not reasons
+        analysis_eligible = (event_status == "new"
+                             and price_integrity == "valid"
+                             and feed_finality == "final"
+                             and rows_out > 0)
+        # entry_eligible is the INDEPENDENT decision gate handed to the
+        # risk manager (spec 5.3 Phase G): a new EXPOSURE decision may be
+        # born only from a provable calendar AND clean data.
+        entry_eligible = (analysis_eligible
+                          and st.severity != "blocked"
+                          and st.calendar_trust in ("verified", "not_applicable"))
+        if analysis_eligible and st.severity == "blocked":
+            reasons.append("entry_dq_blocked")
+        if analysis_eligible and st.calendar_trust not in (
+                "verified", "not_applicable"):
+            reasons.append(f"entry_calendar_{st.calendar_trust}")
+        contract = {"event_status": event_status,
+                    "feed_finality": feed_finality,
+                    "price_integrity": price_integrity,
+                    "mark_eligible": bool(mark_eligible),
+                    "analysis_eligible": bool(analysis_eligible),
+                    "entry_eligible": bool(entry_eligible),
+                    "calendar_trust": st.calendar_trust,
+                    "session_state": st.session_state,
+                    "reason_codes": sorted(set(reasons))}
+        ctx["data_quality_contract"] = contract
+        # the risk manager consumes the eligibility verdicts directly
+        ctx["entry_eligible"] = bool(entry_eligible)
+        ctx["mark_eligible"] = bool(mark_eligible)
+        return contract
+
     def process(self, ctx):
         df = ctx["bars"]
         rows_in = len(df)
@@ -108,6 +191,9 @@ class DataQualityAgent(BaseAgent):
                                    "reason": "empty frame or missing columns",
                                    "severity": "blocked"}
             ctx["data_quality_state"] = st.to_dict()
+            # v1.5.2-RC-02: an empty frame is NEVER mark/analysis/entry
+            # eligible (the contract default is False - spec 5.3 Phase D).
+            self._eligibility_contract(ctx, st, issues, "empty", rows_in, 0)
             return {"agent": "data_quality", "rows_in": int(rows_in),
                     "rows_out": 0, "issues": issues, "status": "empty"}
 
@@ -327,6 +413,10 @@ class DataQualityAgent(BaseAgent):
                                "blocks_new_entries": st.blocks_new_entries(),
                                "confidence_factor": st.confidence_factor()}
         ctx["data_quality_state"] = st.to_dict()
+        # v1.5.2-RC-02 (spec 5.3 Phase D): the explicit eligibility
+        # contract travels with the cycle (mark/analysis/entry gates).
+        self._eligibility_contract(ctx, st, issues, status, rows_in,
+                                   len(df))
         return {"agent": "data_quality", "rows_in": int(rows_in),
                 "rows_out": int(len(df)), "issues": issues,
                 "status": status, "severity": st.severity}

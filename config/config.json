@@ -1,5 +1,7 @@
 {
   "source": "simulator",
+  "execution_mode": "simulator",
+  "deferred_order_ttl_sec": 900,
   "symbols": [
     "BTC/USD",
     "AAPL",

@@ -56,6 +56,10 @@ class PortfolioAgent(BaseAgent):
         self.breaker_tripped = False   # drawdown circuit breaker latch
         self._last_eq_key = None       # one equity point per cycle guard
         self._trade_seq = 0            # unified Trade ID counter (persisted)
+        # v1.5.2-RC-02 (spec 5.4/13.1): the timestamp of the last ACCEPTED
+        # mark per symbol - "held_last_valid" price ages are health facts,
+        # never silently refreshed by a rejected candle.
+        self.last_mark_ts = {}
 
     @property
     def breaker_active(self):
@@ -73,15 +77,23 @@ class PortfolioAgent(BaseAgent):
             self.breaker_tripped = False
         return self.breaker_tripped
 
-    def mark_to_market(self, prices):
+    def mark_to_market(self, prices, ts=None):
         """Refresh last_price for the given symbols + the peak watermark.
 
         Called by run_cycle/backtest ONCE per step, AFTER all fills and
         BEFORE any decision stage: risk sizing, the gross exposure cap,
         VaR and the drawdown breaker must all see the current bar's
-        prices for every symbol - a synchronized portfolio (spec 4.1)."""
+        prices for every symbol - a synchronized portfolio (spec 4.1).
+
+        v1.5.2-RC-02 (spec 5.3 Phase F / 5.4): the engine passes ONLY the
+        symbols that passed the mark barrier (mark_eligible). `ts` is the
+        cycle's commit-boundary timestamp; per-symbol last_mark_ts makes
+        the age of every mark auditable (mark_age_sec in health).
+        """
         for s, p in prices.items():
             self.last_price[s] = float(p)
+            if ts:
+                self.last_mark_ts[s] = ts
         eq = self.equity_value()
         if eq > self.peak_equity:
             self.peak_equity = eq

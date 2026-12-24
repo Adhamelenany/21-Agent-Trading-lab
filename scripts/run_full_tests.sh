@@ -231,6 +231,10 @@ $SUMMARY
   Closure FIC-01..FIC-14 (watermark ordering, evt:v2 identity,
   calendar fail-closed, transaction participants, commit boundary,
   DQ validation, smoke corruption detection, fingerprints, migration)
+- \`backend/tests/test_v152_rc_batch.py\` - v1.5.2-RC-02 batch (gates
+  RC01-RC13 + RC16: mark barrier state-mutation tests, eligibility
+  contract, attempt-vs-committed metadata, session policy + deferred
+  orders TTL, explicit execution mode, bus guard, instrument gate)
 EOF
 
 echo "report written: $REPORT (verdict: $VERDICT)"

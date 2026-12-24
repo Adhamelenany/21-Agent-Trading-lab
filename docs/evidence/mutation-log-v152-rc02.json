@@ -1,0 +1,69 @@
+{
+  "spec": "TIL-v1.5.2-RC-02 12.3",
+  "results": [
+    {
+      "id": "M1",
+      "description": "Move mark-to-market back BEFORE event classification (the P0-01 defect: rejected candles move the portfolio)",
+      "file": "backend/engine/engine.py",
+      "caught_by": "backend/tests/test_v152_rc_batch.py::test_rc01_late_candle_with_extreme_price_changes_no_financial_state",
+      "caught": true,
+      "note": ""
+    },
+    {
+      "id": "M2",
+      "description": "Let a LATE event be treated as NEW (late candles re-enter the trading path)",
+      "file": "backend/engine/engine.py",
+      "caught_by": "backend/tests/test_v152_rc_batch.py::test_rc01_late_candle_with_extreme_price_changes_no_financial_state",
+      "caught": true,
+      "note": ""
+    },
+    {
+      "id": "M3",
+      "description": "Ignore feed finality (provisional candles are processed)",
+      "file": "backend/engine/engine.py",
+      "caught_by": "backend/tests/test_v152_rc_batch.py::test_rc03_provisional_candle_is_refused",
+      "caught": true,
+      "note": ""
+    },
+    {
+      "id": "M4",
+      "description": "Allow non-finite OHLC (NaN/Inf prices reach the portfolio)",
+      "file": "backend/engine/engine.py",
+      "caught_by": "backend/tests/test_v152_rc_batch.py::test_rc03_nan_price_is_refused",
+      "caught": true,
+      "note": ""
+    },
+    {
+      "id": "M5",
+      "description": "Skip the session-closed entry gate (entries in closed markets)",
+      "file": "backend/engine/agents/agent_17_risk.py",
+      "caught_by": "backend/tests/test_v152_rc_batch.py::test_rc08_closed_session_blocks_open",
+      "caught": true,
+      "note": ""
+    },
+    {
+      "id": "M6",
+      "description": "Hard-code execution_mode='live' in the engine cycle (a simulation described as live)",
+      "file": "backend/engine/engine.py",
+      "caught_by": "backend/tests/test_v152_rc_batch.py::test_rc11_engine_contexts_carry_the_config_mode",
+      "caught": true,
+      "note": ""
+    },
+    {
+      "id": "M7",
+      "description": "Leak ATTEMPT feed metadata into the COMMITTED metadata on abort",
+      "file": "backend/engine/engine.py",
+      "caught_by": "backend/tests/test_v152_rc_batch.py::test_rc06_abort_does_not_leak_attempt_metadata_into_committed",
+      "caught": true,
+      "note": ""
+    },
+    {
+      "id": "M8",
+      "description": "Invoke external bus subscribers during the transaction",
+      "file": "backend/engine/bus.py",
+      "caught_by": "backend/tests/test_v152_rc_batch.py::test_rc13_publish_during_transaction_skips_external_handlers",
+      "caught": true,
+      "note": ""
+    }
+  ]
+}
