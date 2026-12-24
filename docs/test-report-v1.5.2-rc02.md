@@ -8,10 +8,10 @@
 | Item | Value |
 | --- | --- |
 | Verdict | PASSED |
-| tested_source_commit | 0f988e3650aff079aa41b51d244e7b499ffa348f |
+| tested_source_commit | ff737b9478c3ca759b1dca75bd3aa8f72a18550d |
 | branch | master |
 | work_tree_before_test | clean [work_tree_before_test, ALLOW_DIRTY=0] |
-| Generated | 2026-12-24T02:03:55Z |
+| Generated | 2026-12-24T03:14:48Z |
 | Python | 3.12.16 |
 | platform | Linux/x86_64 |
 | pytest | 9.2.0 |
@@ -26,7 +26,7 @@
 | xpassed | 0 |
 | Errors | 0 |
 | pytest exit code | 0 |
-| raw log | /home/z/my-project/til-work/repo/docs/evidence/pytest-v152-20261224-020355-2985.log (sha256 fa6253b355d9e976df94d9c95c189d6b71671287bdae554143d86b69dcde07cc) |
+| raw log | /home/z/my-project/til-work/repo/docs/evidence/pytest-v152-20261224-031448-4536.log (sha256 82b09683e39d366eb38c2359d8d24aa3630451722eeb792be2cc6bfc64c050b1) |
 | skips policy | skipped=0 (every skip must be accounted below - never hidden inside passed) |
 | xpass policy | xpassed=0 (an unexpected XPASS FAILS the release gate) |
 
@@ -40,7 +40,7 @@ claimed to be network-isolated.
 ## pytest summary line (raw)
 
 ```
-374 passed, 1 warning in 167.23s (0:02:47)
+374 passed, 1 warning in 166.21s (0:02:46)
 ```
 
 ## Scope
