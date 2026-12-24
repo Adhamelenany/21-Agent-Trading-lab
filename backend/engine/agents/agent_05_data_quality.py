@@ -88,13 +88,28 @@ class DataQualityAgent(BaseAgent):
         section 4 mandates. The DEFAULT for mark_eligible is False: a
         caller that does not provide the identity/finality seeds (the
         engine's classification phases) can never accidentally become
-        mark-eligible. All four eligibility facts are INDEPENDENT.
+        mark-eligible. All eligibility facts are INDEPENDENT.
 
         Seeds (set by the engine):
         - ctx["event_status"]:     new | duplicate | late | revision | invalid
         - ctx["feed_finality"]:    final | provisional | unknown
         - ctx["price_integrity"]:  valid | invalid | unknown
+
+        v1.5.2-RC-03 (spec RC03-P0-01 3.3/3.4): the contract now carries
+        the EXECUTION facts as separate, independently-named fields -
+        mark_eligible is NOT an execution permission:
+        - freshness_eligible:       the freshness verdict passed for this
+          candle (no stale finding; the calendar could be assessed). In a
+          declared replay the historical timeline IS the declared clock.
+        - price_execution_eligible: the current OHLC may drive ANY price-
+          dependent execution (pending fills AND stop evaluation).
+        - stop_evaluation_eligible: High/Low/Open may be checked to
+          trigger a protection stop.
+        plus the audit metadata the spec 3.4 mandates (checked_at,
+        bar_ts, event_id, timeframe, execution_mode, feed_source,
+        finality_confidence) and the DISTINCT execution reason codes.
         """
+        from datetime import datetime as _dt, timezone as _tz
         event_status = ctx.get("event_status")
         feed_finality = ctx.get("feed_finality")
         price_integrity = ctx.get("price_integrity")
@@ -150,19 +165,71 @@ class DataQualityAgent(BaseAgent):
         if analysis_eligible and st.calendar_trust not in (
                 "verified", "not_applicable"):
             reasons.append(f"entry_calendar_{st.calendar_trust}")
+        # ---- v1.5.2-RC-03 (spec RC03-P0-01 3.4): the EXECUTION facts ----
+        stale_now = int(issues.get("stale_bar", 0) or 0) > 0
+        cal_unknown = int(issues.get("calendar_unknown", 0) or 0) > 0
+        cal_unproven = int(issues.get("calendar_unproven", 0) or 0) > 0
+        if is_replay:
+            # declared replay: the historical timeline is the DECLARED
+            # clock - freshness is proven by the replay contract itself
+            freshness_eligible = rows_out > 0
+        else:
+            freshness_eligible = (rows_out > 0 and not stale_now
+                                  and not cal_unknown and not cal_unproven)
+        conflict = bool(ctx.get("attempt_conflict"))
+        exec_reasons = []
+        if event_status != "new":
+            exec_reasons.append(f"event_{event_status}")
+        if price_integrity != "valid":
+            exec_reasons.append("price_integrity_invalid")
+        if feed_finality != "final":
+            exec_reasons.append(f"feed_finality_{feed_finality}")
+        if not freshness_eligible:
+            exec_reasons.append("freshness_gate_failed")
+        if rows_out == 0:
+            exec_reasons.append("empty_frame")
+        if st.severity == "blocked":
+            exec_reasons.append("dq_blocked")
+        if conflict:
+            exec_reasons.append("attempt_conflict_unresolved")
+        price_execution_eligible = not exec_reasons
+        stop_evaluation_eligible = price_execution_eligible
         contract = {"event_status": event_status,
                     "feed_finality": feed_finality,
                     "price_integrity": price_integrity,
                     "mark_eligible": bool(mark_eligible),
                     "analysis_eligible": bool(analysis_eligible),
                     "entry_eligible": bool(entry_eligible),
+                    "freshness_eligible": bool(freshness_eligible),
+                    "price_execution_eligible": bool(price_execution_eligible),
+                    "stop_evaluation_eligible": bool(stop_evaluation_eligible),
                     "calendar_trust": st.calendar_trust,
                     "session_state": st.session_state,
-                    "reason_codes": sorted(set(reasons))}
+                    "reason_codes": sorted(set(reasons)),
+                    # RC03-P0-01 3.4: the execution refusal reasons are a
+                    # SEPARATE list - a mark/entry refusal reason must not
+                    # be confused with an execution refusal reason.
+                    "execution_reason_codes": sorted(set(exec_reasons)),
+                    # RC03-P0-01 3.4: the contract audit metadata
+                    "checked_at": _dt.now(_tz.utc).isoformat(),
+                    "bar_ts": ctx.get("bar_ts"),
+                    "event_id": ctx.get("event_id"),
+                    "timeframe": ctx.get("timeframe"),
+                    "execution_mode": ctx.get("execution_mode"),
+                    "feed_source": ctx.get("meta_source")
+                                   or ("replay" if is_replay else None),
+                    "finality_confidence": (1.0 if feed_finality == "final"
+                                            else 0.0)}
         ctx["data_quality_contract"] = contract
         # the risk manager consumes the eligibility verdicts directly
         ctx["entry_eligible"] = bool(entry_eligible)
         ctx["mark_eligible"] = bool(mark_eligible)
+        # RC03-P0-01: the execution eligibility verdicts travel as
+        # first-class context facts too (defense in depth - Execution
+        # re-reads the contract itself, never a possibly-stale flag)
+        ctx["price_execution_eligible"] = bool(price_execution_eligible)
+        ctx["stop_evaluation_eligible"] = bool(stop_evaluation_eligible)
+        ctx["freshness_eligible"] = bool(freshness_eligible)
         return contract
 
     def process(self, ctx):
@@ -239,8 +306,8 @@ class DataQualityAgent(BaseAgent):
             # v1.5.1 (spec P1-06): SESSION-AWARE - a correctly closed market
             # (weekend / overnight) whose last bar is consistent with the
             # normal session close is reported as market_closed, NEVER as
-            # stale data (T54); only an open session can render a staleness
-            # verdict.
+            # stale data (T54); only an open session can render a
+            # staleness verdict.
             # v1.5.2 (spec P0-03): the DQ layer consumes the Session
             # Calendar Service and NEVER guesses a close time itself. With
             # an unknown class/calendar there is NO freshness verdict:

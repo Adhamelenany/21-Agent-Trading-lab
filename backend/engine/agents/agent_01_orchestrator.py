@@ -122,7 +122,24 @@ class OrchestratorAgent(BaseAgent):
                 out = agents[aid].run(ctx)
                 if isinstance(out, dict) and out.get("status") == "error":
                     failures.append(aid)
-            fill_out, ex_errored = _run_fill_phase(agents["execution"], ctx)
+            # v1.5.2-RC-03 (spec RC03-P0-01 3.6 position 1): the
+            # orchestrator reads the DQ eligibility contract BEFORE it
+            # calls the fill phase. A missing contract refuses the CALL
+            # itself (fail-closed) - the pending order is never drawn
+            # from the queue and no stop evaluation runs without the
+            # contract. (The ExecutionAgent repeats this verification
+            # internally - spec 3.6 position 2, defense in depth.)
+            if not isinstance(ctx.get("data_quality_contract"), dict):
+                fill_out = {"agent": "execution", "phase": "fill",
+                            "status": "refused", "filled": False,
+                            "execution_refused": True,
+                            "refusal_code": "execution_contract_missing",
+                            "reason": "orchestrator gate: no DQ eligibility "
+                                      "contract in the context - the fill "
+                                      "phase was NOT called (RC03-P0-01 3.6)"}
+                ex_errored = False
+            else:
+                fill_out, ex_errored = _run_fill_phase(agents["execution"], ctx)
             if ex_errored:
                 failures.append("execution")
             ctx["execution_fill"] = fill_out

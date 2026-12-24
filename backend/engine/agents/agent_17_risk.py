@@ -116,7 +116,10 @@ class RiskManagerAgent(BaseAgent):
             and (not isinstance(session_state, str)
                  or session_state.startswith("closed")
                  or session_state in ("unknown", "unknown_class")))
-        _ttl = float(getattr(self.config, "deferred_order_ttl_sec", 900.0))
+        # v1.5.2-RC-03 (spec P1-05): the optional wall-clock cap - None
+        # means the SESSION policy governs (deferred_max_sessions); the
+        # informational defer_expiry_ts is only computed when a cap is set.
+        _ttl = getattr(self.config, "deferred_order_ttl_sec", None)
 
         def _exec_facts(has_order, reducing):
             """P1-02 7.3 execution facts: order_executable_now /
@@ -126,12 +129,18 @@ class RiskManagerAgent(BaseAgent):
                         "order_executable_now": False,
                         "defer_until_session_open": False}
             if session_closed_now and reducing:
-                return {"execution_deferred": True,
-                        "order_executable_now": False,
-                        "defer_until_session_open": True,
-                        "defer_expiry_ts": (datetime.now(timezone.utc)
-                                            + timedelta(seconds=_ttl)
-                                            ).isoformat()}
+                facts = {"execution_deferred": True,
+                         "order_executable_now": False,
+                         "defer_until_session_open": True,
+                         "defer_policy": (
+                             f"max_{int(getattr(self.config, 'deferred_max_sessions', 1))}"
+                             "_session_opens"
+                             + (f"+{float(_ttl):g}s_cap" if _ttl else ""))}
+                if _ttl:
+                    facts["defer_expiry_ts"] = (
+                        datetime.now(timezone.utc)
+                        + timedelta(seconds=float(_ttl))).isoformat()
+                return facts
             return {"execution_deferred": False,
                     "order_executable_now": not session_closed_now,
                     "defer_until_session_open": False}
