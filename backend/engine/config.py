@@ -41,8 +41,8 @@ from dataclasses import dataclass, field, fields as dataclass_fields
 # under one semantics id. The v1.5.1 state migration is explicit
 # (engine.PREV_SEMANTICS): positions/ledger preserved, pending orders
 # cancelled (they predate the provenance contract).
-SEMANTICS_VERSION = ("v1.5.2-rc02-mark-barrier-eligibility-contract-"
-                     "session-policy-explicit-execution-mode")
+SEMANTICS_VERSION = ("v1.5.2-rc03-execution-eligibility-stale-fill-"
+                     "barrier-finality-tristate-session-ttl")
 
 # v1.5.2-RC-02 (spec P1-03 8.3): the CLOSED enum of operational execution
 # modes. source (what data we read) and execution_mode (how orders are
@@ -58,10 +58,32 @@ SUPPORTED_ASSET_CLASSES = ("crypto", "equity", "fx")
 # Instrument-definition fields that MUST be explicitly provided (non-null)
 # for an asset class outside SUPPORTED_ASSET_CLASSES (spec 9.2).
 INSTRUMENT_REQUIRED_FIELDS = (
-    "canonical_symbol", "asset_class", "quote_currency", "tick_size",
-    "price_precision", "quantity_min", "quantity_step", "commission_model",
+    "canonical_symbol", "provider_symbol", "asset_class", "venue",
+    "quote_currency", "contract_multiplier", "tick_size", "price_precision",
+    "quantity_min", "quantity_step", "quantity_precision", "commission_model",
     "spread_model", "slippage_model", "trading_timezone", "session_template",
-    "price_finality_policy")
+    "daily_break", "weekly_open", "weekly_close", "holiday_calendar",
+    "rollover_policy", "price_finality_policy", "price_side")
+
+
+def _require_finite_positive(v, label):
+    """v1.5.2-RC-03 (spec P1-07 9.2): the UNIFIED numeric validator for
+    instrument fields - rejects bool (a Python int subtype that must
+    never masquerade as a quantity), NaN/Infinity/-Infinity, non-numeric
+    types and non-positive values."""
+    import math as _math
+    if isinstance(v, bool) or not isinstance(v, (int, float)) \
+            or not _math.isfinite(float(v)) or float(v) <= 0:
+        raise ValueError(f"{label} must be a positive finite number, "
+                         f"got {v!r}")
+
+
+def _require_nonneg_int(v, label):
+    """v1.5.2-RC-03 (spec P1-07 9.3): precision fields are non-negative
+    INTEGERS - bool is refused, floats/strings are refused."""
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        raise ValueError(f"{label} must be a non-negative integer, "
+                         f"got {v!r}")
 
 
 @dataclass
@@ -169,13 +191,21 @@ class EngineConfig:
     # config error, never an implicit promotion of a simulation.
     allow_live_execution: bool = False
     # v1.5.2-RC-02 (spec P1-02 7.2): a risk-reducing order queued while
-    # the session is closed is DEFERRED (never filled at a stale price)
-    # and expires after this many seconds without a session open.
-    deferred_order_ttl_sec: float = 900.0
+    # the session is closed is DEFERRED (never filled at a stale price).
+    # v1.5.2-RC-03 (spec P1-05): expiry counts SESSIONS, not seconds - a
+    # fixed 900s cap ended a deferred close during a weekend closure.
+    # deferred_max_sessions = how many TRADABLE (session-open) evaluations
+    # the deferred order may miss before it expires (default 1: valid
+    # until the first tradable session; if it cannot execute there, it
+    # expires at the NEXT one with an explicit record + alert).
+    # deferred_order_ttl_sec is an OPTIONAL additional wall-clock hard cap
+    # (None = session policy only; a value must be positive).
+    deferred_max_sessions: int = 1
+    deferred_order_ttl_sec: float = None
     # v1.5.2-RC-02 (spec P1-04 9.2): the Instrument Definition Contract.
     # One explicit record per instrument; unknown values stay None/
     # "unknown" - never inferred from the symbol name. Symbols of a class
-    # outside SUPPORTED_ASSET_CLASSES (e.g. XAUUSD/metal_spot) are refused
+    # outside SUPPORTED_ASSET_CLASSES (e.g. XAUUSD as metal_spot) are refused
     # AT LOAD unless a complete definition is present here.
     instruments: dict = field(default_factory=lambda: {
         "BTC/USD": {
@@ -187,7 +217,8 @@ class EngineConfig:
             "spread_model": "simulator slippage bps (no real spread feed)",
             "slippage_model": "bps of ref price (stop fills x stop_slippage_mult)",
             "trading_timezone": "UTC", "session_template": "crypto_24_7",
-            "daily_break": None, "weekly_close": None, "weekly_open": None,
+            "daily_break": "not_applicable (24/7 continuous trading)",
+            "weekly_close": None, "weekly_open": None,
             "holiday_calendar": "not_applicable (24/7)",
             "rollover_policy": "not_applicable",
             "price_finality_policy": "simulator bars final by construction; "
@@ -202,7 +233,8 @@ class EngineConfig:
             "spread_model": "simulator slippage bps (no real spread feed)",
             "slippage_model": "bps of ref price (stop fills x stop_slippage_mult)",
             "trading_timezone": "America/New_York", "session_template": "equity_nyse_2024_2027",
-            "daily_break": None, "weekly_close": "Friday 16:00 America/New_York",
+            "daily_break": "not_applicable (continuous cash session)",
+            "weekly_close": "Friday 16:00 America/New_York",
             "weekly_open": "Monday 09:30 America/New_York",
             "holiday_calendar": "static NYSE table, coverage 2024-01-01..2027-12-31",
             "rollover_policy": "not_applicable",
@@ -217,7 +249,8 @@ class EngineConfig:
             "spread_model": "simulator slippage bps (no real spread feed)",
             "slippage_model": "bps of ref price (stop fills x stop_slippage_mult)",
             "trading_timezone": "UTC", "session_template": "fx_24_5_utc",
-            "daily_break": None, "weekly_close": "Friday 22:00 UTC",
+            "daily_break": "not_applicable (24/5 continuous)",
+            "weekly_close": "Friday 22:00 UTC",
             "weekly_open": "Sunday 22:00 UTC",
             "holiday_calendar": "none (24/5 UTC convention, no holiday table)",
             "rollover_policy": "not_applicable",
@@ -263,11 +296,24 @@ class EngineConfig:
             # declared combination: real data replayed for research is
             # legitimate; nothing to enforce here beyond the record.
             pass
-        if self.deferred_order_ttl_sec is None or \
-                float(self.deferred_order_ttl_sec) <= 0:
+        # v1.5.2-RC-03 (spec P1-05): the deferred-order expiry policy -
+        # None means the session policy governs alone; a wall-clock cap
+        # is an ADDITIONAL bound and must be positive when present.
+        if self.deferred_order_ttl_sec is not None:
+            import math as _math
+            if isinstance(self.deferred_order_ttl_sec, bool) or \
+                    not isinstance(self.deferred_order_ttl_sec, (int, float)) or \
+                    not _math.isfinite(float(self.deferred_order_ttl_sec)) or \
+                    float(self.deferred_order_ttl_sec) <= 0:
+                raise ValueError(
+                    f"deferred_order_ttl_sec must be None or a positive "
+                    f"number, got {self.deferred_order_ttl_sec!r}")
+        if isinstance(self.deferred_max_sessions, bool) or \
+                not isinstance(self.deferred_max_sessions, int) or \
+                self.deferred_max_sessions < 1:
             raise ValueError(
-                f"deferred_order_ttl_sec must be a positive number, got "
-                f"{self.deferred_order_ttl_sec!r}")
+                f"deferred_max_sessions must be a positive integer, got "
+                f"{self.deferred_max_sessions!r}")
         # v1.5.2-RC-02 (spec P1-04 9.2/9.6 + RC16): instrument-definition
         # validation. A symbol of a SUPPORTED class with no explicit
         # definition keeps the documented generic contract (its class
@@ -305,18 +351,30 @@ class EngineConfig:
                     f"{sym}: instrument asset_class {ins.get('asset_class')!r} "
                     f"does not match symbol_class {cls!r}")
         # every DEFINED instrument must be internally consistent
+        # v1.5.2-RC-03 (spec P1-07 9.2/9.3): the UNIFIED numeric contract -
+        # isfinite everywhere, bool refused, precisions are non-negative
+        # integers, and quantity_min must be consistent with quantity_step.
         for sym, ins in self.instruments.items():
             if not isinstance(ins, dict):
                 raise ValueError(f"instruments[{sym}] must be a dict")
-            for k in ("tick_size", "quantity_min", "quantity_step"):
+            for k in ("tick_size", "quantity_min", "quantity_step",
+                      "contract_multiplier"):
                 v = ins.get(k)
-                if v is not None and (not isinstance(v, (int, float))
-                                      or isinstance(v, bool)
-                                      or float(v) <= 0
-                                      or float(v) != float(v)):
+                if v is not None:
+                    _require_finite_positive(
+                        v, f"instruments[{sym}].{k}")
+            for k in ("price_precision", "quantity_precision"):
+                v = ins.get(k)
+                if v is not None:
+                    _require_nonneg_int(v, f"instruments[{sym}].{k}")
+            qmin, qstep = ins.get("quantity_min"), ins.get("quantity_step")
+            if qmin is not None and qstep is not None:
+                ratio = float(qmin) / float(qstep)
+                if abs(ratio - round(ratio)) > 1e-9:
                     raise ValueError(
-                        f"instruments[{sym}].{k} must be a positive finite "
-                        f"number, got {v!r}")
+                        f"instruments[{sym}]: quantity_min {qmin!r} is not "
+                        "an integer multiple of quantity_step "
+                        f"{qstep!r} (spec P1-07: quantity consistency)")
 
     @property
     def bars_per_year(self):
@@ -343,13 +401,40 @@ class EngineConfig:
         return float(min(vals)) if vals else self.bars_per_year
 
     def cost_for(self, symbol):
-        """(commission_bps, slippage_bps) for a symbol via its asset class,
-        falling back to the global commission_bps / slippage_bps. v1.4: both
-        are scaled by cost_multiplier (the Cost Stress sweep sets 1.5 / 2.0)."""
-        costs = self.class_costs.get(self.symbol_class.get(symbol, "")) or {}
+        """(commission_bps, slippage_bps) for a symbol via its asset class.
+        v1.4: both are scaled by cost_multiplier (the Cost Stress sweep
+        sets 1.5 / 2.0).
+
+        v1.5.2-RC-03 (spec P1-07 9.3): a DECLARED asset class with no
+        explicit cost model is a LOUD error - the generic fallback must
+        never silently price an instrument whose class has no cost
+        contract (an unsupported instrument priced with generic costs is
+        a hidden assumption). The global commission_bps/slippage_bps
+        fallback applies ONLY to symbols with NO declared class (the
+        documented research/undeclared path)."""
+        cls = self.symbol_class.get(symbol, "")
+        costs = self.class_costs.get(cls) or {}
+        if cls and not costs:
+            raise ValueError(
+                f"{symbol}: asset class {cls!r} has no cost model in "
+                "class_costs - refusing generic fallback costs for a "
+                "declared class (spec P1-07: no implicit cost assumptions)")
         m = max(float(getattr(self, "cost_multiplier", 1.0)), 0.0)
         return (float(costs.get("commission_bps", self.commission_bps)) * m,
                 float(costs.get("slippage_bps", self.slippage_bps)) * m)
+
+    def contract_multiplier_for(self, symbol):
+        """v1.5.2-RC-03 (spec P1-07 9.3): the CONTRACT MULTIPLIER is a
+        first-class valuation input - the portfolio and the risk
+        computations consume it, they do not merely store it. An
+        instrument without a definition or multiplier defaults to 1.0
+        (the declared spot contract)."""
+        ins = self.instruments.get(symbol)
+        v = ins.get("contract_multiplier") if isinstance(ins, dict) else None
+        if v is None:
+            return 1.0
+        _require_finite_positive(v, f"instruments[{symbol}].contract_multiplier")
+        return float(v)
 
     def volume_type_for(self, symbol):
         """What the volume column means for this symbol (base vs tick volume)."""
