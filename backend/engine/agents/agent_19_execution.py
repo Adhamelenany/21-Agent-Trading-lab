@@ -84,6 +84,38 @@ class ExecutionAgent(BaseAgent):
 
     # ------------------------------------------------------------ helpers
 
+    def _session_closed_now(self, ctx):
+        """v1.5.2-RC-02 (spec P1-02): the session facts come ONLY from the
+        DQ state (the Session Calendar Service is their single producer).
+        A closed or unassessable session blocks ORDER EXECUTION in
+        live/paper; simulator/replay run on the disclosed simulated/
+        replayed timeline and are exempt (the mode travels in ctx)."""
+        mode = ctx.get("execution_mode", "replay")
+        dqs = ctx.get("data_quality_state") \
+            if isinstance(ctx.get("data_quality_state"), dict) else {}
+        ss = dqs.get("session_state")
+        return (mode in ("live", "paper")
+                and (not isinstance(ss, str) or ss.startswith("closed")
+                     or ss in ("unknown", "unknown_class")))
+
+    def _is_risk_reducing(self, order, sym, pf):
+        """v1.5.2-RC-02 (spec P1-02 7.2): CLOSE orders and same-direction
+        shrinks (target below the current position, or flat) are
+        risk-reducing - they may be DEFERRED in a closed session; any
+        order that would ADD exposure must never be queued then."""
+        if order.get("kind") == "close":
+            return True
+        try:
+            tgt = float(order.get("qty") or 0.0)
+        except (TypeError, ValueError):
+            return False
+        cur = float(pf.positions.get(sym, {}).get("qty", 0.0))
+        if abs(cur) < 1e-12:
+            return False
+        if abs(tgt) < 1e-12:
+            return True
+        return cur * tgt > 0 and abs(tgt) < abs(cur)
+
     def _execute_fill(self, pf, sym, side, qty, price, ts, stop_dist=None,
                       is_stop=False, note=None, ctx=None, order=None):
         ctx = ctx or {}
@@ -161,6 +193,31 @@ class ExecutionAgent(BaseAgent):
 
         # 1a) fill the order queued on a previous bar, at THIS bar's open.
         order = self.pending.pop(sym, None)
+        if order and order.get("execution_deferred"):
+            # v1.5.2-RC-02 (spec P1-02 7.2): a deferred order is
+            # re-evaluated at the first tradable moment - it fills at the
+            # CURRENT bar's fresh open, never at the price it was queued
+            # at; it EXPIRES (TTL) without a session open and is dropped
+            # with an explicit record, never recorded as a fill.
+            import time as _time
+            if _time.time() > float(order.get("expiry_ts") or 0.0):
+                result.update({"filled": False,
+                               "deferred_expired": True,
+                               "reason": "deferred order EXPIRED (TTL) without "
+                                         "a tradable session - dropped, never "
+                                         "filled at a stale price",
+                               "expired_order_id": order.get("order_id")})
+                order = None
+            elif self._session_closed_now(ctx):
+                self.pending[sym] = order        # keep waiting
+                result.update({"filled": False,
+                               "deferred_held": True,
+                               "reason": "session still closed/unassessable - "
+                                         "deferred order held (re-evaluated "
+                                         "at session open)"})
+                order = None
+            # else: session open -> the order proceeds and fills at THIS
+            # bar's open below (fresh price, re-evaluated by the guards).
         if order:
             sig_ts = order.get("signal_ts")
             if sig_ts is not None and bar_ts is not None and sig_ts == bar_ts:
@@ -272,11 +329,36 @@ class ExecutionAgent(BaseAgent):
         res = ctx.get("order_result") or {}
         new_order = res.get("order")
         if new_order:
+            # v1.5.2-RC-02 (spec P1-02 7.2): the session-closed policy is
+            # applied at QUEUE time. A NEW-exposure order in a closed/
+            # unassessable session is refused outright (the risk gates
+            # already refuse the decision - this is defense in depth); a
+            # risk-reducing order is queued as DEFERRED with a TTL, never
+            # recorded as executable now and never filled at a stale price.
+            session_closed = self._session_closed_now(ctx)
+            reducing = self._is_risk_reducing(new_order, sym,
+                                              ctx["agents"]["portfolio"])
+            if session_closed and not reducing:
+                result.update({"queued": False,
+                               "queued_refusal": "session_closed_entry_refused",
+                               "reason": "no NEW-exposure order is queued while "
+                                         "the session is closed/unassessable "
+                                         "(spec P1-02)"})
+                return result
             self.order_seq += 1
             queued = dict(new_order)
             queued["signal_ts"] = ctx.get("bar_ts")
             queued["order_id"] = f"O{self.order_seq:06d}"
             queued["event_id"] = ctx.get("event_id")
+            if session_closed:
+                import time as _time
+                ttl = float(getattr(self.config, "deferred_order_ttl_sec",
+                                    900.0))
+                queued["execution_deferred"] = True
+                queued["defer_until_session_open"] = True
+                queued["deferred_at_ts"] = _time.time()
+                queued["expiry_ts"] = _time.time() + ttl
+                result["deferred"] = True
             self.pending[sym] = queued
             result["queued"] = True
             result["queued_order_id"] = queued["order_id"]
