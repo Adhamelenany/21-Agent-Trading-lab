@@ -288,10 +288,23 @@ class PortfolioAgent(BaseAgent):
         pos["mfe"] = max(float(pos.get("mfe", 0.0)), fav)
         pos["mae"] = min(float(pos.get("mae", 0.0)), adv)
 
+    def _mult(self, sym):
+        """v1.5.2-RC-03 (spec P1-07 9.3): the CONTRACT MULTIPLIER is
+        consumed by the valuation, not merely stored - the marked value
+        of a position is qty * price * multiplier. (Full futures-style
+        cash/margin accounting stays documented future work - spec 20
+        next-phase 1; every shipped instrument declares 1.0.)"""
+        f = getattr(self.config, "contract_multiplier_for", None)
+        try:
+            return float(f(sym)) if f else 1.0
+        except (TypeError, ValueError):
+            return 1.0
+
     def equity_value(self):
         total = self.cash
         for sym, pos in self.positions.items():
-            total += pos["qty"] * self.last_price.get(sym, pos["avg"])
+            total += pos["qty"] * self.last_price.get(sym, pos["avg"]) \
+                * self._mult(sym)
         return total
 
     @property
@@ -301,8 +314,19 @@ class PortfolioAgent(BaseAgent):
     def process(self, ctx):
         sym = ctx["symbol"]
         bar = ctx["bars"].iloc[-1]
-        self.last_price[sym] = float(bar["close"])
-        self._update_excursions(sym, bar)
+        # v1.5.2-RC-03 (spec RC03-P0-01 3.2/3.3): the decide-phase price
+        # refresh is a MARK usage - it may never bypass the mark barrier.
+        # When the DQ contract refuses the candle (stale/blocked/non-final
+        # ...), last_price holds the last accepted mark; a rejected candle
+        # moves neither the valuation nor the excursion measures.
+        # (A context WITHOUT a contract keeps the legacy behaviour - the
+        # direct-unit-test path; the engine always provides a contract.)
+        contract = ctx.get("data_quality_contract")
+        mark_allowed = True if not isinstance(contract, dict) \
+            else contract.get("mark_eligible") is True
+        if mark_allowed:
+            self.last_price[sym] = float(bar["close"])
+            self._update_excursions(sym, bar)
         eq = self.equity_value()
         if eq > self.peak_equity:
             self.peak_equity = eq
@@ -313,6 +337,7 @@ class PortfolioAgent(BaseAgent):
         if key is None or key != self._last_eq_key:
             self._last_eq_key = key
             gross = sum(abs(p["qty"]) * self.last_price.get(s, p["avg"])
+                        * self._mult(s)
                         for s, p in self.positions.items())
             self.equity_curve.append({"t": ctx.get("time"), "cycle": ctx.get("cycle"),
                                       "equity": round(eq, 2),
@@ -336,8 +361,8 @@ class PortfolioAgent(BaseAgent):
                         "mae_pct": round(float(p.get("mae", 0.0)), 6),
                         "mfe_pct": round(float(p.get("mfe", 0.0)), 6),
                         "stop_price": round(p["stop_price"], 6) if p.get("stop_price") else None,
-                        "market_value": round(p["qty"] * lp, 2),
-                        "unrealized_pnl": round(p["qty"] * (lp - p["avg"]), 2)})
+                        "market_value": round(p["qty"] * lp * self._mult(s), 2),
+                        "unrealized_pnl": round(p["qty"] * (lp - p["avg"]) * self._mult(s), 2)})
         return out
 
     def snapshot_portfolio(self):
