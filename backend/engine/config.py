@@ -4,7 +4,7 @@ v1.3 (Research Integrity Release):
 - per-asset-CLASS trading calendar for metric annualization. The old
   252*390 equity-session factor was applied to every symbol: on 1-minute
   bars BTC actually trades ~525,600 bars/year and FX ~374,400, so BTC
-  volatility was understated by sqrt(525600/98280) ~ 2.31x and FX by
+  volatility was understated by sqrt(525600/98280) ~ 2.31x and FX vol by
   ~1.95x. Annualization now follows the instrument's own calendar.
 - stop-order slippage multiplier: a stop that triggers intrabar becomes
   a market order and pays the spread - flat slippage on stop fills
@@ -41,8 +41,27 @@ from dataclasses import dataclass, field, fields as dataclass_fields
 # under one semantics id. The v1.5.1 state migration is explicit
 # (engine.PREV_SEMANTICS): positions/ledger preserved, pending orders
 # cancelled (they predate the provenance contract).
-SEMANTICS_VERSION = ("v1.5.2-integrity-closure-evt-v2-identity-watermark-"
-                     "failclosed-calendar-transactional-commit")
+SEMANTICS_VERSION = ("v1.5.2-rc02-mark-barrier-eligibility-contract-"
+                     "session-policy-explicit-execution-mode")
+
+# v1.5.2-RC-02 (spec P1-03 8.3): the CLOSED enum of operational execution
+# modes. source (what data we read) and execution_mode (how orders are
+# processed) are DIFFERENT axes - a simulator run is never 'live', and
+# real data can be used for research only.
+EXECUTION_MODES = ("simulator", "replay", "paper", "live")
+# v1.5.2-RC-02 (spec P1-04 9.2/9.6): the asset classes with a Session
+# Calendar template and a cost contract. Any OTHER class (e.g. metal_spot
+# for XAUUSD) is NOT SUPPORTED until a COMPLETE instrument definition is
+# supplied in config.instruments - unknown values stay unknown, never
+# inferred from the symbol name and never filled with an FX/equity default.
+SUPPORTED_ASSET_CLASSES = ("crypto", "equity", "fx")
+# Instrument-definition fields that MUST be explicitly provided (non-null)
+# for an asset class outside SUPPORTED_ASSET_CLASSES (spec 9.2).
+INSTRUMENT_REQUIRED_FIELDS = (
+    "canonical_symbol", "asset_class", "quote_currency", "tick_size",
+    "price_precision", "quantity_min", "quantity_step", "commission_model",
+    "spread_model", "slippage_model", "trading_timezone", "session_template",
+    "price_finality_policy")
 
 
 @dataclass
@@ -139,6 +158,79 @@ class EngineConfig:
     wf_folds: int = 4
     mc_paths: int = 1000
     mc_block: int = 20
+    # v1.5.2-RC-02 (spec P1-03): the EXPLICIT operational execution mode -
+    # a closed enum (EXECUTION_MODES), validated AT LOAD. The engine cycle
+    # derives ctx["execution_mode"] from THIS value; there is no hard-
+    # coded "live" anywhere in the run path. Default = the safe simulator.
+    execution_mode: str = "simulator"
+    # v1.5.2-RC-02 (spec P1-03 8.3): 'live' needs an explicit enable key
+    # that this batch deliberately does NOT ship by default - flipping
+    # execution_mode to live without allow_live_execution=true is a loud
+    # config error, never an implicit promotion of a simulation.
+    allow_live_execution: bool = False
+    # v1.5.2-RC-02 (spec P1-02 7.2): a risk-reducing order queued while
+    # the session is closed is DEFERRED (never filled at a stale price)
+    # and expires after this many seconds without a session open.
+    deferred_order_ttl_sec: float = 900.0
+    # v1.5.2-RC-02 (spec P1-04 9.2): the Instrument Definition Contract.
+    # One explicit record per instrument; unknown values stay None/
+    # "unknown" - never inferred from the symbol name. Symbols of a class
+    # outside SUPPORTED_ASSET_CLASSES (e.g. XAUUSD/metal_spot) are refused
+    # AT LOAD unless a complete definition is present here.
+    instruments: dict = field(default_factory=lambda: {
+        "BTC/USD": {
+            "canonical_symbol": "BTC/USD", "provider_symbol": {"yfinance": "BTC-USD"},
+            "asset_class": "crypto", "venue": "aggregated_24_7", "quote_currency": "USD",
+            "contract_multiplier": 1.0, "tick_size": 0.01, "price_precision": 2,
+            "quantity_min": 1e-6, "quantity_step": 1e-6, "quantity_precision": 6,
+            "commission_model": "class_costs.crypto (bps on notional)",
+            "spread_model": "simulator slippage bps (no real spread feed)",
+            "slippage_model": "bps of ref price (stop fills x stop_slippage_mult)",
+            "trading_timezone": "UTC", "session_template": "crypto_24_7",
+            "daily_break": None, "weekly_close": None, "weekly_open": None,
+            "holiday_calendar": "not_applicable (24/7)",
+            "rollover_policy": "not_applicable",
+            "price_finality_policy": "simulator bars final by construction; "
+                                     "real feed final by supersession",
+            "price_side": "mid (simulated)"},
+        "AAPL": {
+            "canonical_symbol": "AAPL", "provider_symbol": {"yfinance": "AAPL"},
+            "asset_class": "equity", "venue": "US_cash_session", "quote_currency": "USD",
+            "contract_multiplier": 1.0, "tick_size": 0.01, "price_precision": 2,
+            "quantity_min": 1.0, "quantity_step": 1.0, "quantity_precision": 0,
+            "commission_model": "class_costs.equity (bps on notional)",
+            "spread_model": "simulator slippage bps (no real spread feed)",
+            "slippage_model": "bps of ref price (stop fills x stop_slippage_mult)",
+            "trading_timezone": "America/New_York", "session_template": "equity_nyse_2024_2027",
+            "daily_break": None, "weekly_close": "Friday 16:00 America/New_York",
+            "weekly_open": "Monday 09:30 America/New_York",
+            "holiday_calendar": "static NYSE table, coverage 2024-01-01..2027-12-31",
+            "rollover_policy": "not_applicable",
+            "price_finality_policy": "real feed final by supersession",
+            "price_side": "mid (simulated)"},
+        "EUR/USD": {
+            "canonical_symbol": "EUR/USD", "provider_symbol": {"yfinance": "EURUSD=X"},
+            "asset_class": "fx", "venue": "interbank_24_5", "quote_currency": "USD",
+            "contract_multiplier": 1.0, "tick_size": 0.00001, "price_precision": 5,
+            "quantity_min": 1.0, "quantity_step": 1.0, "quantity_precision": 0,
+            "commission_model": "class_costs.fx (0 bps commission, spread-based)",
+            "spread_model": "simulator slippage bps (no real spread feed)",
+            "slippage_model": "bps of ref price (stop fills x stop_slippage_mult)",
+            "trading_timezone": "UTC", "session_template": "fx_24_5_utc",
+            "daily_break": None, "weekly_close": "Friday 22:00 UTC",
+            "weekly_open": "Sunday 22:00 UTC",
+            "holiday_calendar": "none (24/5 UTC convention, no holiday table)",
+            "rollover_policy": "not_applicable",
+            "price_finality_policy": "real feed final by supersession",
+            "price_side": "mid (simulated)"},
+    })
+
+    def instrument_for(self, symbol):
+        """The instrument definition record for a symbol, or None.
+        v1.5.2-RC-02 (spec 9.2): consumers must never guess an instrument
+        spec from its name - an unknown instrument IS None (unsupported)."""
+        ins = self.instruments.get(symbol)
+        return dict(ins) if isinstance(ins, dict) else None
 
     def __post_init__(self):
         """v1.5.1 (spec P0-03): gate settings are validated AT LOAD TIME,
@@ -155,6 +247,76 @@ class EngineConfig:
         if self.source not in ("simulator", "real"):
             raise ValueError(
                 f"source must be 'simulator' or 'real', got {self.source!r}")
+        # v1.5.2-RC-02 (spec P1-03 8.3): the execution mode is a closed
+        # enum validated AT LOAD - an unknown value refuses to start
+        # (fail-closed), it is never mapped onto a permissive default.
+        if self.execution_mode not in EXECUTION_MODES:
+            raise ValueError(
+                f"execution_mode must be one of {EXECUTION_MODES}, got "
+                f"{self.execution_mode!r}")
+        if self.execution_mode == "live" and not self.allow_live_execution:
+            raise ValueError(
+                "execution_mode='live' requires allow_live_execution=true "
+                "- live enablement keys are NOT part of this batch (spec "
+                "P1-03: paper/live readiness is not declared)")
+        if self.execution_mode == "replay" and self.source == "real":
+            # declared combination: real data replayed for research is
+            # legitimate; nothing to enforce here beyond the record.
+            pass
+        if self.deferred_order_ttl_sec is None or \
+                float(self.deferred_order_ttl_sec) <= 0:
+            raise ValueError(
+                f"deferred_order_ttl_sec must be a positive number, got "
+                f"{self.deferred_order_ttl_sec!r}")
+        # v1.5.2-RC-02 (spec P1-04 9.2/9.6 + RC16): instrument-definition
+        # validation. A symbol of a SUPPORTED class with no explicit
+        # definition keeps the documented generic contract (its class
+        # template exists); a symbol of ANY OTHER class (e.g. XAUUSD as
+        # metal_spot) is refused AT LOAD unless a COMPLETE instrument
+        # definition is present - unknown stays unsupported, loudly.
+        if not isinstance(self.instruments, dict):
+            raise ValueError("instruments must be a dict")
+        for sym in self.symbols:
+            cls = (self.symbol_class.get(sym) or "").lower()
+            if not cls:
+                # an UNDECLARED class is the documented conservative case:
+                # it keeps calendar_trust=unknown at runtime (fail-closed
+                # entries, spec 9.1) - it is not a config error.
+                continue
+            if cls in SUPPORTED_ASSET_CLASSES:
+                continue
+            ins = self.instruments.get(sym)
+            if not isinstance(ins, dict):
+                raise ValueError(
+                    f"{sym}: asset class {cls!r} is NOT supported - a "
+                    "complete instrument definition (config.instruments) "
+                    "is required before this symbol can be declared "
+                    "supported (spec P1-04/RC16; never inferred from the "
+                    "symbol name)")
+            missing = [k for k in INSTRUMENT_REQUIRED_FIELDS
+                       if ins.get(k) in (None, "", "unknown")]
+            if missing:
+                raise ValueError(
+                    f"{sym}: incomplete instrument definition - missing "
+                    f"fields: {', '.join(missing)} (spec 9.2: unknown "
+                    "values stay unknown; no FX/equity defaults)")
+            if (ins.get("asset_class") or "").lower() != cls:
+                raise ValueError(
+                    f"{sym}: instrument asset_class {ins.get('asset_class')!r} "
+                    f"does not match symbol_class {cls!r}")
+        # every DEFINED instrument must be internally consistent
+        for sym, ins in self.instruments.items():
+            if not isinstance(ins, dict):
+                raise ValueError(f"instruments[{sym}] must be a dict")
+            for k in ("tick_size", "quantity_min", "quantity_step"):
+                v = ins.get(k)
+                if v is not None and (not isinstance(v, (int, float))
+                                      or isinstance(v, bool)
+                                      or float(v) <= 0
+                                      or float(v) != float(v)):
+                    raise ValueError(
+                        f"instruments[{sym}].{k} must be a positive finite "
+                        f"number, got {v!r}")
 
     @property
     def bars_per_year(self):

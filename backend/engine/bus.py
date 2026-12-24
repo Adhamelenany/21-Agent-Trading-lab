@@ -8,6 +8,16 @@ while a transaction is active - a subscriber registered mid-transaction
 would observe (an effect no rollback can undo) cycle events that may end
 up aborted. There are no production subscribers (pipeline.build_engine);
 this guard keeps that invariant explicit instead of incidental.
+
+v1.5.2-RC-02 (spec P1-05 10.2): the no-unauthorized-subscriber rule is
+an ENFORCED invariant, not a documented assumption:
+- the ENGINE checks at cycle start that every non-empty subscription
+  list is in `allowed_internal_subscribers` - an unauthorized external
+  subscriber REFUSES THE CYCLE before any mutation;
+- during an active transaction `publish()` does NOT invoke external
+  handlers (a subscriber registered BEFORE the transaction would still
+  be invoked by the old code - refusing only NEW subscriptions was not
+  enough); every skipped invocation is counted and surfaced in health.
 """
 from collections import defaultdict, deque
 
@@ -18,6 +28,23 @@ class EventBus:
         self.history = defaultdict(lambda: deque(maxlen=maxlen))
         # set/cleared by the engine around every cycle transaction
         self.transaction_active = False
+        # v1.5.2-RC-02 (spec P1-05 10.2): topics whose subscribers may be
+        # invoked inside a cycle transaction. EMPTY by default - until a
+        # specific internal consumer is explicitly declared here, NO
+        # subscriber may observe a transaction (the full Outbox becomes
+        # mandatory before any external integration).
+        self.allowed_internal_subscribers = set()
+        # count of publish() handler invocations SKIPPED because they were
+        # unauthorized during an active transaction (a health fact, never
+        # a silent drop).
+        self.unauthorized_subscriber_refusals = 0
+
+    def has_unauthorized_subscribers(self):
+        """v1.5.2-RC-02 (spec P1-05): True when any subscription exists
+        outside the explicitly-allowed internal set. The engine calls
+        this BEFORE any cycle mutation and refuses the cycle on True."""
+        return any(handlers and topic not in self.allowed_internal_subscribers
+                   for topic, handlers in self._subs.items())
 
     def subscribe(self, topic: str, handler):
         if self.transaction_active:
@@ -29,7 +56,19 @@ class EventBus:
 
     def publish(self, topic: str, payload):
         self.history[topic].append(payload)
-        for handler in self._subs.get(topic, []):
+        handlers = self._subs.get(topic, [])
+        if handlers and self.transaction_active and \
+                topic not in self.allowed_internal_subscribers:
+            # v1.5.2-RC-02 (spec P1-05 10.2): an external subscriber
+            # invoked mid-transaction is an unrollback-able effect. It is
+            # SKIPPED (not executed) and counted - never silently treated
+            # as delivered.
+            self.unauthorized_subscriber_refusals += len(handlers)
+            print(f"[bus] {len(handlers)} unauthorized subscriber call(s) "
+                  f"on '{topic}' skipped during the cycle transaction "
+                  "(spec P1-05)")
+            return
+        for handler in handlers:
             try:
                 handler(payload)
             except Exception as exc:  # one bad subscriber must not kill the bus
