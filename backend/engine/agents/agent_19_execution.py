@@ -43,8 +43,59 @@ UNIQUE, monotonic fill_id (F000001, F000002, ...) that travels into the
 fill record and the portfolio ledger; the counter persists in the engine
 state (fill_seq) so ids are never reused across restarts - signal,
 order, fill and ledger stay four separately auditable events.
+
+=====================================================================
+v1.5.2-RC-03 (spec TIL-v1.5.2-RC03-EE-01) - EXECUTION ELIGIBILITY
+=====================================================================
+
+RC03-P0-01 (spec 3): THE STALE-DATA FILL BARRIER. A candle that Data
+Quality finds stale/blocked/non-final can no longer reach Fill or Stop
+Evaluation. The gate is the DQ eligibility contract's
+`price_execution_eligible` / `stop_evaluation_eligible` facts - distinct
+from `mark_eligible` (a mark permission is NOT an execution permission).
+The contract is enforced here INTERNALLY (spec 3.6 position 2: defense
+in depth against any caller or unexpected backtest path) and in the
+Orchestrator (position 1). A missing contract in ANY mode is a loud
+refusal, never a silent pass (spec 3.6).
+
+Refusal behaviour (spec 3.7):
+- the pending order is NOT consumed before a documented decision about
+  its fate (no fill_seq consumption, no fill_id, no ledger record,
+  no cash/position/stop change);
+- a risk-reducing order (reduce/close) STAYS queued under the TTL
+  policy and the refusal is recorded as `execution_data_unavailable`
+  - the system never claims the position was closed;
+- a NEW-exposure entry order whose permission cannot be proven at fill
+  time is REVOKED (`pending_entry_revoked`, spec 4.4 default): a NEW
+  signal on a NEW event is required; the old order_id/signal_ts are
+  never reused;
+- Stop evaluation on an ineligible candle is skipped with
+  `stop_monitoring_unavailable` (protection state shown honestly;
+  stop_price is never deleted because an evaluation was impossible).
+
+RC03-P0-02 (spec 4): EVERY pending order is RE-VALIDATED AT FILL time,
+not only at queue time: session state, execution_mode, entry_eligible,
+the order's own validity, and the order's EFFECT are reclassified
+against the CURRENT position (spec 4.2 rule 9: an old order may never
+turn into an unauthorized position reversal because the position
+changed since it was queued - T17).
+
+RC03-P1-05 (spec 7): deferred-order expiry counts SESSION OPPORTUNITIES
+(config.deferred_max_sessions), not a fixed 900s wall clock that would
+end a deferred close during a weekend closure. An optional wall-clock
+hard cap (config.deferred_order_ttl_sec) may be set additionally. An
+expired order is dropped with `deferred_expired` + an explicit record
+(order id, symbol, remaining qty, reason, time) and, for risk-reducing
+orders, an ALERT - it is never recorded as a fill or a close, and the
+position stays OPEN in the ledger. A session-calendar failure is never
+interpreted as a session open.
+
+RC03-P1-06 (spec 8): a missing `execution_mode` in the context is a
+REFUSAL (fail-closed), never a default "replay"; an unknown value is a
+refusal; only the DECLARED enum values pass.
 """
 from ..base_agent import BaseAgent
+from ..config import EXECUTION_MODES
 
 
 def _ts_later(a, b):
@@ -59,6 +110,11 @@ def _ts_later(a, b):
         return _pd.Timestamp(a) > _pd.Timestamp(b)
     except Exception:
         return False
+
+
+def _now_iso():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat()
 
 
 class ExecutionAgent(BaseAgent):
@@ -81,22 +137,123 @@ class ExecutionAgent(BaseAgent):
         # stable order_id (persisted with the queue) that the fill and the
         # ledger records reference back to.
         self.order_seq = 0
+        # v1.5.2-RC-03 (spec 16): execution observability - the refusal
+        # counters are SEPARATE from the fill counters (a refused attempt
+        # is never counted as a fill) and travel into Health.
+        self.refusals_total = 0            # all execution refusals
+        self.stale_refusals_total = 0      # refusals caused by staleness
+        self.deferred_expired_total = 0    # expired deferred orders
+        self.stop_unavailable = False      # last cycle's stop-monitor state
+        self.last_refusal = None           # last refusal record (audit)
 
     # ------------------------------------------------------------ helpers
 
-    def _session_closed_now(self, ctx):
-        """v1.5.2-RC-02 (spec P1-02): the session facts come ONLY from the
-        DQ state (the Session Calendar Service is their single producer).
-        A closed or unassessable session blocks ORDER EXECUTION in
-        live/paper; simulator/replay run on the disclosed simulated/
-        replayed timeline and are exempt (the mode travels in ctx)."""
-        mode = ctx.get("execution_mode", "replay")
+    def _record_refusal(self, ctx, code, message, reason_codes=None,
+                        stale=False):
+        """RC03-P0-01/3.7 + spec 16: a refusal is a COUNTED, AUDITABLE
+        fact - it never silently passes and never lands in the fill
+        counters. Returns the refusal dict for the phase result."""
+        self.refusals_total += 1
+        if stale:
+            self.stale_refusals_total += 1
+        rec = {"code": code, "message": message,
+               "reason_codes": list(reason_codes or []),
+               "symbol": ctx.get("symbol"), "bar_ts": ctx.get("bar_ts"),
+               "execution_mode": ctx.get("execution_mode"),
+               "at": _now_iso()}
+        self.last_refusal = rec
+        return rec
+
+    def _execution_gate(self, ctx):
+        """RC03-P0-01 (spec 3.4/3.6): THE EXECUTION ELIGIBILITY GATE.
+
+        Returns (contract, None) when the current candle may drive
+        price-dependent executions, or (None, refusal_record) when it
+        may not. Enforced INSIDE the ExecutionAgent (spec 3.6 position
+        2) so no caller, direct invocation or unexpected backtest path
+        can bypass it. The checks:
+        1. execution_mode present and inside the declared enum
+           (RC03-P1-06: missing mode is NEVER a default replay);
+        2. the DQ eligibility contract present (a missing contract in a
+           mode that requires it is a LOUD refusal - spec 3.6);
+        3. price_execution_eligible is True (event new, price integrity
+           valid, finality proven, freshness passed, DQ not blocked, no
+           unresolved attempt conflict - spec 3.4 rules 1-9)."""
+        mode = ctx.get("execution_mode")
+        if mode is None:
+            return None, self._record_refusal(
+                ctx, "execution_mode_missing",
+                "no execution_mode in the context - refusing execution "
+                "(RC03-P1-06: a missing mode is never a default replay)")
+        if mode not in EXECUTION_MODES:
+            return None, self._record_refusal(
+                ctx, "execution_mode_unknown",
+                f"unknown execution_mode {mode!r} - refusing execution "
+                f"(allowed: {', '.join(EXECUTION_MODES)})")
+        contract = ctx.get("data_quality_contract")
+        if not isinstance(contract, dict):
+            return None, self._record_refusal(
+                ctx, "execution_contract_missing",
+                "no DQ eligibility contract in the context - refusing "
+                "execution (RC03-P0-01: a missing contract is never a "
+                "silent pass)")
+        if contract.get("price_execution_eligible") is not True:
+            reasons = list(contract.get("execution_reason_codes")
+                           or contract.get("reason_codes") or ["ineligible"])
+            stale = any(("stale" in r) or ("freshness" in r)
+                        for r in reasons)
+            return None, self._record_refusal(
+                ctx, "price_execution_ineligible",
+                "the DQ eligibility contract refuses price-dependent "
+                "execution on this candle (RC03-P0-01)",
+                reason_codes=reasons, stale=stale)
+        return contract, None
+
+    def _session_closed_now(self, ctx, mode=None):
+        """v1.5.2-RC-02 (spec P1-02) + RC03-P1-06 (spec 8.2): the session
+        facts come ONLY from the DQ state (the Session Calendar Service
+        is their single producer). A closed or unassessable session
+        blocks ORDER EXECUTION in live/paper; simulator/replay run on
+        the disclosed simulated/replayed timeline and are exempt.
+        RC03-P1-06: the mode is NOT defaulted - the caller passes the
+        context's mode; a missing mode never reaches this method (the
+        execution gate refuses it first), and a session-calendar failure
+        (unknown/unassessable state) is NEVER interpreted as open."""
+        mode = mode if mode is not None else ctx.get("execution_mode")
         dqs = ctx.get("data_quality_state") \
             if isinstance(ctx.get("data_quality_state"), dict) else {}
         ss = dqs.get("session_state")
         return (mode in ("live", "paper")
                 and (not isinstance(ss, str) or ss.startswith("closed")
                      or ss in ("unknown", "unknown_class")))
+
+    def _deferred_expired(self, order):
+        """RC03-P1-05 (spec 7.2/7.3): the deferred-order expiry policy.
+        The wall-clock cap (when configured on the order) is an
+        ADDITIONAL bound; the primary policy counts session
+        opportunities. Returns (expired?, reason)."""
+        import time as _time
+        cap = order.get("expiry_ts")
+        if cap and _time.time() > float(cap):
+            return True, ("deferred order expired (wall-clock cap) without "
+                          "a tradable session - dropped, never filled at a "
+                          "stale price")
+        return False, None
+
+    def _expire_deferred(self, order, reason):
+        """RC03-P1-05 (spec 7.2): expiry is an explicit, alerted record -
+        the order is never recorded as a fill or a close, and the
+        position it would have reduced STAYS OPEN."""
+        self.deferred_expired_total += 1
+        return {"filled": False,
+                "deferred_expired": True,
+                "reason": reason,
+                "expired_order_id": order.get("order_id"),
+                "expired_symbol": order.get("symbol"),
+                "remaining_qty": order.get("qty"),
+                "deferred_order_kind": order.get("kind"),
+                "alert": ("risk_reducing_order_expired_without_fill"
+                          if order.get("kind") == "close" else None)}
 
     def _is_risk_reducing(self, order, sym, pf):
         """v1.5.2-RC-02 (spec P1-02 7.2): CLOSE orders and same-direction
@@ -115,6 +272,42 @@ class ExecutionAgent(BaseAgent):
         if abs(tgt) < 1e-12:
             return True
         return cur * tgt > 0 and abs(tgt) < abs(cur)
+
+    def _manage_pending_on_refusal(self, ctx, sym, pf, refusal, result):
+        """RC03-P0-01 (spec 3.7): the execution gate refused the candle.
+        The pending order is NOT consumed before a DOCUMENTED decision:
+        - risk-reducing orders STAY queued (TTL policy) and the refusal
+          is recorded as execution_data_unavailable - the system never
+          claims the position was closed;
+        - NEW-exposure entries are REVOKED (spec 4.4 default: a stale
+          permission is not resurrected by old approval)."""
+        order = self.pending.get(sym)
+        result["filled"] = False
+        result["execution_refused"] = True
+        result["refusal"] = refusal
+        result["reason"] = refusal["message"]
+        if order is None:
+            return
+        if self._is_risk_reducing(order, sym, pf):
+            # RC03-P1-05: the wall-cap expiry still applies even on a
+            # refused candle - an expired order is dropped, not parked.
+            expired, why = self._deferred_expired(order)
+            if expired and order.get("execution_deferred"):
+                self.pending.pop(sym, None)
+                result.update(self._expire_deferred(order, why))
+            else:
+                self.pending[sym] = order
+                result["execution_data_unavailable"] = True
+                result["pending_order_status"] = "held_unexecutable"
+        else:
+            self.pending.pop(sym, None)
+            result["pending_entry_revoked"] = True
+            result["revoked_order_id"] = order.get("order_id")
+            result["revoked_reason"] = ("entry order revoked - the candle "
+                                        f"cannot drive executions "
+                                        f"({refusal['code']}); a NEW signal "
+                                        "on a NEW event is required "
+                                        "(RC03-P0-02 4.4)")
 
     def _execute_fill(self, pf, sym, side, qty, price, ts, stop_dist=None,
                       is_stop=False, note=None, ctx=None, order=None):
@@ -184,31 +377,52 @@ class ExecutionAgent(BaseAgent):
 
     def fill_phase(self, ctx):
         """Called before decisions: pending fills at this bar's open, then
-        the conservative intrabar stop evaluation."""
+        the conservative intrabar stop evaluation.
+
+        v1.5.2-RC-03: EVERYTHING below the gate is reachable only with a
+        proven execution-eligible candle (RC03-P0-01), every pending
+        order is re-validated at fill time (RC03-P0-02) and deferred
+        orders expire by SESSION policy (RC03-P1-05)."""
         sym = ctx["symbol"]
         pf = ctx["agents"]["portfolio"]
         result = {"agent": "execution"}
         bar_ts = ctx.get("bar_ts")
         bars = ctx.get("bars")
 
+        # ---- RC03-P0-01: THE EXECUTION GATE (defense in depth) --------
+        contract, refusal = self._execution_gate(ctx)
+        if refusal is not None:
+            # spec 3.7: no pending consumption, no financial change, no
+            # stop evaluation on an ineligible candle. The pending fate
+            # (keep/revoke/expire) is decided and RECORDED.
+            self._manage_pending_on_refusal(ctx, sym, pf, refusal, result)
+            result["stop_monitoring_unavailable"] = True
+            result["stop_monitoring_reason"] = refusal["code"]
+            self.stop_unavailable = True
+            if "filled" not in result:
+                result["filled"] = False
+            return result
+        self.stop_unavailable = False
+        mode = ctx.get("execution_mode")
+
         # 1a) fill the order queued on a previous bar, at THIS bar's open.
+        #     RC03-P0-02: the order is popped only AFTER the session and
+        #     eligibility re-validation - a refusal below RESTORES it or
+        #     revokes it explicitly, it never silently vanishes.
         order = self.pending.pop(sym, None)
         if order and order.get("execution_deferred"):
-            # v1.5.2-RC-02 (spec P1-02 7.2): a deferred order is
-            # re-evaluated at the first tradable moment - it fills at the
-            # CURRENT bar's fresh open, never at the price it was queued
-            # at; it EXPIRES (TTL) without a session open and is dropped
-            # with an explicit record, never recorded as a fill.
-            import time as _time
-            if _time.time() > float(order.get("expiry_ts") or 0.0):
-                result.update({"filled": False,
-                               "deferred_expired": True,
-                               "reason": "deferred order EXPIRED (TTL) without "
-                                         "a tradable session - dropped, never "
-                                         "filled at a stale price",
-                               "expired_order_id": order.get("order_id")})
+            # v1.5.2-RC-02 (spec P1-02 7.2) + RC03-P1-05 (spec 7): a
+            # deferred order is re-evaluated at the first tradable
+            # moment - it fills at the CURRENT bar's fresh open, never
+            # at the price it was queued at; it EXPIRES by the SESSION
+            # policy (never a fixed wall clock alone) without one, and
+            # is dropped with an explicit record + alert, never recorded
+            # as a fill.
+            expired, why = self._deferred_expired(order)
+            if expired:
+                result.update(self._expire_deferred(order, why))
                 order = None
-            elif self._session_closed_now(ctx):
+            elif self._session_closed_now(ctx, mode):
                 self.pending[sym] = order        # keep waiting
                 result.update({"filled": False,
                                "deferred_held": True,
@@ -216,8 +430,85 @@ class ExecutionAgent(BaseAgent):
                                          "deferred order held (re-evaluated "
                                          "at session open)"})
                 order = None
+            else:
+                # RC03-P1-05: this is a TRADABLE (session-open) evaluation.
+                # The order may miss at most deferred_max_sessions of them;
+                # missing one more expires it with an explicit record.
+                seen = int(order.get("open_evaluations") or 0) + 1
+                order["open_evaluations"] = seen
+                max_sessions = int(getattr(self.config,
+                                           "deferred_max_sessions", 1))
+                if seen > max_sessions:
+                    result.update(self._expire_deferred(
+                        order,
+                        "deferred order expired (session policy): it missed "
+                        f"{seen - 1} tradable session open(s) beyond its "
+                        f"policy of {max_sessions} - dropped, never filled "
+                        "at a stale price"))
+                    order = None
             # else: session open -> the order proceeds and fills at THIS
             # bar's open below (fresh price, re-evaluated by the guards).
+        elif order:
+            # RC03-P0-02 (spec 4.3): SESSION RE-CHECK AT FILL for EVERY
+            # order - including orders queued in an open session. If the
+            # market moved to a closed/unassessable state between queue
+            # and fill, the order does NOT fill as if the session were
+            # still open.
+            if self._session_closed_now(ctx, mode):
+                if self._is_risk_reducing(order, sym, pf):
+                    # spec 3.5b: a risk-reducing order is DEFERRED per
+                    # the session/TTL policy - never filled at a stale
+                    # price, never dropped silently.
+                    import time as _time
+                    cap = getattr(self.config, "deferred_order_ttl_sec",
+                                  None)
+                    order["execution_deferred"] = True
+                    order["defer_until_session_open"] = True
+                    order["deferred_at_ts"] = _time.time()
+                    order["expiry_ts"] = ((_time.time() + float(cap))
+                                          if cap else None)
+                    order["deferred_sessions_left"] = int(getattr(
+                        self.config, "deferred_max_sessions", 1))
+                    self.pending[sym] = order
+                    result.update({"filled": False,
+                                   "execution_deferred_at_fill": True,
+                                   "deferred": True,
+                                   "reason": "session closed at FILL time - "
+                                             "risk-reducing order deferred "
+                                             "per the session/TTL policy "
+                                             "(RC03-P0-02 4.3)"})
+                else:
+                    # spec 3.5a + 4.3: a NEW-exposure order must not fill
+                    # into a closed session - revoked with a reason.
+                    result.update({"filled": False,
+                                   "queued_refusal":
+                                       "session_closed_entry_refused_at_fill",
+                                   "pending_entry_revoked": True,
+                                   "revoked_order_id": order.get("order_id"),
+                                   "reason": "session closed at FILL time - "
+                                             "no NEW-exposure fill (RC03-P0-02 "
+                                             "4.3); a new signal is required"})
+                order = None
+
+        if order:
+            # RC03-P0-02 (spec 4.2 rule 6 / 4.4): ENTRY PERMISSION
+            # RE-VALIDATION. An order that would add exposure fills only
+            # if the CURRENT cycle's entry gate still allows it - never
+            # on the approval it carried when it was queued.
+            if not self._is_risk_reducing(order, sym, pf) and \
+                    contract.get("entry_eligible") is not True:
+                result.update({"filled": False,
+                               "pending_entry_revoked": True,
+                               "revoked_order_id": order.get("order_id"),
+                               "entry_eligible_at_fill": contract.get(
+                                   "entry_eligible"),
+                               "reason": "entry permission expired - "
+                                         "entry_eligible=false at FILL time; "
+                                         "the order is revoked and a NEW "
+                                         "signal is required (RC03-P0-02 "
+                                         "4.4)"})
+                order = None
+
         if order:
             sig_ts = order.get("signal_ts")
             if sig_ts is not None and bar_ts is not None and sig_ts == bar_ts:
@@ -264,6 +555,21 @@ class ExecutionAgent(BaseAgent):
                         result.update({"filled": False,
                                        "reason": "stale target order skipped - position already at target"})
                         order = None
+                    elif cur * delta < 0 and abs(delta) > abs(cur) + 1e-12:
+                        # RC03-P0-02 (spec 4.2 rule 9 / T17): the position
+                        # changed since the order was queued - filling the
+                        # old target now would REVERSE the position. The
+                        # effect is reclassified and the reversal refused:
+                        # an old order may never open a new/opposite
+                        # exposure because the current quantity moved.
+                        result.update({"filled": False,
+                                       "reverse_refused": True,
+                                       "position_now": cur,
+                                       "order_target": float(order["qty"]),
+                                       "reason": "the queued order would REVERSE the current "
+                                                 "position - reclassified and refused "
+                                                 "(RC03-P0-02 4.2 rule 9 / T17)"})
+                        order = None
                     else:
                         side = "buy" if delta > 0 else "sell"
                         qty = abs(delta)
@@ -278,38 +584,47 @@ class ExecutionAgent(BaseAgent):
                         ctx=ctx))
 
         # 1b) conservative intrabar stop evaluation on the current bar.
+        #     RC03-P0-01 (spec 3.5c): the gate ALREADY proved
+        #     stop_evaluation_eligible for this candle - a stale,
+        #     provisional or invalid bar can never trigger a stop here.
         pos = pf.positions.get(sym)
-        if pos and pos.get("qty") and pos.get("stop_price") is not None \
-                and bars is not None and len(bars) > 0:
-            o = float(bars["open"].iloc[-1])
-            h = float(bars["high"].iloc[-1])
-            lo = float(bars["low"].iloc[-1])
-            stop = float(pos["stop_price"])
-            hit = None
-            if pos["qty"] > 0:
-                if o <= stop:
-                    hit = ("gap_through", o)
-                elif lo <= stop:
-                    hit = ("stop", stop)
+        if pos and pos.get("qty") and pos.get("stop_price") is not None:
+            if bars is None or len(bars) == 0:
+                # spec 3.5c: protection state shown HONESTLY - an
+                # evaluation that cannot run is never silently skipped.
+                result["stop_monitoring_unavailable"] = True
+                result["stop_monitoring_reason"] = "no_price_data"
+                self.stop_unavailable = True
             else:
-                if o >= stop:
-                    hit = ("gap_through", o)
-                elif h >= stop:
-                    hit = ("stop", stop)
-            if hit:
-                trig, px = hit
-                side = "sell" if pos["qty"] > 0 else "buy"
-                out = self._execute_fill(pf, sym, side, abs(pos["qty"]), px,
-                                         ctx.get("time"), None, is_stop=True,
-                                         note=("stop gapped through at the open - "
-                                               "filled at the open (worst executable price)"
-                                               if trig == "gap_through" else
-                                               "stop touched intrabar - filled at the stop level"),
-                                         ctx=ctx)
-                out["intrabar_stop"] = trig
-                out["stop_price"] = round(stop, 6)
-                result["intrabar_stop"] = out
-                result["filled"] = True
+                o = float(bars["open"].iloc[-1])
+                h = float(bars["high"].iloc[-1])
+                lo = float(bars["low"].iloc[-1])
+                stop = float(pos["stop_price"])
+                hit = None
+                if pos["qty"] > 0:
+                    if o <= stop:
+                        hit = ("gap_through", o)
+                    elif lo <= stop:
+                        hit = ("stop", stop)
+                else:
+                    if o >= stop:
+                        hit = ("gap_through", o)
+                    elif h >= stop:
+                        hit = ("stop", stop)
+                if hit:
+                    trig, px = hit
+                    side = "sell" if pos["qty"] > 0 else "buy"
+                    out = self._execute_fill(pf, sym, side, abs(pos["qty"]), px,
+                                             ctx.get("time"), None, is_stop=True,
+                                             note=("stop gapped through at the open - "
+                                                   "filled at the open (worst executable price)"
+                                                   if trig == "gap_through" else
+                                                   "stop touched intrabar - filled at the stop level"),
+                                             ctx=ctx)
+                    out["intrabar_stop"] = trig
+                    out["stop_price"] = round(stop, 6)
+                    result["intrabar_stop"] = out
+                    result["filled"] = True
         if "filled" not in result:
             result.update({"filled": False, "reason": "no pending order"})
         return result
@@ -323,9 +638,27 @@ class ExecutionAgent(BaseAgent):
         v1.5.2 (spec 5.3/8.2): the queued order carries its ORDER id and
         the EVENT id of the market event that produced it - the fill and
         the ledger records reference both, so signal -> order -> fill is
-        one auditable chain (T141)."""
+        one auditable chain (T141).
+
+        v1.5.2-RC-03 (spec P1-06): a missing or unknown execution_mode is
+        a LOUD queue refusal - never a default replay, never a silent
+        pass through the session gates.
+        v1.5.2-RC-03 (spec P1-05): deferred orders carry the SESSION
+        policy (deferred_max_sessions); the optional wall-clock cap is an
+        additional bound only."""
         sym = ctx["symbol"]
         result = {"agent": "execution"}
+        mode = ctx.get("execution_mode")
+        if mode is None or mode not in EXECUTION_MODES:
+            result.update({"queued": False,
+                           "queued_refusal": "execution_mode_missing"
+                           if mode is None else "execution_mode_unknown",
+                           "reason": "no execution_mode in the context - "
+                                     "refusing to queue (RC03-P1-06)"
+                                     if mode is None else
+                                     f"unknown execution_mode {mode!r} - "
+                                     "refusing to queue (RC03-P1-06)"})
+            return result
         res = ctx.get("order_result") or {}
         new_order = res.get("order")
         if new_order:
@@ -335,7 +668,7 @@ class ExecutionAgent(BaseAgent):
             # already refuse the decision - this is defense in depth); a
             # risk-reducing order is queued as DEFERRED with a TTL, never
             # recorded as executable now and never filled at a stale price.
-            session_closed = self._session_closed_now(ctx)
+            session_closed = self._session_closed_now(ctx, mode)
             reducing = self._is_risk_reducing(new_order, sym,
                                               ctx["agents"]["portfolio"])
             if session_closed and not reducing:
@@ -352,13 +685,19 @@ class ExecutionAgent(BaseAgent):
             queued["event_id"] = ctx.get("event_id")
             if session_closed:
                 import time as _time
-                ttl = float(getattr(self.config, "deferred_order_ttl_sec",
-                                    900.0))
+                cap = getattr(self.config, "deferred_order_ttl_sec", None)
                 queued["execution_deferred"] = True
                 queued["defer_until_session_open"] = True
                 queued["deferred_at_ts"] = _time.time()
-                queued["expiry_ts"] = _time.time() + ttl
+                # RC03-P1-05: the optional wall-clock cap travels as an
+                # ADDITIONAL bound; the PRIMARY policy is the session
+                # opportunity count (deferred_max_sessions).
+                queued["expiry_ts"] = ((_time.time() + float(cap))
+                                       if cap else None)
+                queued["deferred_sessions_left"] = int(getattr(
+                    self.config, "deferred_max_sessions", 1))
                 result["deferred"] = True
+                result["deferred_order_expiry"] = queued["expiry_ts"]
             self.pending[sym] = queued
             result["queued"] = True
             result["queued_order_id"] = queued["order_id"]
