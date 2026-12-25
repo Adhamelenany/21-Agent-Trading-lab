@@ -41,8 +41,8 @@ from dataclasses import dataclass, field, fields as dataclass_fields
 # under one semantics id. The v1.5.1 state migration is explicit
 # (engine.PREV_SEMANTICS): positions/ledger preserved, pending orders
 # cancelled (they predate the provenance contract).
-SEMANTICS_VERSION = ("v1.5.2-rc03-execution-eligibility-stale-fill-"
-                     "barrier-finality-tristate-session-ttl")
+SEMANTICS_VERSION = ("v1.5.2-rc031-finality-tristate-quarantine-"
+                     "stop-gate-multiplier-path-a")
 
 # v1.5.2-RC-02 (spec P1-03 8.3): the CLOSED enum of operational execution
 # modes. source (what data we read) and execution_mode (how orders are
@@ -375,6 +375,26 @@ class EngineConfig:
                         f"instruments[{sym}]: quantity_min {qmin!r} is not "
                         "an integer multiple of quantity_step "
                         f"{qstep!r} (spec P1-07: quantity consistency)")
+            # v1.5.2-RC-03.1 (spec RC031-P0-04 6.2): PATH A - the accounting
+            # decision is DECLARED. The shipped accounting model is a
+            # CASH-SPOT model with contract_multiplier = 1.0 everywhere:
+            # the multiplier is consumed consistently by the valuation and
+            # the exposure (qty * price * 1.0), but a DERIVATIVE-style
+            # accounting model (margin/cash-movement/fee-basis/PnL per
+            # contract) is NOT implemented in this batch, so an instrument
+            # declared with any other multiplier is REFUSED AT LOAD with an
+            # explicit message instead of running half-applied arithmetic
+            # (spec 6.4/T37: refusing is the safe minimum; no silent
+            # fallback to 1.0 - T41).
+            m = ins.get("contract_multiplier")
+            if m is not None and float(m) != 1.0:
+                raise ValueError(
+                    f"instruments[{sym}]: contract_multiplier {m!r} is "
+                    "refused (RC-03.1 P0-04 PATH A): the shipped accounting "
+                    "model is cash-spot with multiplier 1.0 only - a "
+                    "derivative-margin accounting model is declared future "
+                    "work, so an instrument with a non-1 multiplier is "
+                    "refused at load instead of being mis-accounted")
 
     @property
     def bars_per_year(self):
