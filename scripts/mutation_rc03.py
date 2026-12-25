@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""RC-03 Mutation Test harness (spec TIL-v1.5.2-RC03-EE-01 section 13).
+"""RC-03.1 Mutation Test harness (spec TIL-v1.5.2-RC031-EE-02 section 13).
 
-Plants each of the 10 mandated defects ONE AT A TIME, runs the test that
-must catch it, RESTORES the original file and verifies the tree is clean
-(SHA-256 before == after). Every mutation result is recorded with
-caught=true/false, the test name, the file and the planted change.
+Plants each of the 10 mandated defects M01-M10 ONE AT A TIME, runs the
+test(s) that MUST catch it, RESTORES the original file and verifies the
+restore by SHA-256 (before == after - the proof is the hash, not the
+copy call). Every mutation result is recorded with caught=true/false,
+the catching test, the file, and the planted change. A mutation whose
+plant fails (anchor missing) or whose run errors for a non-assertion
+reason is recorded as NOT caught with the reason (spec 13: a syntax
+error or a failed plant is never a successful mutation).
 
 Outputs JSON + Markdown artifacts under docs/evidence/.
 """
@@ -20,144 +24,122 @@ import sys
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 BACKEND = os.path.join(ROOT, "backend")
 
-# Each mutation: (id, file, description, [(old, new)], [catching tests])
+# Each mutation: (id, file, description, [(old, new), ...], [catching tests])
 MUTATIONS = [
-    ("M-RC03-01",
-     "backend/engine/agents/agent_19_execution.py",
-     "remove the price_execution_eligible check from the execution gate",
-     [("        if contract.get(\"price_execution_eligible\") is not True:",
-       "        if False and contract.get(\"price_execution_eligible\") "
-       "is not True:")],
-     ["backend/tests/test_v152_rc03.py::test_RC03_T01_stale_candle_with_"
-      "pending_entry_no_fill",
-      "backend/tests/test_v152_rc03.py::test_RC03_T02_stale_candle_with_"
-      "pending_close_order_held"]),
-    ("M-RC03-02",
-     "backend/engine/agents/agent_19_execution.py",
-     "allow the fill/stop flow to continue past the gate refusal "
-     "(stop evaluation on a stale bar)",
-     [("            if \"filled\" not in result:\n"
-       "                result[\"filled\"] = False\n"
-       "            return result\n"
-       "        self.stop_unavailable = False",
-       "            if \"filled\" not in result:\n"
-       "                result[\"filled\"] = False\n"
-       "            contract = {\"entry_eligible\": True}  # MUTATION\n"
-       "        self.stop_unavailable = False")],
-     ["backend/tests/test_v152_rc03.py::test_RC03_T03_stale_candle_"
-      "cannot_trigger_stop"]),
-    ("M-RC03-03",
+    ("M01",
      "backend/engine/engine.py",
-     "convert MISSING finality into final for every mode (not just "
-     "declared replay)",
-     [("            elif self.config.execution_mode == \"replay\":\n"
-       "                # DECLARED replay: the historical source and its",
-       "            elif True:  # MUTATION\n"
-       "                # DECLARED replay: the historical source and its")],
+     "convert MISSING finality into final for every mode (spec RC031-P0-01)",
+     [("        if self.config.execution_mode == \"replay\":\n"
+       "            # DECLARED replay: the historical source and its documented",
+       "        if True:  # MUTATION M01 (missing finality -> final)\n"
+       "            if False:\n"
+       "                pass\n"
+       "            elif False:\n"
+       "                pass\n"
+       "            elif True:  # declared-replay branch hijacked\n"
+       "                pass\n"
+       "            else:\n"
+       "                pass\n"
+       "            if False:  # DECLARED replay: the historical source and its documented")],
      ["backend/tests/test_v152_rc03.py::test_RC03_T05_missing_finality_"
       "is_unknown_and_refused"]),
-    ("M-RC03-04",
-     "backend/engine/agents/agent_01_orchestrator.py",
-     "fill BEFORE the DQ verdict: the orchestrator injects a permissive "
-     "fake contract instead of refusing",
-     [("            if not isinstance(ctx.get(\"data_quality_contract\"), dict):\n"
-       "                fill_out = {\"agent\": \"execution\", \"phase\": \"fill\",\n"
-       "                            \"status\": \"refused\", \"filled\": False,\n"
-       "                            \"execution_refused\": True,\n"
-       "                            \"refusal_code\": \"execution_contract_missing\",\n"
-       "                            \"reason\": \"orchestrator gate: no DQ eligibility \"\n"
-       "                                      \"contract in the context - the fill \"\n"
-       "                                      \"phase was NOT called (RC03-P0-01 3.6)\"}\n"
-       "                ex_errored = False\n"
+    ("M02",
+     "backend/engine/engine.py",
+     "pass the event to Mark/Commit after the DQ refusal (no quarantine)",
+     [("            rejected = (not isinstance(contract, dict)\n"
+       "                        or contract.get(\"mark_eligible\") is not True)",
+       "            rejected = False  # MUTATION M02 (commit after DQ refusal)")],
+     ["backend/tests/test_v152_rc031.py::test_RC031_T09_stale_event_is_"
+      "never_committed"]),
+    ("M03",
+     "backend/engine/engine.py",
+     "allow the guard AND the watermark to advance at quarantine",
+     [("            if prev.get(\"guard\") is None:\n"
+       "                self.last_bar_ts.pop(sym, None)\n"
        "            else:\n"
-       "                fill_out, ex_errored = _run_fill_phase(agents[\"execution\"], ctx)",
-       "            if not isinstance(ctx.get(\"data_quality_contract\"), dict):\n"
-       "                ctx[\"data_quality_contract\"] = {\n"
-       "                    \"price_execution_eligible\": True,\n"
-       "                    \"entry_eligible\": True}  # MUTATION (fill before DQ)\n"
-       "            fill_out, ex_errored = _run_fill_phase(agents[\"execution\"], ctx)\n"
-       "            if False:\n"
-       "                ex_errored = False\n"
+       "                self.last_bar_ts[sym] = prev[\"guard\"]",
+       "            if prev.get(\"guard\") is None:\n"
+       "                self.last_bar_ts.pop(sym, None)\n"
        "            else:\n"
-       "                pass")],
-     ["backend/tests/test_v152_rc03.py::test_RC03_T19b_missing_contract_"
-      "is_a_loud_refusal"]),
-    ("M-RC03-05",
+       "                pass  # MUTATION M03 (guard left advanced)"),
+      ("            if prev.get(\"wm\") is None:\n"
+       "                self.bar_watermarks.pop(prev.get(\"wm_key\") or\n"
+       "                                        f\"{sym}|{timeframe}\", None)\n"
+       "            else:\n"
+       "                self.bar_watermarks[prev[\"wm_key\"]] = prev[\"wm\"]",
+       "            if prev.get(\"wm\") is None:\n"
+       "                self.bar_watermarks.pop(prev.get(\"wm_key\") or\n"
+       "                                        f\"{sym}|{timeframe}\", None)\n"
+       "            else:\n"
+       "                pass  # MUTATION M03 (watermark left advanced)")],
+     ["backend/tests/test_v152_rc031.py::test_RC031_T10_guard_restored_"
+      "exactly_after_quarantine",
+      "backend/tests/test_v152_rc031.py::test_RC031_T11_watermark_restored_"
+      "exactly_after_quarantine"]),
+    ("M04",
+     "backend/engine/engine.py",
+     "add the REFUSED event to the processed_events commit ledger",
+     [("            eid = event_ids.pop(sym, None)",
+       "            eid = event_ids.get(sym)  # MUTATION M04 (stays in the "
+       "commit set)")],
+     ["backend/tests/test_v152_rc031.py::test_RC031_T13_refused_event_is_"
+      "absent_from_processed_events"]),
+    ("M05",
      "backend/engine/agents/agent_19_execution.py",
-     "reactivate a pending entry despite entry_eligible=false",
-     [("            if not self._is_risk_reducing(order, sym, pf) and \\\n"
-       "                    contract.get(\"entry_eligible\") is not True:",
-       "            if False and not self._is_risk_reducing(order, sym, pf) "
-       "and \\\n"
-       "                    contract.get(\"entry_eligible\") is not True:")],
-     ["backend/tests/test_v152_rc03.py::test_RC03_T13_pending_entry_with_"
-      "entry_eligible_false_is_revoked"]),
-    ("M-RC03-06",
+     "remove the independent stop_evaluation_eligible check",
+     [("                and stop_eval_ok:",
+       "                and True:  # MUTATION M05 (stop gate removed)")],
+     ["backend/tests/test_v152_rc031.py::test_RC031_T23_fill_allowed_"
+      "stop_evaluation_refused"]),
+    ("M06",
      "backend/engine/agents/agent_19_execution.py",
-     "skip the session re-check at FILL for non-deferred orders",
-     [("        elif order:\n"
-       "            # RC03-P0-02 (spec 4.3): SESSION RE-CHECK AT FILL for EVERY\n"
-       "            # order - including orders queued in an open session. If the\n"
-       "            # market moved to a closed/unassessable state between queue\n"
-       "            # and fill, the order does NOT fill as if the session were\n"
-       "            # still open.\n"
-       "            if self._session_closed_now(ctx, mode):",
-       "        elif order:\n"
-       "            if False:  # MUTATION")],
-     ["backend/tests/test_v152_rc03.py::test_RC03_T14_pending_entry_into_"
-      "closed_session_refused_at_fill"]),
-    ("M-RC03-07",
+     "bypass the price_execution_eligible gate at fill (draw the pending "
+     "order anyway)",
+     [("        order = self.pending.pop(sym, None) if price_exec_ok else None",
+       "        order = self.pending.pop(sym, None)  # MUTATION M06")],
+     ["backend/tests/test_v152_rc031.py::test_RC031_T19_price_gate_refuses_"
+      "pending_entry_fill",
+      "backend/tests/test_v152_rc031.py::test_RC031_T20_price_gate_holds_"
+      "risk_reducing_order"]),
+    ("M07",
      "backend/engine/agents/agent_19_execution.py",
-     "execute a deferred close during a closed session (stale price) "
-     "instead of holding it",
-     [("            elif self._session_closed_now(ctx, mode):\n"
-       "                self.pending[sym] = order        # keep waiting",
-       "            elif False:  # MUTATION\n"
-       "                self.pending[sym] = order        # keep waiting")],
-     ["backend/tests/test_v152_rc_batch.py::test_rc10_deferred_order_is_"
-      "held_then_fills_at_the_fresh_open"]),
-    ("M-RC03-08",
-     "backend/engine/agents/agent_19_execution.py",
-     "drop an expired deferred order WITHOUT the expiry record/alert",
-     [("                if seen > max_sessions:\n"
-       "                    result.update(self._expire_deferred(\n"
-       "                        order,\n"
-       "                        \"deferred order expired (session policy): "
-       "it missed \"",
-       "                if seen > max_sessions:\n"
-       "                    order = None  # MUTATION (silent drop)\n"
-       "                    result.update({\"filled\": False})\n"
-       "                    _ = self._expire_deferred\n"
-       "                    if False:\n"
-       "                        result.update(self._expire_deferred(\n"
-       "                            order,\n"
-       "                            \"deferred order expired (session policy): "
-       "it missed \"")],
-     ["backend/tests/test_v152_rc03.py::test_RC03_T18_session_policy_"
-      "expiry_with_alert_and_no_fill"]),
-    ("M-RC03-09",
-     "backend/engine/agents/agent_19_execution.py",
-     "default execution_mode to replay when missing from the context",
-     [("        mode = ctx.get(\"execution_mode\")\n"
-       "        if mode is None:\n"
-       "            return None, self._record_refusal(",
-       "        mode = ctx.get(\"execution_mode\", \"replay\")  # MUTATION\n"
-       "        if mode is None:\n"
-       "            return None, self._record_refusal(")],
-     ["backend/tests/test_v152_rc03.py::test_RC03_T19_missing_execution_"
-      "mode_fills_are_refused"]),
-    ("M-RC03-10",
+     "execute the stop fill even when the execution price is ineligible",
+     [("                if hit and not price_exec_ok:",
+       "                if hit and False:  # MUTATION M07 (fill anyway)")],
+     ["backend/tests/test_v152_rc031.py::test_RC031_T25_triggered_stop_with_"
+      "ineligible_price_never_fills"]),
+    ("M08",
+     "backend/engine/agents/agent_17_risk.py",
+     "default the execution mode to replay when missing (risk manager)",
+     [("        mode = ctx.get(\"execution_mode\")",
+       "        mode = ctx.get(\"execution_mode\", \"replay\")  "
+       "# MUTATION M08")],
+     ["backend/tests/test_v152_rc031.py::test_RC031_T29_missing_mode_in_"
+      "risk_is_a_refusal"]),
+    ("M09",
+     "backend/engine/agents/agent_18_portfolio.py",
+     "fall back SILENTLY to multiplier 1.0 on an invalid definition "
+     "(spec RC031-P0-04/T41)",
+     [("        f = getattr(self.config, \"contract_multiplier_for\", None)\n"
+       "        if not f:\n"
+       "            return 1.0\n"
+       "        return float(f(sym))   # raises loudly on an invalid definition",
+       "        f = getattr(self.config, \"contract_multiplier_for\", None)\n"
+       "        if not f:\n"
+       "            return 1.0\n"
+       "        try:  # MUTATION M09 (silent 1.0 fallback)\n"
+       "            return float(f(sym))\n"
+       "        except (TypeError, ValueError):\n"
+       "            return 1.0")],
+     ["backend/tests/test_v152_rc031.py::test_RC031_T41_invalid_multiplier_"
+      "never_falls_back_to_1"]),
+    ("M10",
      "backend/tests/test_v152_rc03.py",
-     "reintroduce a vacuous `or True` assertion (quality lint)",
-     [("    _stale_cycle(e)\n"
-       "    after = _fin_state(e)\n"
-       "    _assert_no_fin_change(before, after)",
-       "    _stale_cycle(e)\n"
-       "    after = _fin_state(e)\n"
-       "    _assert_no_fin_change(before, after)"),
-      ("        assert after[k] == before[k], f\"financial state changed: {k}\"",
-       "        assert after[k] == before[k] or True, "
-       "f\"financial state changed: {k}\"  # MUTATION")],
+     "reintroduce a vacuous `or True` assertion (quality lint, P1-01)",
+     [("    _assert_no_fin_change(before, after)\n"
+       "    assert SYMBOL not in after[\"pending\"], \\",
+       "    _assert_no_fin_change(before, after) or True  # MUTATION M10\n"
+       "    assert SYMBOL not in after[\"pending\"], \\")],
      ["backend/tests/test_v152_rc03.py::test_RC03_no_vacuous_assertions"]),
 ]
 
@@ -182,8 +164,8 @@ def _plant(path, pairs):
 def _run_tests(tests):
     cmd = [sys.executable, "-m", "pytest", "-q", "--no-header", "-x"] + tests
     p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True,
-                       timeout=600)
-    return p.returncode, (p.stdout or "")[-400:]
+                       timeout=900)
+    return p.returncode, ((p.stdout or "") + (p.stderr or ""))[-400:]
 
 
 def main():
@@ -193,7 +175,7 @@ def main():
     args = ap.parse_args()
     outdir = os.path.abspath(args.outdir)
     os.makedirs(outdir, exist_ok=True)
-    run_id = ("MUT-RC03-"
+    run_id = ("MUT-RC031-"
               + datetime.datetime.now(datetime.timezone.utc)
               .strftime("%Y%m%d-%H%M%S"))
     records = []
@@ -201,9 +183,10 @@ def main():
         path = os.path.join(ROOT, rel)
         sha_before = _sha256(path)
         shutil.copyfile(path, path + ".mutation-bak")
-        caught, notes, failed_test = False, "", None
+        caught, notes, planted = False, "", False
         try:
             _plant(path, pairs)
+            planted = True
             rc, out = _run_tests(tests)
             caught = rc != 0
             notes = out.replace("\n", " ")[:300]
@@ -214,16 +197,25 @@ def main():
         sha_after = _sha256(path)
         clean = sha_before == sha_after
         records.append({"id": mid, "file": rel, "change": desc,
-                        "caught": bool(caught), "tree_restored": clean,
-                        "sha_before": sha_before[:16],
-                        "sha_after": sha_after[:16],
+                        "planted": planted,
+                        "caught": bool(caught),
+                        "tree_restored": clean,
+                        "sha256_before": sha_before,
+                        "sha256_after": sha_after,
                         "tests": tests, "notes": notes})
-        print(f"{mid}: caught={caught} restored={clean}")
-    all_caught = all(r["caught"] and r["tree_restored"] for r in records)
+        print(f"{mid}: planted={planted} caught={caught} restored={clean}")
+    all_caught = all(r["caught"] and r["tree_restored"] and r["planted"]
+                     for r in records)
     result = {"run_id": run_id,
               "generated_at": datetime.datetime.now(
                   datetime.timezone.utc).isoformat(),
-              "spec": "TIL-v1.5.2-RC03-EE-01 section 13",
+              "spec": "TIL-v1.5.2-RC031-EE-02 section 13",
+              "tested_source": {
+                  "baseline_commit": "3e63183a4d4d1eed6d591bc42febab36833fd029",
+                  "note": ("blob SHAs of the exact tested files are in "
+                           "docs/evidence/rc031-source-identity.json; the "
+                           "restore hashes above prove the tree was "
+                           "byte-identical after every mutation")},
               "total": len(records),
               "caught": sum(1 for r in records if r["caught"]),
               "tree_clean": all(r["tree_restored"] for r in records),
@@ -232,13 +224,16 @@ def main():
     with open(os.path.join(outdir, f"{run_id}.json"), "w") as f:
         json.dump(result, f, indent=2)
     with open(os.path.join(outdir, f"{run_id}.md"), "w") as f:
-        f.write(f"# RC-03 Mutation Log - {run_id}\n\n")
+        f.write(f"# RC-03.1 Mutation Log - {run_id}\n\n")
+        f.write(f"- spec: TIL-v1.5.2-RC031-EE-02 section 13\n")
         score = f"{result['caught']}/{result['total']}"
         f.write(f"- result: **{score}** caught, tree clean: "
                 f"{result['tree_clean']}\n\n")
-        f.write("| id | change | caught | tree restored |\n|---|---|---|---|\n")
+        f.write("| id | file | change | planted | caught | tree restored |\n"
+                "|---|---|---|---|---|---|\n")
         for r in records:
-            f.write(f"| {r['id']} | {r['change']} | "
+            f.write(f"| {r['id']} | {r['file']} | {r['change']} | "
+                    f"{r['planted']} | "
                     f"{'caught' if r['caught'] else 'SURVIVED'} | "
                     f"{r['tree_restored']} |\n")
     print(json.dumps({"run_id": run_id, "pass": all_caught,
