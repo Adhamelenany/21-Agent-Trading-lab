@@ -93,7 +93,36 @@ class RiskManagerAgent(BaseAgent):
         #   still apply.
         # - REPLAY/BACKTEST: the documented exemption (5.4.8) - the
         #   historical timestamps are not calendar-gated.
-        mode = ctx.get("execution_mode", "replay")
+        # v1.5.2-RC-03.1 (spec RC031-P1-02 9.2): NO default replay. A
+        # missing execution_mode (or an unknown one) is a LOUD refusal -
+        # the decision is refused, no order is produced, and nothing
+        # downstream may treat the refusal as an analytical result. A
+        # standalone call without a mode can never produce an
+        # executable artifact (T29).
+        from ..config import EXECUTION_MODES as _MODES
+        mode = ctx.get("execution_mode")
+        if mode is None or mode not in _MODES:
+            code = ("execution_mode_missing" if mode is None
+                    else "execution_mode_unknown")
+            out = {"agent": "risk_manager",
+                   "decision_refused": True,
+                   "refusal_code": code,
+                   "order": None,
+                   "action": "REFUSED",
+                   "reason": ("no execution_mode in the context - refusing "
+                              "the decision (RC031-P1-02: a missing mode is "
+                              "never a default replay)" if mode is None else
+                              f"unknown execution_mode {mode!r} - refusing "
+                              f"the decision (allowed: "
+                              f"{', '.join(_MODES)})"),
+                   "allow_new_entry": False, "allow_increase": False,
+                   "allow_reduce": False, "allow_close": False,
+                   "allow_reverse": False,
+                   "requested_target": None, "approved_target": None,
+                   "block_reasons": [code],
+                   "trace": []}
+            ctx["order_result"] = out
+            return out
         dq_early = ctx.get("data_quality_state") \
             if isinstance(ctx.get("data_quality_state"), dict) else {}
         cal_trust = dq_early.get("calendar_trust")
