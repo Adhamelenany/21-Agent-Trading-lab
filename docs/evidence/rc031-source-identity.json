@@ -1,0 +1,106 @@
+{
+  "document": "RC-03.1 source identity (spec TIL-v1.5.2-RC031-EE-02 7.2 item 5/6)",
+  "generated_at": "2026-12-25T07:26:51.397233+00:00",
+  "baseline_commit": "3e63183a4d4d1eed6d591bc42febab36833fd029",
+  "tested_source_commit": {
+    "baseline": "3e63183a4d4d1eed6d591bc42febab36833fd029",
+    "note": "the RC-03.1 changes were tested as a WORKING TREE on top of this baseline; the git blob SHAs below identify the EXACT tested content of every file - a later commit that changed any listed file breaks test_RC031_T45/T46 (the identity IS the no-post-test-change proof)"
+  },
+  "files": {
+    "backend/engine/engine.py": {
+      "git_blob_sha": "93ecc310e5b7d2edb97bb57a19a754aa44887602",
+      "sha256": "6dbadc70aaa5c7105c26693cdaae6eb5afe71df66c231376eaf79470801d6ab6"
+    },
+    "backend/engine/config.py": {
+      "git_blob_sha": "14cee6b46513a729d3fd07a3bc1c1b1ceac39fbf",
+      "sha256": "bc0c1903a324c4b5bc6525d8d886bd30995c9269932828466fc5d5eee010ffcd"
+    },
+    "backend/engine/agents/agent_05_data_quality.py": {
+      "git_blob_sha": "4037a2b73b80971628052636af79e414e746e93d",
+      "sha256": "bf6cef718db4b8c4f636c308933a9f6f16a4afe20203657af28d3076fffa5011"
+    },
+    "backend/engine/agents/agent_17_risk.py": {
+      "git_blob_sha": "3da915261792a949f2080e8657068ea6155e07d7",
+      "sha256": "5e04f952e826b0daac4a75eede43c4f896ff891ee9a203c96273cc915212b5ba"
+    },
+    "backend/engine/agents/agent_18_portfolio.py": {
+      "git_blob_sha": "eccf7ba8548f76ccd73e039093ed01e3112b981c",
+      "sha256": "092d74dc6651d2967c9dd8c2cf47ca442ab806a3b75e3457e6a60238d062d94d"
+    },
+    "backend/engine/agents/agent_19_execution.py": {
+      "git_blob_sha": "e32a11970a867af7a9c1d3d2d33f9bb6cadc85f8",
+      "sha256": "523567f9589a1bdaaba486dfc220ab5cfec1d904b7e680ecd58944faec5a4452"
+    },
+    "backend/tests/test_v152_rc03.py": {
+      "git_blob_sha": "7520152d65aa3986f27cf449b18c21d6d64afb91",
+      "sha256": "a54c0a6043652cb9204c74a4f700b4d724cd8a03b8d5a11b5526663b533633b9"
+    },
+    "backend/tests/test_v152_rc031.py": {
+      "git_blob_sha": "9c738400ddf73f8e682e16a0b23510a0f87456e4",
+      "sha256": "ee721d5ded431d949f49c185ad9c2026172684cf2ddc5d896ec0ec9717d691ac"
+    },
+    "backend/tests/rc03_compat.py": {
+      "git_blob_sha": "888592f0b49297dc6631c8acd7d1ce552917e4bc",
+      "sha256": "57dea80e928255ba3882efc08a9f924a5aa21cd00a2107925e376f7b0a0d2dce"
+    },
+    "scripts/mutation_rc03.py": {
+      "git_blob_sha": "c2065cd0b02ac7ce6154d824a0767c67bd4c47ed",
+      "sha256": "7b4774cc80700e823d04dc514a353343589c98d0be30b5608578183255bfc3bc"
+    },
+    "scripts/negative_smoke_rc03.py": {
+      "git_blob_sha": "330cd8e60b77ce35e0aec01fa60972efca1abcb9",
+      "sha256": "3e90472b50c9381bdccd326ef9249be995c7d6c352659cf56809a04e1e595166"
+    },
+    "backend/tests/test_v152_rc_batch.py": {
+      "git_blob_sha": "6c847bb29075570b5fc5fc3f32194bebcc5ce0f0",
+      "sha256": "efcf51b042bc96e8cefc7521fe9c49bdc277cb3d36bbce98d79a0d1ea3afa248"
+    },
+    "backend/tests/test_adversarial_v15.py": {
+      "git_blob_sha": "6cbaae80d99afe76ca03dd46cb1b0a318b30d155",
+      "sha256": "b8023c79008ea64d5f833bed279370e3c7d2589a55c6916796df7106ed81121f"
+    },
+    "backend/tests/test_v152_closure.py": {
+      "git_blob_sha": "d81625f9bcaea61f316a3e3c5d20c3080229426f",
+      "sha256": "b2110a9d93d3fbbd9ff0be1e0b6c1d04ff386209e1344a307cb944999c2cd782"
+    },
+    "backend/tests/test_engine_suite.py": {
+      "git_blob_sha": "6f2d8d921a43be8765015101e5fcae9d1027a492",
+      "sha256": "6eba26709b2248fe6536080b4ddbd68fadd54eaf619dc535068d1116432de94f"
+    },
+    "backend/tests/test_review_compliance.py": {
+      "git_blob_sha": "1c607e2bc9ea836defa1d531d121ba0d1fd359c3",
+      "sha256": "29d15141d1c24706bc89c0d15bd0659b5cfdda0a35dc8f92e61ad426ac1c6ad2"
+    },
+    "backend/tests/test_v151_spec.py": {
+      "git_blob_sha": "77cf710e33e78f5327991901e5b3529ebe92f452",
+      "sha256": "a410e9dc1b06bdea52101944d38ad6dbbbfcc7eeba78abc93c93ab43bbe3ec04"
+    }
+  },
+  "evidence": {
+    "MUT-RC031-20261225-034658.json": {
+      "sha256": "637584f1e0971de7ea69210a5708c35cd5e4e6c44e7e29047aac5afdead7865d",
+      "size_bytes": 9357,
+      "kind": "mutation"
+    },
+    "MUT-RC031-20261225-034658.md": {
+      "sha256": "b1249ee7de6a6a43394f00e1d9d16d38cd226aed891500c92daacd84755b5ec3",
+      "size_bytes": 1592,
+      "kind": "mutation"
+    },
+    "NR-RC03-20261225-034249.json": {
+      "sha256": "e53a2a380afde917f5af87affb8f83e9ab6371a6e33633d84f8b7d33206ff836",
+      "size_bytes": 1208,
+      "kind": "negative_smoke"
+    },
+    "NR-RC03-20261225-034249.md": {
+      "sha256": "e3c46c2c38f268a5313dc1ca097d7bbeef882e9e5f3ba938cbde66fbfad1f12a",
+      "size_bytes": 859,
+      "kind": "negative_smoke"
+    },
+    "pytest-rc031-20261225-040034.log": {
+      "sha256": "7de98f40517826e57927951250853af916c1be0f0fe0963462ded95e41912fab",
+      "size_bytes": 592,
+      "kind": "raw_pytest_log"
+    }
+  }
+}
