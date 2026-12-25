@@ -1,0 +1,37 @@
+{
+  "run_id": "NR-RC03-20261225-034249",
+  "generated_at": "2026-12-25T03:42:49.301406+00:00",
+  "spec": "TIL-v1.5.2-RC031-EE-02 section 14",
+  "semantics_version": "v1.5.2-rc031-finality-tristate-quarantine-stop-gate-multiplier-path-a",
+  "injection": {
+    "symbol": "BTC/USD",
+    "ts": "2026-12-25T03:43:00+00:00",
+    "stale_vs": "dq clock (anchor +30min)",
+    "fresh_vs": "watermark",
+    "ohlc": "valid",
+    "finality": "explicit is_final=true"
+  },
+  "before_tree_sha": "d528bec03abd5573",
+  "after_tree_sha": "2ab1e66d7e4d4df3",
+  "checks": {
+    "no_fill_from_stale": true,
+    "no_new_fill_id": true,
+    "no_cash_change": true,
+    "no_position_change": true,
+    "no_stop_trigger": true,
+    "no_ledger_growth": true,
+    "watermark_not_advanced": true,
+    "event_not_committed": true,
+    "refusal_auditable": true,
+    "quarantine_ledger_recorded": true,
+    "stale_refusal_counted": true,
+    "risk_reducing_order_not_silently_dropped": true,
+    "mark_held": true,
+    "no_valuation_change": true,
+    "restart_state_restored": true,
+    "restart_quarantine_evidence_persists": true,
+    "restart_financial_state_identical": true,
+    "restart_no_reprocessing": true
+  },
+  "pass": true
+}
