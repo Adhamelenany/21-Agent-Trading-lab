@@ -144,6 +144,7 @@ class ExecutionAgent(BaseAgent):
         self.stale_refusals_total = 0      # refusals caused by staleness
         self.deferred_expired_total = 0    # expired deferred orders
         self.stop_unavailable = False      # last cycle's stop-monitor state
+        self.stop_unavailable_since = None  # when the outage began (RC031)
         self.last_refusal = None           # last refusal record (audit)
 
     # ------------------------------------------------------------ helpers
@@ -165,20 +166,24 @@ class ExecutionAgent(BaseAgent):
         return rec
 
     def _execution_gate(self, ctx):
-        """RC03-P0-01 (spec 3.4/3.6): THE EXECUTION ELIGIBILITY GATE.
+        """RC03-P0-01 (spec 3.4/3.6) + RC031-P0-03: THE EXECUTION MODE AND
+        CONTRACT GATE.
 
-        Returns (contract, None) when the current candle may drive
-        price-dependent executions, or (None, refusal_record) when it
-        may not. Enforced INSIDE the ExecutionAgent (spec 3.6 position
-        2) so no caller, direct invocation or unexpected backtest path
-        can bypass it. The checks:
+        Returns (contract, None) when the context carries a valid
+        execution mode and a DQ eligibility contract, or (None,
+        refusal_record) otherwise. The checks:
         1. execution_mode present and inside the declared enum
-           (RC03-P1-06: missing mode is NEVER a default replay);
+           (RC03-P1-06/RC031-P1-02: missing mode is NEVER a default
+           replay);
         2. the DQ eligibility contract present (a missing contract in a
-           mode that requires it is a LOUD refusal - spec 3.6);
-        3. price_execution_eligible is True (event new, price integrity
-           valid, finality proven, freshness passed, DQ not blocked, no
-           unresolved attempt conflict - spec 3.4 rules 1-9)."""
+           mode that requires it is a LOUD refusal - spec 3.6).
+
+        v1.5.2-RC-03.1 (spec RC031-P0-03): the two ELIGIBILITY FACTS are
+        read INDEPENDENTLY by fill_phase from the contract -
+        price_execution_eligible gates the pending-order fill path and
+        stop_evaluation_eligible gates the OHLC stop evaluation - so a
+        verdict change in one fact changes ONLY its own behaviour
+        (5.5)."""
         mode = ctx.get("execution_mode")
         if mode is None:
             return None, self._record_refusal(
@@ -197,17 +202,19 @@ class ExecutionAgent(BaseAgent):
                 "no DQ eligibility contract in the context - refusing "
                 "execution (RC03-P0-01: a missing contract is never a "
                 "silent pass)")
-        if contract.get("price_execution_eligible") is not True:
-            reasons = list(contract.get("execution_reason_codes")
-                           or contract.get("reason_codes") or ["ineligible"])
-            stale = any(("stale" in r) or ("freshness" in r)
-                        for r in reasons)
-            return None, self._record_refusal(
-                ctx, "price_execution_ineligible",
-                "the DQ eligibility contract refuses price-dependent "
-                "execution on this candle (RC03-P0-01)",
-                reason_codes=reasons, stale=stale)
         return contract, None
+
+    def _price_refusal_record(self, ctx, contract):
+        """RC031-P0-03: the refusal record for a
+        price_execution_eligible != True contract (the fill-side fact)."""
+        reasons = list(contract.get("execution_reason_codes")
+                       or contract.get("reason_codes") or ["ineligible"])
+        stale = any(("stale" in r) or ("freshness" in r) for r in reasons)
+        return self._record_refusal(
+            ctx, "price_execution_ineligible",
+            "the DQ eligibility contract refuses price-dependent "
+            "execution on this candle (RC03-P0-01)",
+            reason_codes=reasons, stale=stale)
 
     def _session_closed_now(self, ctx, mode=None):
         """v1.5.2-RC-02 (spec P1-02) + RC03-P1-06 (spec 8.2): the session
@@ -389,7 +396,7 @@ class ExecutionAgent(BaseAgent):
         bar_ts = ctx.get("bar_ts")
         bars = ctx.get("bars")
 
-        # ---- RC03-P0-01: THE EXECUTION GATE (defense in depth) --------
+        # ---- RC03-P0-01: THE EXECUTION MODE + CONTRACT GATE -------------
         contract, refusal = self._execution_gate(ctx)
         if refusal is not None:
             # spec 3.7: no pending consumption, no financial change, no
@@ -402,14 +409,55 @@ class ExecutionAgent(BaseAgent):
             if "filled" not in result:
                 result["filled"] = False
             return result
-        self.stop_unavailable = False
+        # v1.5.2-RC-03.1 (spec RC031-P0-03 5.3): the TWO ELIGIBILITY FACTS
+        # are read INDEPENDENTLY from the contract:
+        # - price_execution_eligible gates the PENDING-ORDER FILL path;
+        # - stop_evaluation_eligible gates the OHLC STOP EVALUATION.
+        # A False in one fact NEVER silently disables or re-enables the
+        # other (5.5 acceptance: changing one fact alone must change its
+        # own behaviour observably).
+        price_exec_ok = contract.get("price_execution_eligible") is True
+        stop_eval_ok = contract.get("stop_evaluation_eligible") is True
+        price_refusal = None if price_exec_ok \
+            else self._price_refusal_record(ctx, contract)
+        if not price_exec_ok:
+            # spec 3.7: the pending order is not consumed before a
+            # DOCUMENTED decision (keep/revoke/expire is RECORDED).
+            self._manage_pending_on_refusal(ctx, sym, pf, price_refusal,
+                                            result)
+        if not stop_eval_ok:
+            # RC031-P0-03 5.3 step 5: stop evaluation is not permitted on
+            # this candle - the OHLC range is NOT read for a trigger, the
+            # stop_price is NEVER deleted, and the unavailability is
+            # RECORDED with its reason and duration (the protection state
+            # is shown honestly, never claimed as monitored).
+            import time as _time
+            if self.stop_unavailable:
+                self.stop_unavailable_since = getattr(
+                    self, "stop_unavailable_since", None) or _time.time()
+            else:
+                self.stop_unavailable_since = _time.time()
+            self.stop_unavailable = True
+            result["stop_monitoring_unavailable"] = True
+            result["stop_monitoring_reason"] = "stop_evaluation_ineligible"
+            result["stop_monitoring_reason_codes"] = list(
+                contract.get("stop_evaluation_reason_codes") or [])
+            result["stop_monitoring_unavailable_since"] = (
+                self.stop_unavailable_since)
+        else:
+            self.stop_unavailable = False
+            self.stop_unavailable_since = None
         mode = ctx.get("execution_mode")
 
         # 1a) fill the order queued on a previous bar, at THIS bar's open.
         #     RC03-P0-02: the order is popped only AFTER the session and
         #     eligibility re-validation - a refusal below RESTORES it or
         #     revokes it explicitly, it never silently vanishes.
-        order = self.pending.pop(sym, None)
+        #     RC031-P0-03 5.3 step 2: the pending order is drawn from the
+        #     queue ONLY when price_execution_eligible is True - a refused
+        #     candle's fate was already decided and recorded above
+        #     (kept/revoke/expired); the queue is not consumed here.
+        order = self.pending.pop(sym, None) if price_exec_ok else None
         if order and order.get("execution_deferred"):
             # v1.5.2-RC-02 (spec P1-02 7.2) + RC03-P1-05 (spec 7): a
             # deferred order is re-evaluated at the first tradable
@@ -584,11 +632,13 @@ class ExecutionAgent(BaseAgent):
                         ctx=ctx))
 
         # 1b) conservative intrabar stop evaluation on the current bar.
-        #     RC03-P0-01 (spec 3.5c): the gate ALREADY proved
-        #     stop_evaluation_eligible for this candle - a stale,
+        #     RC031-P0-03 5.3 step 4: the INDEPENDENT stop gate - OHLC is
+        #     read for a trigger ONLY when stop_evaluation_eligible is
+        #     True, regardless of the fill-side verdict. A stale,
         #     provisional or invalid bar can never trigger a stop here.
         pos = pf.positions.get(sym)
-        if pos and pos.get("qty") and pos.get("stop_price") is not None:
+        if pos and pos.get("qty") and pos.get("stop_price") is not None \
+                and stop_eval_ok:
             if bars is None or len(bars) == 0:
                 # spec 3.5c: protection state shown HONESTLY - an
                 # evaluation that cannot run is never silently skipped.
@@ -611,7 +661,30 @@ class ExecutionAgent(BaseAgent):
                         hit = ("gap_through", o)
                     elif h >= stop:
                         hit = ("stop", stop)
-                if hit:
+                if hit and not price_exec_ok:
+                    # RC031-P0-03 5.3 step 6: a trigger detected on a
+                    # candle whose EXECUTION price is not eligible - the
+                    # fill never runs on an untrusted price, the stop
+                    # state is KEPT (never deleted, never claimed as
+                    # closed), and the condition is a LOUD, auditable
+                    # record with an explicit alert. No fill_id is
+                    # created and fill_seq is not consumed.
+                    import time as _time
+                    trig, px = hit
+                    result["stop_triggered_execution_unavailable"] = True
+                    result["stop_trigger"] = trig
+                    result["stop_trigger_price"] = round(px, 6)
+                    result["stop_triggered_reason_codes"] = list(
+                        contract.get("execution_reason_codes") or [])
+                    result["stop_triggered_at"] = _time.time()
+                    result["alert"] = ("stop_triggered_execution_unavailable:"
+                                       " the protection stop WAS touched on "
+                                       "an ineligible candle - the position "
+                                       "stays OPEN and unmonitored until a "
+                                       "tradable candle (RC031-P0-03 5.3.6)")
+                    result["stop_price_retained"] = round(stop, 6)
+                    result["filled"] = False
+                elif hit:
                     trig, px = hit
                     side = "sell" if pos["qty"] > 0 else "buy"
                     out = self._execute_fill(pf, sym, side, abs(pos["qty"]), px,
