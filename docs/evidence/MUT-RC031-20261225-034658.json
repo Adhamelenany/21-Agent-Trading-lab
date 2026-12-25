@@ -1,0 +1,157 @@
+{
+  "run_id": "MUT-RC031-20261225-034658",
+  "generated_at": "2026-12-25T03:47:34.968241+00:00",
+  "spec": "TIL-v1.5.2-RC031-EE-02 section 13",
+  "tested_source": {
+    "baseline_commit": "3e63183a4d4d1eed6d591bc42febab36833fd029",
+    "note": "blob SHAs of the exact tested files are in docs/evidence/rc031-source-identity.json; the restore hashes above prove the tree was byte-identical after every mutation"
+  },
+  "total": 10,
+  "caught": 10,
+  "tree_clean": true,
+  "pass": true,
+  "mutations": [
+    {
+      "id": "M01",
+      "file": "backend/engine/engine.py",
+      "change": "convert MISSING finality into final for every mode (spec RC031-P0-01)",
+      "planted": true,
+      "caught": true,
+      "tree_restored": true,
+      "sha256_before": "a68bbd9e45ddb9cbee331421b1f818b8c504c102d302cf711975d0e3b681d170",
+      "sha256_after": "a68bbd9e45ddb9cbee331421b1f818b8c504c102d302cf711975d0e3b681d170",
+      "tests": [
+        "backend/tests/test_v152_rc03.py::test_RC03_T05_missing_finality_is_unknown_and_refused"
+      ],
+      "notes": "block after 'if' statement on line 1201 =========================== short test summary info ============================ ERROR backend/tests/test_v152_rc03.py !!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!! 1 error in 1.33s ERROR: found no collectors for /home/z/my-p"
+    },
+    {
+      "id": "M02",
+      "file": "backend/engine/engine.py",
+      "change": "pass the event to Mark/Commit after the DQ refusal (no quarantine)",
+      "planted": true,
+      "caught": true,
+      "tree_restored": true,
+      "sha256_before": "a68bbd9e45ddb9cbee331421b1f818b8c504c102d302cf711975d0e3b681d170",
+      "sha256_after": "a68bbd9e45ddb9cbee331421b1f818b8c504c102d302cf711975d0e3b681d170",
+      "tests": [
+        "backend/tests/test_v152_rc031.py::test_RC031_T09_stale_event_is_never_committed"
+      ],
+      "notes": ":v2|EUR/USD|1m|2026-12-25T03:47:00+00:00': '2026-12-25T03:47:04.854334+00:00'}  backend/tests/test_v152_rc031.py:245: AssertionError =========================== short test summary info ============================ FAILED backend/tests/test_v152_rc031.py::test_RC031_T09_stale_event_is_never_committed"
+    },
+    {
+      "id": "M03",
+      "file": "backend/engine/engine.py",
+      "change": "allow the guard AND the watermark to advance at quarantine",
+      "planted": true,
+      "caught": true,
+      "tree_restored": true,
+      "sha256_before": "a68bbd9e45ddb9cbee331421b1f818b8c504c102d302cf711975d0e3b681d170",
+      "sha256_after": "a68bbd9e45ddb9cbee331421b1f818b8c504c102d302cf711975d0e3b681d170",
+      "tests": [
+        "backend/tests/test_v152_rc031.py::test_RC031_T10_guard_restored_exactly_after_quarantine",
+        "backend/tests/test_v152_rc031.py::test_RC031_T11_watermark_restored_exactly_after_quarantine"
+      ],
+      "notes": "/USD': '2026-12-25T03:47:00+00:00'} E         Use -v to get more diff  backend/tests/test_v152_rc031.py:256: AssertionError =========================== short test summary info ============================ FAILED backend/tests/test_v152_rc031.py::test_RC031_T10_guard_restored_exactly_after_quarantine"
+    },
+    {
+      "id": "M04",
+      "file": "backend/engine/engine.py",
+      "change": "add the REFUSED event to the processed_events commit ledger",
+      "planted": true,
+      "caught": true,
+      "tree_restored": true,
+      "sha256_before": "a68bbd9e45ddb9cbee331421b1f818b8c504c102d302cf711975d0e3b681d170",
+      "sha256_after": "a68bbd9e45ddb9cbee331421b1f818b8c504c102d302cf711975d0e3b681d170",
+      "tests": [
+        "backend/tests/test_v152_rc031.py::test_RC031_T13_refused_event_is_absent_from_processed_events"
+      ],
+      "notes": "engine.engine.Engine object at 0x7fb57077ce00>.processed_events  backend/tests/test_v152_rc031.py:296: AssertionError =========================== short test summary info ============================ FAILED backend/tests/test_v152_rc031.py::test_RC031_T13_refused_event_is_absent_from_processed_events"
+    },
+    {
+      "id": "M05",
+      "file": "backend/engine/agents/agent_19_execution.py",
+      "change": "remove the independent stop_evaluation_eligible check",
+      "planted": true,
+      "caught": true,
+      "tree_restored": true,
+      "sha256_before": "523567f9589a1bdaaba486dfc220ab5cfec1d904b7e680ecd58944faec5a4452",
+      "sha256_after": "523567f9589a1bdaaba486dfc220ab5cfec1d904b7e680ecd58944faec5a4452",
+      "tests": [
+        "backend/tests/test_v152_rc031.py::test_RC031_T23_fill_allowed_stop_evaluation_refused"
+      ],
+      "notes": ", ...}, 'stop_monitoring_reason': 'stop_evaluation_ineligible', ...}.get  backend/tests/test_v152_rc031.py:580: AssertionError =========================== short test summary info ============================ FAILED backend/tests/test_v152_rc031.py::test_RC031_T23_fill_allowed_stop_evaluation_refused"
+    },
+    {
+      "id": "M06",
+      "file": "backend/engine/agents/agent_19_execution.py",
+      "change": "bypass the price_execution_eligible gate at fill (draw the pending order anyway)",
+      "planted": true,
+      "caught": true,
+      "tree_restored": true,
+      "sha256_before": "523567f9589a1bdaaba486dfc220ab5cfec1d904b7e680ecd58944faec5a4452",
+      "sha256_after": "523567f9589a1bdaaba486dfc220ab5cfec1d904b7e680ecd58944faec5a4452",
+      "tests": [
+        "backend/tests/test_v152_rc031.py::test_RC031_T19_price_gate_refuses_pending_entry_fill",
+        "backend/tests/test_v152_rc031.py::test_RC031_T20_price_gate_holds_risk_reducing_order"
+      ],
+      "notes": "    assert out[\"filled\"] is False E       assert True is False  backend/tests/test_v152_rc031.py:500: AssertionError =========================== short test summary info ============================ FAILED backend/tests/test_v152_rc031.py::test_RC031_T20_price_gate_holds_risk_reducing_order !!!!!!!!!"
+    },
+    {
+      "id": "M07",
+      "file": "backend/engine/agents/agent_19_execution.py",
+      "change": "execute the stop fill even when the execution price is ineligible",
+      "planted": true,
+      "caught": true,
+      "tree_restored": true,
+      "sha256_before": "523567f9589a1bdaaba486dfc220ab5cfec1d904b7e680ecd58944faec5a4452",
+      "sha256_after": "523567f9589a1bdaaba486dfc220ab5cfec1d904b7e680ecd58944faec5a4452",
+      "tests": [
+        "backend/tests/test_v152_rc031.py::test_RC031_T25_triggered_stop_with_ineligible_price_never_fills"
+      ],
+      "notes": "0, 'event_id': None, 'fill_bar': 'next_open', ...}, ...}.get  backend/tests/test_v152_rc031.py:643: AssertionError =========================== short test summary info ============================ FAILED backend/tests/test_v152_rc031.py::test_RC031_T25_triggered_stop_with_ineligible_price_never_fills"
+    },
+    {
+      "id": "M08",
+      "file": "backend/engine/agents/agent_17_risk.py",
+      "change": "default the execution mode to replay when missing (risk manager)",
+      "planted": true,
+      "caught": true,
+      "tree_restored": true,
+      "sha256_before": "5e04f952e826b0daac4a75eede43c4f896ff891ee9a203c96273cc915212b5ba",
+      "sha256_after": "5e04f952e826b0daac4a75eede43c4f896ff891ee9a203c96273cc915212b5ba",
+      "tests": [
+        "backend/tests/test_v152_rc031.py::test_RC031_T29_missing_mode_in_risk_is_a_refusal"
+      ],
+      "notes": "ent': 'risk_manager', 'allow_close': True, 'allow_increase': True, ...}.get  backend/tests/test_v152_rc031.py:756: AssertionError =========================== short test summary info ============================ FAILED backend/tests/test_v152_rc031.py::test_RC031_T29_missing_mode_in_risk_is_a_refusal"
+    },
+    {
+      "id": "M09",
+      "file": "backend/engine/agents/agent_18_portfolio.py",
+      "change": "fall back SILENTLY to multiplier 1.0 on an invalid definition (spec RC031-P0-04/T41)",
+      "planted": true,
+      "caught": true,
+      "tree_restored": true,
+      "sha256_before": "d5f6f8773b5647f7219e0e4bb78cb0c78e5749eeeb962c1962e7c0540c979d10",
+      "sha256_after": "d5f6f8773b5647f7219e0e4bb78cb0c78e5749eeeb962c1962e7c0540c979d10",
+      "tests": [
+        "backend/tests/test_v152_rc031.py::test_RC031_T41_invalid_multiplier_never_falls_back_to_1"
+      ],
+      "notes": "^^^^^^^^^^^^^^^^^^^^^^^^ E       Failed: DID NOT RAISE <class 'ValueError'>  backend/tests/test_v152_rc031.py:1023: Failed =========================== short test summary info ============================ FAILED backend/tests/test_v152_rc031.py::test_RC031_T41_invalid_multiplier_never_falls_back_to_1"
+    },
+    {
+      "id": "M10",
+      "file": "backend/tests/test_v152_rc03.py",
+      "change": "reintroduce a vacuous `or True` assertion (quality lint, P1-01)",
+      "planted": true,
+      "caught": true,
+      "tree_restored": true,
+      "sha256_before": "a54c0a6043652cb9204c74a4f700b4d724cd8a03b8d5a11b5526663b533633b9",
+      "sha256_after": "a54c0a6043652cb9204c74a4f700b4d724cd8a03b8d5a11b5526663b533633b9",
+      "tests": [
+        "backend/tests/test_v152_rc03.py::test_RC03_no_vacuous_assertions"
+      ],
+      "notes": "test_v152_rc03.py:160: _assert_no_fin_change(before, after) or True  # MUTATION M10']  backend/tests/test_v152_rc03.py:460: AssertionError =========================== short test summary info ============================ FAILED backend/tests/test_v152_rc03.py::test_RC03_no_vacuous_assertions - Ass..."
+    }
+  ]
+}
