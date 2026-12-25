@@ -35,6 +35,10 @@ v1.5.1 hardening (item 6, spec P1-03): every ledger record carries the
 fill_id of the execution event that produced it - the split legs of one
 flip both carry the SAME fill id (one execution event, two ledger
 records), so cash movement vs ledger reconciles 1:1.
+
+v1.5.2-RC-03.1 (spec RC031-P0-04): PATH A accounting - _mult() is LOUD
+(never a silent 1.0 fallback) and unrealized PnL consumes the same
+qty * price * multiplier model as the valuation.
 """
 from ..base_agent import BaseAgent
 
@@ -289,16 +293,18 @@ class PortfolioAgent(BaseAgent):
         pos["mae"] = min(float(pos.get("mae", 0.0)), adv)
 
     def _mult(self, sym):
-        """v1.5.2-RC-03 (spec P1-07 9.3): the CONTRACT MULTIPLIER is
-        consumed by the valuation, not merely stored - the marked value
-        of a position is qty * price * multiplier. (Full futures-style
-        cash/margin accounting stays documented future work - spec 20
-        next-phase 1; every shipped instrument declares 1.0.)"""
+        """v1.5.2-RC-03.1 (spec RC031-P0-04 6.2/6.4): the contract multiplier
+        under the DECLARED PATH A accounting decision - every shipped
+        instrument is cash-spot with multiplier 1.0, and the config REFUSES
+        any declared non-1 multiplier at load. This accessor is LOUD: an
+        invalid/unreadable multiplier raises, it never falls back to 1.0
+        silently (T41 - a hidden fallback would mask an invalid instrument
+        definition). A symbol WITHOUT an instrument definition keeps the
+        documented spot default 1.0 (config.contract_multiplier_for)."""
         f = getattr(self.config, "contract_multiplier_for", None)
-        try:
-            return float(f(sym)) if f else 1.0
-        except (TypeError, ValueError):
+        if not f:
             return 1.0
+        return float(f(sym))   # raises loudly on an invalid definition
 
     def equity_value(self):
         total = self.cash
@@ -344,7 +350,13 @@ class PortfolioAgent(BaseAgent):
                                       "gross": round(gross, 2)})
             if len(self.equity_curve) > 3000:
                 self.equity_curve = self.equity_curve[-2000:]
+        # v1.5.2-RC-03.1 (spec RC031-P0-04 6.3): unrealized PnL uses the
+        # SAME accounting model as the valuation (qty * price * multiplier,
+        # minus the entry cost basis) - under PATH A every multiplier is
+        # 1.0, and the formula is kept consistent so the two can never
+        # diverge when the model changes (T39).
         unreal = sum(p["qty"] * (self.last_price.get(s, p["avg"]) - p["avg"])
+                     * self._mult(s)
                      for s, p in self.positions.items())
         return {"agent": "portfolio", "cash": round(self.cash, 2),
                 "equity": round(eq, 2), "unrealized_pnl": round(unreal, 2),

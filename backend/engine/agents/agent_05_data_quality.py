@@ -46,6 +46,16 @@ v1.5.1 (spec P0-09/P1-02/P1-06):
   last bar is consistent with the normal session close is reported as
   market_closed, never stale (T54); only an open session can render a
   staleness verdict.
+
+v1.5.2-RC-03.1 (spec RC031-P0-01/P0-03/P1-02):
+- the contract seeds are fail-closed: only the DECLARED replay mode
+  (execution_mode="replay") may seed event/feed facts, and even there
+  the finality comes from the PRODUCER's declaration (bar_final=True),
+  never from a missing field; the legacy bare ctx["replay"] flag no
+  longer upgrades anything to final.
+- stop_evaluation_eligible is an INDEPENDENT verdict with its own
+  reason list (stop_evaluation_reason_codes) - no longer a copy of
+  price_execution_eligible (spec RC031-P0-03 5.2).
 """
 from datetime import datetime, timezone
 
@@ -118,18 +128,29 @@ class DataQualityAgent(BaseAgent):
                           or issues.get("non_monotonic") or issues.get("stale_bar"))
         if price_integrity == "unknown" and severe_bad:
             price_integrity = "invalid"
-        # Replay/backtest contexts (declared execution_mode="replay", or the
-        # legacy ctx["replay"] flag) have no engine-side classification
-        # phases: the historical candle IS the event, final by the declared
-        # replay contract (spec 5.4.8 exemption). The live/engine path MUST
-        # seed the identity facts - a missing seed there is "unknown"
+        # Replay/backtest contexts: only a DECLARED replay (the closed-enum
+        # execution_mode="replay" carried by the context) has no engine-side
+        # classification phases. v1.5.2-RC-03.1 (spec RC031-P0-01 rule 4/5 +
+        # P1-02): the legacy bare ctx["replay"] flag NEVER upgrades the
+        # contract - a context without a declared mode stays "unknown"
         # (fail-closed, mark_eligible=False), never an implicit permission.
-        is_replay = bool(ctx.get("replay")
-                         or ctx.get("execution_mode") == "replay")
+        # Even in a declared replay, feed_finality is NOT defaulted: the
+        # replay exception exists because the PRODUCER declares the frames
+        # final-only (ctx["bar_final"] is True, set by the backtest agent)
+        # - a declared replay whose producer does not declare finality
+        # stays unknown (T03/T06/T08).
+        is_replay = ctx.get("execution_mode") == "replay"
         if event_status is None:
             event_status = "new" if is_replay else "unknown"
         if feed_finality is None:
-            feed_finality = "final" if is_replay else "unknown"
+            if is_replay and ctx.get("bar_final") is True:
+                # DECLARED replay contract: the producer declares the
+                # historical frames final-only - an explicit, tested
+                # contract (spec RC031-P0-01 3.2 rule 5), never a guess
+                # from a missing is_final field.
+                feed_finality = "final"
+            else:
+                feed_finality = "unknown"
         if price_integrity is None:
             if is_replay:
                 price_integrity = "invalid" if severe_bad else "valid"
@@ -193,7 +214,28 @@ class DataQualityAgent(BaseAgent):
         if conflict:
             exec_reasons.append("attempt_conflict_unresolved")
         price_execution_eligible = not exec_reasons
-        stop_evaluation_eligible = price_execution_eligible
+        # v1.5.2-RC-03.1 (spec RC031-P0-03 5.2): stop_evaluation_eligible is
+        # an INDEPENDENT verdict, no longer copied from
+        # price_execution_eligible. Reading OHLC to decide whether a stop
+        # level was touched requires the candle to be a NEW, valid, FINAL
+        # event with a non-empty, non-blocked frame - but it does NOT
+        # require the fill-side freshness gate or the attempt-conflict
+        # gate: whether the market touched a protection level is a fact
+        # about the candle's range, and the two permissions answer two
+        # DIFFERENT questions (5.4: the tests must exercise verdicts that
+        # differ - a same-value contract proves nothing).
+        stop_reasons = []
+        if event_status != "new":
+            stop_reasons.append(f"event_{event_status}")
+        if price_integrity != "valid":
+            stop_reasons.append("price_integrity_invalid")
+        if feed_finality != "final":
+            stop_reasons.append(f"feed_finality_{feed_finality}")
+        if rows_out == 0:
+            stop_reasons.append("empty_frame")
+        if st.severity == "blocked":
+            stop_reasons.append("dq_blocked")
+        stop_evaluation_eligible = not stop_reasons
         contract = {"event_status": event_status,
                     "feed_finality": feed_finality,
                     "price_integrity": price_integrity,
@@ -210,6 +252,11 @@ class DataQualityAgent(BaseAgent):
                     # SEPARATE list - a mark/entry refusal reason must not
                     # be confused with an execution refusal reason.
                     "execution_reason_codes": sorted(set(exec_reasons)),
+                    # RC031-P0-03 5.2: the stop-evaluation refusal reasons
+                    # are a THIRD list - the independent verdict is
+                    # auditable on its own terms (a stop refusal must not
+                    # be confused with a fill refusal).
+                    "stop_evaluation_reason_codes": sorted(set(stop_reasons)),
                     # RC03-P0-01 3.4: the contract audit metadata
                     "checked_at": _dt.now(_tz.utc).isoformat(),
                     "bar_ts": ctx.get("bar_ts"),
@@ -326,7 +373,8 @@ class DataQualityAgent(BaseAgent):
             # entry permission. not_applicable in live mode comes ONLY
             # from a successful assessment of a class the contract exempts
             # (crypto) - it never exempts freshness/provider checks.
-            if not ctx.get("replay"):
+            if not (ctx.get("replay")
+                    or ctx.get("execution_mode") == "replay"):
                 st.calendar_trust = "unknown"
                 st.session_state = "unknown_class"
                 st.calendar_coverage = None
@@ -404,7 +452,9 @@ class DataQualityAgent(BaseAgent):
                         st.reason_codes.append("calendar_assessment_error")
                     st._audit("calendar_assessment_error",
                               error=f"{type(exc).__name__}: {exc}"[:120])
-        elif not ctx.get("replay") and rows_in > 0 and \
+        elif not (ctx.get("replay")
+                  or ctx.get("execution_mode") == "replay") \
+                and rows_in > 0 and \
                 all(c in df.columns for c in CORE):
             # FIC-03 5.4.2: a LIVE frame whose index is NOT a
             # DatetimeIndex cannot prove freshness - trust is unknown
