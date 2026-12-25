@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RC-03 Negative Smoke (spec TIL-v1.5.2-RC03-EE-01 section 14).
+"""RC-03 Negative Smoke (spec TIL-v1.5.2-RC031-EE-02 section 14).
 
 Drives the REAL engine cycle with a planted position + pending orders +
 a known stop, snapshots the FULL financial/executive state, injects a
@@ -10,7 +10,9 @@ re-runs the cycle and proves ZERO financial/executive movement.
 PASS criteria (14.3): no fill from the stale candle, no stop trigger, no
 financial/ledger change, no fill_seq increase, no new fill_id/ledger
 record, watermark NOT advanced for the refused event, refusal auditable,
-and a risk-reducing pending order is never silently dropped.
+and a risk-reducing pending order is never silently dropped. The RESTART
+phase (RC-03.1) additionally proves the quarantine evidence survives a
+restart and the restored engine still refuses the same candidate.
 
 Outputs: JSON + Markdown artifacts (default under docs/evidence/).
 """
@@ -69,6 +71,11 @@ def _snapshot(e):
         "refusals_total": ex.refusals_total,
         "stale_refusals_total": ex.stale_refusals_total,
         "deferred_expired_total": ex.deferred_expired_total,
+        # RC031-P0-02: the quarantine ledger + counters participate in the
+        # full-state comparison (equity alone is never a proof)
+        "rejected_candidates": copy.deepcopy(e.rejected_candidates),
+        "quarantined_total": e.quarantined_total,
+        "event_counters": dict(e.event_counters),
     }
 
 
@@ -154,8 +161,14 @@ def main():
         e.agents["execution"].last_refusal is not None
         and e.agents["execution"].last_refusal.get("code")
         == "price_execution_ineligible"
-        and e.health_status()["checks"]["last_rejections"].get(SYMBOL, {})
-        .get("status") == "quarantined_stale")
+        and (e.health_status()["checks"].get("last_rejections")
+             .get(SYMBOL, {}).get("status", "").startswith("quarantined_")))
+    # RC031-P0-02: the quarantine LEDGER holds the refused candidate with
+    # its identity and reasons (schema v7 - restoreable evidence)
+    checks["quarantine_ledger_recorded"] = (
+        make_event_id(SYMBOL, injected_ts, "1m") in e.rejected_candidates
+        and bool((e.rejected_candidates.get(make_event_id(
+            SYMBOL, injected_ts, "1m")) or {}).get("reason_codes")))
     checks["stale_refusal_counted"] = (
         after["stale_refusals_total"] > before["stale_refusals_total"])
     checks["risk_reducing_order_not_silently_dropped"] = (
@@ -175,12 +188,57 @@ def main():
                     len(before["equity_curve"]):]))
     checks["no_valuation_change"] = fin_unchanged
 
+    # ---- RC031 section 14: the RESTART phase - the evidence survives a
+    # restart/restore, and the restored engine still refuses the same
+    # stale candidate (no wrongful reprocessing after a restart).
+    import tempfile as _tempfile
+    with _tempfile.TemporaryDirectory() as _tmp:
+        e.config.persist_path = os.path.join(_tmp, "state.json")
+        saved = e.save_state("negative_smoke_restart")
+        e2 = build_engine(EngineConfig(
+            persist_path=e.config.persist_path))
+        checks["restart_state_restored"] = (saved and e2.state_restored_ok)
+        injected_eid = make_event_id(SYMBOL, injected_ts, "1m")
+        checks["restart_quarantine_evidence_persists"] = (
+            injected_eid in e2.rejected_candidates
+            and bool(e2.rejected_candidates[injected_eid]["reason_codes"]))
+        pf2, ex2 = e2.agents["portfolio"], e2.agents["execution"]
+        checks["restart_financial_state_identical"] = (
+            pf2.cash == pf.cash
+            and pf2.positions == pf.positions
+            and [dict(t) for t in pf2.trades] == [dict(t) for t in pf.trades]
+            and ex2.fill_seq == ex.fill_seq
+            and ex2.pending == ex.pending
+            and e2.last_bar_ts == e.last_bar_ts
+            and e2.bar_watermarks == e.bar_watermarks)
+        fills_before_restart = ex2.fill_seq
+        # re-deliver the SAME stale candle to the RESTORED engine
+        e2.config.dq_time_anchor = e.config.dq_time_anchor
+        feed2 = e2.agents["data_feed"]
+        real2 = feed2.run
+        stale_bars = _bars(injected_ts)
+
+        def frozen2(fctx, _df=stale_bars, _ts=injected_ts, _real=real2):
+            if fctx.get("symbol") != SYMBOL:
+                return _real(fctx)
+            fctx["bars"] = _df
+            return {"agent": "data_feed", "last_bar_ts": _ts,
+                    "status": "success",
+                    "bar_meta": {"symbol": SYMBOL, "timeframe": "1m",
+                                 "timestamp": _ts, "is_final": True}}
+        feed2.run = frozen2
+        e2.run_cycle()
+        checks["restart_no_reprocessing"] = (
+            ex2.fill_seq == fills_before_restart
+            and injected_eid not in e2.processed_events
+            and injected_eid in e2.rejected_candidates)
+
     passed = all(checks.values())
     result = {
         "run_id": run_id,
         "generated_at": datetime.datetime.now(
             datetime.timezone.utc).isoformat(),
-        "spec": "TIL-v1.5.2-RC03-EE-01 section 14",
+        "spec": "TIL-v1.5.2-RC031-EE-02 section 14",
         "semantics_version": __import__(
             "engine.config", fromlist=["SEMANTICS_VERSION"]).SEMANTICS_VERSION,
         "injection": {"symbol": SYMBOL, "ts": injected_ts,
@@ -197,8 +255,8 @@ def main():
         json.dump(result, f, indent=2, default=str)
     md_path = os.path.join(outdir, f"{run_id}.md")
     with open(md_path, "w") as f:
-        f.write(f"# RC-03 Negative Smoke - {run_id}\n\n")
-        f.write(f"- spec: TIL-v1.5.2-RC03-EE-01 section 14\n")
+        f.write(f"# RC-03.1 Negative Smoke - {run_id}\n\n")
+        f.write(f"- spec: TIL-v1.5.2-RC031-EE-02 section 14\n")
         f.write(f"- result: **{'PASS' if passed else 'FAIL'}**\n")
         f.write(f"- injected: {SYMBOL} @ {injected_ts} (stale vs DQ clock, "
                 "fresh vs watermark, valid OHLC, explicitly final)\n\n")
