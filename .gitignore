@@ -15,6 +15,10 @@ npm-debug.log*
 # Misc
 .DS_Store
 *.log
+# RC-03.1 P0-05 (spec 7.2 item 7): the RAW pytest evidence logs under
+# docs/evidence are committed ON PURPOSE - an explicit exception keeps
+# the raw full-length report in the repo (the documented decision).
+!docs/evidence/*.log
 .env
 
 # Engine runtime state (persisted portfolio, not source)
