@@ -35,6 +35,9 @@ import pytest
 
 sys.path.insert(0, os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "..", "backend")))
+# v1.5.2-RC-03.2: explicit-metadata fixtures for the fail-closed gates.
+sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
+from rc03_compat import eligible_contract  # noqa: E402
 
 from engine.config import EngineConfig  # noqa: E402
 from engine.pipeline import build_engine  # noqa: E402
@@ -50,7 +53,13 @@ def make_config(**kw):
 
 def freeze_feed(engine, sym, ts, bars=None, meta=None):
     """Freeze the data feed on a FIXED bar timestamp FOR ONE SYMBOL only
-    (the tests' way of re-presenting / injecting arbitrary events)."""
+    (the tests' way of re-presenting / injecting arbitrary events).
+
+    RC-03.2 (spec RC032-P0-03): the stub REPLACES the feed adapter, so
+    the stub IS the producer - it declares the attempt-conflict state
+    EXPLICITLY (clear + payload fingerprint, the same contract the real
+    adapter declares) instead of relying on a missing field being
+    implicitly upgraded."""
     feed = engine.agents["data_feed"]
     real_run = feed.run
     df = bars if bars is not None else feed.sim.get_bars(sym).copy()
@@ -60,6 +69,9 @@ def freeze_feed(engine, sym, ts, bars=None, meta=None):
         if fctx.get("symbol") != _sym:
             return _real(fctx)
         fctx["bars"] = _df
+        _meta = dict(_meta)
+        _meta.setdefault("attempt_conflict",
+                         feed._attempt_conflict_envelope(_df, "injected"))
         return {"agent": "data_feed", "last_bar_ts": _ts,
                 "status": "success", "bar_meta": _meta}
     feed.run = frozen_run
@@ -313,7 +325,8 @@ def test_rc03_provisional_candle_is_refused():
               "timestamp": ts, "is_final": False})
     _assert_same(before, _fin_state(e))
     assert e.last_bar_ts == guard
-    assert e.last_rejections["BTC/USD"]["reason"].startswith("feed_not_final")
+    assert e.last_rejections["BTC/USD"]["reason"].startswith(
+        "feed_finality_provisional")
 
 
 def test_rc03_meta_identity_mismatch_is_refused():
@@ -334,13 +347,17 @@ def test_rc03_valid_new_candle_still_marks():
     new_ts = (pd.Timestamp(e.last_bar_ts["BTC/USD"])
               + pd.Timedelta(minutes=5)).isoformat()
     df = _bars(new_ts, o=100.0, h=102.0, l=99.0, c=101.0)
-    freeze_feed(e, "BTC/USD", new_ts, bars=df)
+    freeze_feed(e, "BTC/USD", new_ts, bars=df,
+                meta={"symbol": "BTC/USD", "timeframe": "1m",
+                      "timestamp": new_ts, "is_final": True})
     eq_before = pf.equity_value()
     e.run_cycle()
     assert e.mark_status == "marked"
     assert pf.last_mark_ts.get("BTC/USD") is not None
     assert pf.last_price["BTC/USD"] == pytest.approx(101.0)
-    assert pf.equity_value() != eq_before or True  # equity may coincide
+    # RC-03.2 (spec P1-06): the mark verdict is proven by the ACCEPTED
+    # price, last_mark_ts and the eligibility facts - equity movement is
+    # NOT required (a zero position does not change equity).
     contract = e.agents["data_quality"].states["BTC/USD"]
     # the DQ contract exposes the explicit eligibility facts
     h = e.health_status()["checks"]
@@ -364,7 +381,9 @@ def test_rc04_mixed_symbols_only_valid_symbol_is_marked():
               + pd.Timedelta(minutes=5)).isoformat()
     aapl_ts = (pd.Timestamp(e.last_bar_ts["AAPL"])
                - pd.Timedelta(minutes=5)).isoformat()
-    freeze_feed(e, "BTC/USD", btc_ts, bars=_bars(btc_ts, c=101.0))
+    freeze_feed(e, "BTC/USD", btc_ts, bars=_bars(btc_ts, c=101.0),
+                meta={"symbol": "BTC/USD", "timeframe": "1m",
+                      "timestamp": btc_ts, "is_final": True})
     freeze_feed(e, "AAPL", aapl_ts,
                 bars=_bars(aapl_ts, o=9e9, h=9e9, l=1e-9, c=9e9))
     e.run_cycle()
@@ -408,6 +427,7 @@ def test_rc05_abort_after_mark_before_commit_restores_all_state():
     e = build_engine(make_config())
     e.run_cycle()
     before = _fin_state(e)
+    counters_before = dict(e.event_counters)
     guard_before = dict(e.last_bar_ts)
     wm_before = dict(e.bar_watermarks)
     committed_meta_before = dict(e.last_committed_feed_meta)
@@ -415,7 +435,9 @@ def test_rc05_abort_after_mark_before_commit_restores_all_state():
     pf_mark_before = dict(e.agents["portfolio"].last_mark_ts)
     new_ts = (pd.Timestamp(e.last_bar_ts["BTC/USD"])
               + pd.Timedelta(minutes=5)).isoformat()
-    freeze_feed(e, "BTC/USD", new_ts, bars=_bars(new_ts, c=101.0))
+    freeze_feed(e, "BTC/USD", new_ts, bars=_bars(new_ts, c=101.0),
+                meta={"symbol": "BTC/USD", "timeframe": "1m",
+                      "timestamp": new_ts, "is_final": True})
     freeze_others(e, "BTC/USD")
     # fail in the DECIDE phase: AFTER the mark barrier, BEFORE commit
     _counting_orchestrator(e, fail_at=("decide", "BTC/USD"))
@@ -427,8 +449,9 @@ def test_rc05_abort_after_mark_before_commit_restores_all_state():
     assert e.last_committed_feed_meta == committed_meta_before
     assert e.mark_status == mark_status_before
     assert e.agents["portfolio"].last_mark_ts == pf_mark_before
-    assert e.event_counters["new"] == before["trades"] * 0 + (
-        e.event_counters["new"] - 1) or True  # counter rolled back below
+    # RC-03.2 (spec P1-06): the FULL event_counters snapshot is compared
+    # dictionary-for-dictionary after the abort - no vacuous arithmetic.
+    assert e.event_counters == counters_before
     assert e.cycle_transaction_status == "aborted"
     # the rejected-by-abort event is NOT in the committed ledger
     from engine.validation import make_event_id
@@ -571,7 +594,9 @@ def test_rc08_open_session_allows_entry_and_crypto_not_applicable():
 
 
 def test_rc09_reduce_close_pass_but_are_deferred_in_a_closed_session():
-    e = build_engine(make_config())
+    # RC-03.2: a wall-clock TTL cap is CONFIGURED so defer_expiry_ts is
+    # provable (spec P1-05: the ts exists only under a configured cap).
+    e = build_engine(make_config(deferred_order_ttl_sec=900.0))
     pos = {"qty": 10.0, "avg": 100.0, "trade_id": "T0001",
            "entry_time": "2026-06-15T13:00:00Z", "entry_cycle": 1}
     out = e.agents["risk_manager"].run(
@@ -624,6 +649,8 @@ def test_rc10_deferred_order_is_held_then_fills_at_the_fresh_open():
     # next bar: session STILL closed -> held, not filled, not dropped
     still_closed = {"agents": e.agents, "symbol": "AAPL", "cycle": 2,
                     "execution_mode": "paper",
+                    "data_quality_contract": eligible_contract(
+                        session_state="closed_overnight"),
                     "data_quality_state": {"session_state":
                                            "closed_overnight"},
                     "bars": _bars("2026-06-15T14:05:00Z"),
@@ -635,6 +662,7 @@ def test_rc10_deferred_order_is_held_then_fills_at_the_fresh_open():
     # session opens: the deferred order fills at THIS bar's FRESH open
     open_ctx = {"agents": e.agents, "symbol": "AAPL", "cycle": 3,
                 "execution_mode": "paper",
+                "data_quality_contract": eligible_contract(),
                 "data_quality_state": {"session_state": "open"},
                 "bars": _bars("2026-06-15T14:10:00Z", o=105.0, h=106.0,
                               l=104.0, c=105.5),
@@ -797,11 +825,20 @@ _XAU_INSTRUMENT = {
     "quote_currency": "USD", "contract_multiplier": 1.0,
     "tick_size": 0.01, "price_precision": 2,
     "quantity_min": 1.0, "quantity_step": 1.0,
+    "quantity_precision": 0,
     "commission_model": "declared-model",
     "spread_model": "declared-model",
     "slippage_model": "declared-model",
     "trading_timezone": "UTC", "session_template": "declared-template",
-    "price_finality_policy": "declared-policy"}
+    "price_finality_policy": "declared-policy",
+    # RC-03.2 (spec 9.2): the full 23-field contract - unknown values
+    # stay DECLARED strings, never silently defaulted.
+    "daily_break": "declared-daily-break",
+    "weekly_open": "declared-weekly-open",
+    "weekly_close": "declared-weekly-close",
+    "holiday_calendar": "declared-holiday-calendar",
+    "rollover_policy": "declared-rollover",
+    "price_side": "declared-price-side"}
 
 
 def test_rc16_xauusd_without_instrument_definition_is_refused():
