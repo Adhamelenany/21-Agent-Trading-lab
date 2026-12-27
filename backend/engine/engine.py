@@ -971,7 +971,7 @@ class Engine:
                          {"count": staged["legacy_event_ids"],
                           "to_format": EVENT_ID_VERSION})
             self.restore_note = (self.restore_note or "")
-            self.restore_note += (f"  [migrated {staged['legacy_event_ids']} "
+            self.restore_note += (f" [migrated {staged['legacy_event_ids']} "
                                   f"legacy event ids to {EVENT_ID_VERSION}]")
         if self.restore_note is None:
             self.restore_note = f"state restored (schema v{STATE_SCHEMA_VERSION})"
