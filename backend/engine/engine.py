@@ -72,6 +72,35 @@ v1.5.2-RC-03.1 (spec TIL-v1.5.2-RC031-EE-02):
   phase.
 - P1-04: the quarantine facts are first-class health facts and the
   health feed_finality shows the tri-state (never a default true).
+
+v1.5.2-RC-03.2 (spec TIL-v1.5.2-RC032-QVC-03):
+- P0-01 QUARANTINE IDEMPOTENCY: the engine consults the persistent
+  rejected_candidates ledger AND the permanent quarantine TOMBSTONES at
+  the START of classification, BEFORE DQ. A re-delivered quarantined
+  event without a NEW revision_id is refused fail-closed as
+  quarantined_duplicate (no DQ, no analysis, no re-quarantine); a new,
+  distinct revision_id opens the explicit_revision_revalidation path
+  ONCE per revision (the attempt chain is preserved - the first refusal
+  record is never deleted); a price change alone never reopens a
+  quarantined event.
+- P0-02 DURABLE QUARANTINE: a quarantine ledger change alone is a named
+  save trigger (quarantine_ledger_changed) - the refusal evidence lands
+  on disk in the SAME run_cycle() that quarantined the event, without
+  any manual save; the journal distinguishes event_quarantined_after_dq
+  from quarantine_checkpoint.
+- P0-03 ATTEMPT-CONFLICT TRUTH: the feed adapter OWNS the
+  attempt_conflict declaration (state/source/attempt ids/payload
+  fingerprints) inside bar_meta; the engine passes it through; DQ reads
+  the declared state - a missing/unprovable value is UNKNOWN (never
+  clear), and conflicted/unknown events FAIL event_acceptance_eligible
+  (the new first-class fact) and are quarantined by the barrier -
+  bool(None) can never turn absent evidence into 'no conflict'.
+- P1-04 TRUTH TABLE: the quarantine barrier keys on
+  event_acceptance_eligible (not mark_eligible alone); the contract
+  facts and their dependency rules are documented in
+  docs/ARCHITECTURE.md (Truth Table) and enforced by tests.
+- SCHEMA v8: revision history + permanent tombstones + redelivery
+  counters travel with the state (explicit v7->v8 migration).
 """
 import copy
 import json
@@ -176,16 +205,24 @@ def _preserve_corrupt_state(path, note):
 # full identity and refusal reasons, survives restarts (evidence is
 # restoreable), and is NEVER written into processed_events (a refused
 # candidate is not a processed commercial event).
-STATE_SCHEMA_VERSION = 7
+STATE_SCHEMA_VERSION = 8
 MIGRATIONS = {
-    2: "v2->v7: add last_bar_ts/dq_states/regime_state/latches/processed_events (defaults)",
-    3: "v3->v7: add processed_events idempotency ledger (defaults)",
-    4: "v4->v7: event ids re-encoded to evt:v2 (lossless, explicit) + "
+    2: "v2->v8: add last_bar_ts/dq_states/regime_state/latches/processed_events (defaults)",
+    3: "v3->v8: add processed_events idempotency ledger (defaults)",
+    4: "v4->v8: event ids re-encoded to evt:v2 (lossless, explicit) + "
        "bar_watermarks/event counters/order_seq added (defaults)",
-    5: "v5->v7: add last_committed_feed_meta + last_mark_ts (defaults) "
+    5: "v5->v8: add last_committed_feed_meta + last_mark_ts (defaults) "
        "[v1.5.2-RC-02: mark barrier + attempt/committed metadata]",
-    6: "v6->v7: add rejected_candidates quarantine ledger (defaults) "
+    6: "v6->v8: add rejected_candidates quarantine ledger (defaults) "
        "[RC-03.1 P0-02: post-DQ refusal evidence is persistent]",
+    # v1.5.2-RC-03.2 (spec RC032-P0-01 4.3/4.6): schema 8 extends the
+    # quarantine ledger with the REVISION HISTORY (seen_revision_ids,
+    # attempt/revalidation counters, first/last attempt timestamps) and
+    # adds the PERMANENT quarantine tombstones + redelivery counters -
+    # the bounded detail ledger may rotate, the tombstones never forget.
+    7: "v7->v8: quarantine ledger revision history (defaults for legacy "
+       "records) + permanent quarantine tombstones + redelivery "
+       "counters (defaults)",
 }
 # v1.5.2 (spec P0-13): semantics strings of PREVIOUS engines whose state
 # is migrated EXPLICITLY (positions/ledger preserved, pending orders
@@ -214,6 +251,13 @@ PREV_SEMANTICS = {
     # journaled) and the rejected_candidates ledger starts empty.
     "v1.5.2-rc03-execution-eligibility-stale-fill-"
     "barrier-finality-tristate-session-ttl",
+    # v1.5.2-RC-03.1 (the batch this RC-03.2 closure REPLACES). Its
+    # states migrate EXPLICITLY to schema v8: the quarantine ledger
+    # records gain their revision-history defaults, the tombstones start
+    # empty (v7 had no revision policy - every persisted record's
+    # revision_id is seeded into seen_revision_ids by the migration).
+    "v1.5.2-rc031-finality-tristate-quarantine-"
+    "stop-gate-multiplier-path-a",
 }
 
 
@@ -270,7 +314,9 @@ class Engine:
         # FIC-01 3.3.8: the event classification counters are first-class
         # health facts (totals over the engine's lifetime).
         self.event_counters = {"new": 0, "duplicate": 0, "late": 0,
-                               "invalid": 0, "revision": 0}
+                               "invalid": 0, "revision": 0,
+                               "quarantine_redelivery": 0,
+                               "quarantine_revisions": 0}
         # FIC-05: cycle-transaction identity + commit/abort bookkeeping.
         self.cycle_attempts_total = 0
         self.cycle_aborts_total = 0
@@ -305,6 +351,21 @@ class Engine:
         # processed commercial event). Bounded like processed_events.
         self.rejected_candidates = {}
         self.quarantined_total = 0
+        # v1.5.2-RC-03.2 (spec RC032-P0-01 4.4): PERMANENT quarantine
+        # tombstones - when the bounded detail ledger rotates an old
+        # record out, the tombstone (event_id -> minimal identity + seen
+        # revisions) survives FOREVER, so a rotated-out quarantined event
+        # can never silently re-enter the classification path.
+        self.quarantine_tombstones = {}
+        # RC032-P0-02 5.2: the named durable-quarantine facts.
+        self.quarantine_ledger_last_changed_at = None
+        self.quarantine_last_reason = None
+        self.quarantine_last_event_id = None
+        # RC032-P0-01 T09: MANUAL revalidation authorizations - the ONLY
+        # non-provider path back into classification, and it requires an
+        # operator identity + reason + audit record (rule: no implicit
+        # exception is ever created).
+        self.manual_revalidations = {}
         self._txn_committed = False
         self._load_state()
 
@@ -663,7 +724,11 @@ class Engine:
             if not isinstance(staged["event_counters"], dict):
                 raise ValueError("event_counters must be a dict")
             counters = {"new": 0, "duplicate": 0, "late": 0,
-                        "invalid": 0, "revision": 0}
+                        "invalid": 0, "revision": 0,
+                        # v1.5.2-RC-03.2: the quarantine redelivery /
+                        # revision counters travel with the state too.
+                        "quarantine_redelivery": 0,
+                        "quarantine_revisions": 0}
             for k, v in staged["event_counters"].items():
                 if k not in counters:
                     raise ValueError(f"event_counters has unknown key {k!r}")
@@ -688,12 +753,30 @@ class Engine:
                 raise ValueError("last_mark_ts must be a dict")
             for s, t in staged["last_mark_ts"].items():
                 _parse_ts_str(str(t), f"last_mark_ts[{s}]")
+            # v1.5.2-RC-03.2 (spec 8.3): the MARK BARRIER facts are
+            # decision-state - a restart restores them exactly.
+            staged["mark_status"] = st.get("mark_status", "never_marked")
+            if staged["mark_status"] not in ("never_marked", "marked",
+                                             "held_last_valid"):
+                raise ValueError("mark_status is not a known state")
+            staged["engine_last_mark_ts"] = st.get("engine_last_mark_ts")
+            if staged["engine_last_mark_ts"] is not None:
+                _parse_ts_str(str(staged["engine_last_mark_ts"]),
+                              "engine_last_mark_ts")
             # v1.5.2-RC-03.1 (spec RC031-P0-02 4.6): the rejected_candidates
             # quarantine ledger travels with the state (evidence must
             # survive a restart - T15). Every record is shape-validated:
             # identity fields, reasons, attempt time, semantics version.
             # Unknown/extra versions refuse the restore (no partial
             # quarantine evidence).
+            # v1.5.2-RC-03.2 (spec RC032-P0-01 4.3/4.6 + 19): the record
+            # gains its REVISION HISTORY; a v7 record (schema migration)
+            # receives SAFE defaults - a legacy record is never re-read as
+            # an accepted event and its declared revision_id (if any) is
+            # seeded into seen_revision_ids. Non-string revision ids are
+            # stringified (never trusted as proof), oversized ones are
+            # truncated; the validation is strict - a malformed revision
+            # history refuses the WHOLE restore.
             staged["rejected_candidates"] = st.get("rejected_candidates", {})
             if not isinstance(staged["rejected_candidates"], dict):
                 raise ValueError("rejected_candidates must be a dict")
@@ -715,8 +798,112 @@ class Engine:
                 if rec.get("attempt_time") is not None:
                     _parse_ts_str(str(rec["attempt_time"]),
                                   f"rejected_candidates[{rid}].attempt_time")
+                rec = dict(rec)   # never mutate the parsed file in place
+                rev = rec.get("revision_id")
+                if rev is not None and not isinstance(rev, str):
+                    rev = str(rev)[:60]
+                # RC032: the flat revision_id key is kept ONLY when the
+                # record carried it (legacy v7) or it is meaningful - a
+                # v8 record without one is restored WITHOUT the injected
+                # null key, so the restored ledger is byte-identical to
+                # the in-memory one.
+                if "revision_id" in rec or rev is not None:
+                    rec["revision_id"] = rev
+                first = rec.get("first_revision_id")
+                rec["first_revision_id"] = (str(first)[:60]
+                                            if first is not None else rev)
+                last = rec.get("last_revision_id")
+                rec["last_revision_id"] = (str(last)[:60]
+                                           if last is not None else rev)
+                seen = rec.get("seen_revision_ids")
+                if seen is None:
+                    seen = [rev] if rev else []
+                if not isinstance(seen, (list, tuple)):
+                    raise ValueError(
+                        f"rejected_candidates[{rid}].seen_revision_ids "
+                        "must be a list")
+                norm_seen = []
+                for r in seen:
+                    if r is None:
+                        continue
+                    if not isinstance(r, str):
+                        r = str(r)
+                    if len(r) > 60:
+                        r = r[:60]
+                    if r not in norm_seen:
+                        norm_seen.append(r)
+                rec["seen_revision_ids"] = norm_seen
+                rec["attempt_count"] = _finite_int(
+                    rec.get("attempt_count", 1),
+                    f"rejected_candidates[{rid}].attempt_count")
+                rec["revalidation_count"] = _finite_int(
+                    rec.get("revalidation_count", 0),
+                    f"rejected_candidates[{rid}].revalidation_count")
+                if rec.get("last_status") is None:
+                    rec["last_status"] = "migrated_v7"
+                if rec.get("first_attempt_at") is None:
+                    rec["first_attempt_at"] = rec.get("attempt_time")
+                if rec.get("last_attempt_at") is None:
+                    rec["last_attempt_at"] = rec.get("attempt_time")
+                for k in ("first_attempt_at", "last_attempt_at"):
+                    if rec.get(k) is not None:
+                        _parse_ts_str(str(rec[k]),
+                                      f"rejected_candidates[{rid}].{k}")
                 norm_rej[str(rid)] = rec
             staged["rejected_candidates"] = norm_rej
+            # v1.5.2-RC-03.2 (spec RC032-P0-01 4.4): the PERMANENT
+            # tombstones - minimal per-event records that survive the
+            # detail-ledger rotation. Shape-validated; a corrupt
+            # tombstone refuses the restore (no silent re-admission).
+            staged["quarantine_tombstones"] = st.get(
+                "quarantine_tombstones", {})
+            if not isinstance(staged["quarantine_tombstones"], dict):
+                raise ValueError("quarantine_tombstones must be a dict")
+            norm_tomb = {}
+            for tid, tomb in staged["quarantine_tombstones"].items():
+                if not isinstance(tomb, dict):
+                    raise ValueError(
+                        f"quarantine_tombstones[{tid}] must be a dict")
+                if tomb.get("last_status") is None:
+                    raise ValueError(
+                        f"quarantine_tombstones[{tid}] missing last_status")
+                seen_t = tomb.get("seen_revision_ids", [])
+                if not isinstance(seen_t, (list, tuple)):
+                    raise ValueError(
+                        f"quarantine_tombstones[{tid}].seen_revision_ids "
+                        "must be a list")
+                norm_tomb[str(tid)] = {
+                    "last_status": str(tomb["last_status"]),
+                    "last_attempt_at": tomb.get("last_attempt_at"),
+                    "seen_revision_ids": [str(r)[:60] for r in seen_t
+                                          if r is not None]}
+            staged["quarantine_tombstones"] = norm_tomb
+            # RC032-P0-02: the quarantine TOTAL is persisted (a restart
+            # never resets the lifetime refusal counter).
+            staged["quarantined_total"] = _finite_int(
+                st.get("quarantined_total", 0), "quarantined_total")
+            # RC032-P0-01 T09: manual revalidation authorizations -
+            # shape-validated (operator/reason/timestamps required,
+            # used_at optional-but-typed).
+            staged["manual_revalidations"] = st.get(
+                "manual_revalidations", {})
+            if not isinstance(staged["manual_revalidations"], dict):
+                raise ValueError("manual_revalidations must be a dict")
+            norm_auth = {}
+            for aid, auth in staged["manual_revalidations"].items():
+                if not isinstance(auth, dict):
+                    raise ValueError(
+                        f"manual_revalidations[{aid}] must be a dict")
+                if not auth.get("operator") or not auth.get("reason"):
+                    raise ValueError(
+                        f"manual_revalidations[{aid}] missing "
+                        "operator/reason")
+                for k in ("authorized_at", "used_at"):
+                    if auth.get(k) is not None:
+                        _parse_ts_str(str(auth[k]),
+                                      f"manual_revalidations[{aid}].{k}")
+                norm_auth[str(aid)] = dict(auth)
+            staged["manual_revalidations"] = norm_auth
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             # inconsistent state: refuse to resume trading from it (P0-06)
             # and keep a diagnostic copy of the refused file (spec P0-01)
@@ -757,8 +944,23 @@ class Engine:
         self.last_committed_feed_meta = dict(
             staged.get("last_committed_feed_meta", {}))
         pf.last_mark_ts = dict(staged.get("last_mark_ts", {}))
+        self.mark_status = staged.get("mark_status", "never_marked")
+        self.last_mark_ts = staged.get("engine_last_mark_ts")
         self.rejected_candidates = dict(
             staged.get("rejected_candidates", {}))
+        # v1.5.2-RC-03.2: tombstones + persisted quarantine total
+        self.quarantine_tombstones = dict(
+            staged.get("quarantine_tombstones", {}))
+        self.quarantined_total = staged.get("quarantined_total", 0)
+        self.manual_revalidations = dict(
+            staged.get("manual_revalidations", {}))
+        if self.rejected_candidates:
+            last_rec = list(self.rejected_candidates.values())[-1]
+            self.quarantine_last_event_id = last_rec.get("event_id")
+            self.quarantine_last_reason = ((last_rec.get("reason_codes")
+                                            or [None])[0])
+            self.quarantine_ledger_last_changed_at = \
+                last_rec.get("last_attempt_at") or last_rec.get("attempt_time")
         if migrated_semantics:
             self.journal("pending_orders_cancelled",
                          {"reason": "v1.5.1 -> v1.5.2 semantics migration",
@@ -769,7 +971,7 @@ class Engine:
                          {"count": staged["legacy_event_ids"],
                           "to_format": EVENT_ID_VERSION})
             self.restore_note = (self.restore_note or "")
-            self.restore_note += (f" [migrated {staged['legacy_event_ids']} "
+            self.restore_note += (f"  [migrated {staged['legacy_event_ids']} "
                                   f"legacy event ids to {EVENT_ID_VERSION}]")
         if self.restore_note is None:
             self.restore_note = f"state restored (schema v{STATE_SCHEMA_VERSION})"
@@ -821,11 +1023,23 @@ class Engine:
             "last_committed_feed_meta": self.last_committed_feed_meta,
             "last_mark_ts": {s: str(t) for s, t in
                              self.agents["portfolio"].last_mark_ts.items()},
+            # v1.5.2-RC-03.2 (spec 8.3): the ENGINE mark-barrier facts
+            # travel with the state - a restart never mistakes a restored
+            # mark state for never_marked.
+            "mark_status": self.mark_status,
+            "engine_last_mark_ts": self.last_mark_ts,
             # v1.5.2-RC-03.1 (spec RC031-P0-02 4.6): the quarantine ledger
             # persists (bounded) - a restart never loses the refusal
             # evidence that prevents re-processing a refused candidate.
+            # v1.5.2-RC-03.2: the tombstones + the total travel too - the
+            # bounded ledger may rotate, the tombstones never forget.
             "rejected_candidates": dict(
                 list(self.rejected_candidates.items())[-1000:]),
+            "quarantine_tombstones": dict(self.quarantine_tombstones),
+            "quarantined_total": self.quarantined_total,
+            # RC032-P0-01 T09: manual revalidation authorizations travel
+            # with the state (an authorization survives a restart).
+            "manual_revalidations": dict(self.manual_revalidations),
             "saved_at": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -881,6 +1095,36 @@ class Engine:
                                             "reason": reason})
         self.state_restored_ok = True
         self.restore_note = (f"SAFE mode cleared by {operator}: {reason}")
+
+    def manual_revalidate(self, event_id, operator, reason):
+        """v1.5.2-RC-03.2 (spec RC032-P0-01 rule 4.2.9 / T09): authorize
+        ONE manual re-evaluation of a quarantined event WITHOUT a
+        provider revision id. Requires BOTH a non-empty operator identity
+        AND a non-empty reason; both land in the audit journal and in the
+        persisted authorization record. The authorization is single-use:
+        the NEXT delivery of this exact event id passes classification
+        once, and the consumption is journaled. Nothing else changes -
+        the event still has to pass DQ, the barrier and every gate."""
+        if not isinstance(operator, str) or not operator.strip() \
+                or operator.strip().lower() == "unknown":
+            raise ValueError("manual revalidation requires a named operator")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("manual revalidation requires an explicit reason")
+        known = (event_id in self.rejected_candidates
+                 or event_id in self.quarantine_tombstones)
+        if not known:
+            raise ValueError(f"event {event_id} is not quarantined - nothing "
+                             "to revalidate")
+        now = datetime.now(timezone.utc).isoformat()
+        auth = {"operator": operator.strip()[:60],
+                "reason": reason.strip()[:200],
+                "authorized_at": now, "used_at": None}
+        self.manual_revalidations[event_id] = auth
+        self.journal("manual_revalidation_authorized", {
+            "event_id": event_id, "operator": auth["operator"],
+            "reason": auth["reason"], "authorized_at": now,
+            "single_use": True})
+        return dict(auth)
 
     @property
     def entries_allowed(self):
@@ -1100,6 +1344,16 @@ class Engine:
             # transaction - an aborted cycle leaves no quarantine record.
             "rejected_candidates": copy.deepcopy(self.rejected_candidates),
             "quarantined_total": self.quarantined_total,
+            # v1.5.2-RC-03.2: the tombstones and the durable-quarantine
+            # facts participate too (an abort leaves no tombstone trace).
+            "quarantine_tombstones": copy.deepcopy(
+                self.quarantine_tombstones),
+            "quarantine_ledger_last_changed_at":
+                self.quarantine_ledger_last_changed_at,
+            "quarantine_last_reason": self.quarantine_last_reason,
+            "quarantine_last_event_id": self.quarantine_last_event_id,
+            "manual_revalidations": copy.deepcopy(
+                self.manual_revalidations),
         }
 
     def _txn_rollback(self, snap):
@@ -1163,6 +1417,16 @@ class Engine:
         self.rejected_candidates = copy.deepcopy(
             snap.get("rejected_candidates", {}))
         self.quarantined_total = snap.get("quarantined_total", 0)
+        # v1.5.2-RC-03.2: tombstones + durable-quarantine facts roll back
+        # with everything else.
+        self.quarantine_tombstones = copy.deepcopy(
+            snap.get("quarantine_tombstones", {}))
+        self.quarantine_ledger_last_changed_at = snap.get(
+            "quarantine_ledger_last_changed_at")
+        self.quarantine_last_reason = snap.get("quarantine_last_reason")
+        self.quarantine_last_event_id = snap.get("quarantine_last_event_id")
+        self.manual_revalidations = copy.deepcopy(
+            snap.get("manual_revalidations", {}))
 
     def _check_cycle_invariants(self):
         """v1.5.2 (spec 2.3 step 4): the final consistency check BEFORE
@@ -1214,35 +1478,100 @@ class Engine:
         return _FINALITY_UNKNOWN, None
 
     def _quarantine_candidate(self, sym, ts, timeframe, eid, revision_id,
-                              reason_codes, finality, source, now):
+                              reason_codes, finality, source, now,
+                              revalidated=False):
         """v1.5.2-RC-03.1 (spec RC031-P0-02 4.3): ONE atomic refusal of a
         candidate that DQ rejected AFTER the engine classification. The
         caller has already restored last_bar_ts/bar_watermarks and the
-        counters; this records the PERMANENT quarantine evidence:
-        - a bounded ledger entry (rejected_candidates, schema v7) with
-          symbol/timeframe/timestamp/event_id/revision_id/reason_codes/
-          source/finality/attempt time/semantics version;
+        counters; this records the PERMANENT quarantine evidence.
+
+        v1.5.2-RC-03.2 (spec RC032-P0-01 4.3): the record is the FULL
+        revision-history model - first/last revision ids, the
+        seen_revision_ids chain, attempt/revalidation counters, first/
+        last attempt timestamps, last_status and the reason codes. A
+        REVALIDATED event (explicit new revision) updates the SAME
+        record - the first refusal is never deleted (rule 7). When the
+        bounded ledger rotates an old record out, a PERMANENT tombstone
+        keeps the event id blocked forever (rule 4.4).
+
+        Side effects:
+        - a bounded ledger entry (rejected_candidates, schema v8) with
+          the full model above;
         - a journal record (event_quarantined_after_dq);
         - the per-symbol health rejection record (status quarantined_*).
         The event id is NEVER added to processed_events (4.4: a refused
         candidate is not a processed commercial event)."""
-        rec = {"symbol": sym, "timeframe": timeframe, "ts": ts,
-               "event_id": eid,
-               "revision_id": (str(revision_id)[:60]
-                               if revision_id else None),
-               "reason_codes": list(reason_codes or []),
-               "source": source, "finality": finality,
-               "attempt_time": now,
-               "semantics_version": SEMANTICS_VERSION}
-        self.rejected_candidates[eid] = rec
+        rec = self.rejected_candidates.get(eid)
+        rev = (str(revision_id)[:60] if revision_id else None)
+        if rec is None:
+            rec = {"symbol": sym, "timeframe": timeframe, "ts": ts,
+                   "event_id": eid,
+                   "first_revision_id": rev, "last_revision_id": rev,
+                   "seen_revision_ids": ([rev] if rev else []),
+                   "attempt_count": 1, "revalidation_count": 0,
+                   "last_status": ("revalidated_refused" if revalidated
+                                   else "quarantined_stale"),
+                   "reason_codes": list(reason_codes or []),
+                   "first_attempt_at": now, "last_attempt_at": now,
+                   "source": source, "finality": finality,
+                   "semantics_version": SEMANTICS_VERSION}
+            self.rejected_candidates[eid] = rec
+        else:
+            # existing record: preserve the attempt chain, update the
+            # latest facts (spec 4.2 rule 7 - the first refusal record
+            # is NEVER deleted when a revision arrives).
+            # RC032: when the quarantine GATE already recorded this
+            # revalidation attempt (last_status
+            # explicit_revision_revalidation, stamped THIS attempt), the
+            # counters are NOT incremented a second time - the gate is
+            # the single counter of record for the revision path.
+            gate_counted = (revalidated
+                            and rec.get("last_status")
+                            == "explicit_revision_revalidation")
+            if not gate_counted:
+                rec["attempt_count"] = int(rec.get("attempt_count", 1)) + 1
+                if rec.get("first_revision_id") is None and rev:
+                    rec["first_revision_id"] = rev
+                rec["last_revision_id"] = rev or rec.get("last_revision_id")
+                if rev and rev not in rec.setdefault("seen_revision_ids",
+                                                     []):
+                    rec["seen_revision_ids"].append(rev)
+                if revalidated:
+                    rec["revalidation_count"] = \
+                        int(rec.get("revalidation_count", 0)) + 1
+            rec["last_status"] = ("revalidated_refused" if revalidated
+                                  else "quarantined_stale")
+            rec["reason_codes"] = list(reason_codes or
+                                       rec.get("reason_codes") or [])
+            rec["last_attempt_at"] = now
+            rec["source"] = source
+            rec["finality"] = finality
+            rec["semantics_version"] = SEMANTICS_VERSION
+        # bounded detail ledger: the OLDEST record rotates into a
+        # PERMANENT tombstone (spec 4.4 option 1) - rotation can never
+        # allow the silent re-processing of a refused event.
         while len(self.rejected_candidates) > 1000:
-            self.rejected_candidates.pop(next(iter(self.rejected_candidates)))
+            oldest_id = next(iter(self.rejected_candidates))
+            oldest = self.rejected_candidates.pop(oldest_id)
+            self.quarantine_tombstones.setdefault(oldest_id, {
+                "last_status": oldest.get("last_status"),
+                "last_attempt_at": oldest.get("last_attempt_at"),
+                "seen_revision_ids": list(
+                    oldest.get("seen_revision_ids") or [])})
         self.quarantined_total += 1
+        self.quarantine_ledger_last_changed_at = now
+        self.quarantine_last_reason = (reason_codes or
+                                       ["post_dq_refusal"])[0]
+        self.quarantine_last_event_id = eid
         primary = (reason_codes or ["post_dq_refusal"])[0]
         self.journal("event_quarantined_after_dq", {
             "symbol": sym, "timeframe": timeframe, "ts": ts,
             "event_id": eid,
-            "revision_id": rec["revision_id"],
+            "revision_id": rev,
+            "seen_revision_ids": list(rec["seen_revision_ids"]),
+            "attempt_count": rec["attempt_count"],
+            "revalidation_count": rec["revalidation_count"],
+            "revalidated": bool(revalidated),
             "reason_codes": rec["reason_codes"],
             "source": source, "finality": finality,
             "committed": False,
@@ -1254,6 +1583,94 @@ class Engine:
             "timeframe": timeframe, "event_id": eid,
             "reason_codes": rec["reason_codes"], "at": now}
         return rec
+
+    def _quarantine_gate(self, sym, ts, timeframe, eid, revision_id, now):
+        """v1.5.2-RC-03.2 (spec RC032-P0-01 4.2): the QUARANTINE IDEMPOTENCY
+        gate - consulted at the START of classification, BEFORE DQ, for
+        any event id that was previously quarantined (ledger OR
+        tombstone).
+
+        Returns one of:
+        - {"action": "pass"}                never-quarantined event
+        - {"action": "refuse", ...}         re-delivery, refused fail-closed
+        - {"action": "pass", "revalidated": True}   explicit new revision
+
+        Policy (spec 4.2):
+        1. a single-use MANUAL revalidation authorization (operator +
+           reason + audit) lets ONE delivery back into classification;
+        2. no revision id -> quarantined_duplicate (rule 5: no implicit
+           exception, a price change alone is never a new revision);
+        3. an already-seen revision id -> quarantined_revision_duplicate;
+        4. a NEW distinct revision id -> explicit_revision_revalidation,
+           ONCE per revision, attempt chain preserved (rules 3/7).
+        """
+        if eid not in self.rejected_candidates \
+                and eid not in self.quarantine_tombstones:
+            return {"action": "pass"}
+        auth = self.manual_revalidations.get(eid)
+        if auth is not None and auth.get("used_at") is None:
+            # T09: consume the single-use manual authorization (journaled)
+            auth["used_at"] = now
+            self.journal("manual_revalidation_consumed", {
+                "event_id": eid, "operator": auth["operator"],
+                "reason": auth["reason"],
+                "authorized_at": auth["authorized_at"],
+                "consumed_at": now})
+            return {"action": "pass", "revalidated": True}
+        qrec = self.rejected_candidates.get(eid)
+        tomb = self.quarantine_tombstones.get(eid)
+        seen = set((qrec or {}).get("seen_revision_ids") or []) | \
+            set((tomb or {}).get("seen_revision_ids") or [])
+        rev = (str(revision_id)[:60] if revision_id else None)
+        if not rev:
+            return {"action": "refuse", "status": "quarantined_duplicate",
+                    "ledger_status": "redelivery_refused",
+                    "reason_codes": ["quarantined_no_revision_id"],
+                    "reason": ("a quarantined event was re-presented "
+                               "without a new revision id - refused "
+                               "fail-closed BEFORE DQ (RC032-P0-01)"),
+                    "revision_id": None}
+        if rev in seen:
+            return {"action": "refuse",
+                    "status": "quarantined_revision_duplicate",
+                    "ledger_status": "revision_duplicate_refused",
+                    "reason_codes": ["quarantined_revision_duplicate"],
+                    "reason": ("a quarantined event was re-presented with "
+                               "an already-seen revision id - refused "
+                               "fail-closed BEFORE DQ (RC032-P0-01)"),
+                    "revision_id": rev}
+        # explicit_revision_revalidation: preserve the attempt chain.
+        if qrec is None:
+            qrec = {"symbol": sym, "timeframe": timeframe,
+                    "ts": ts, "event_id": eid,
+                    "first_revision_id": rev, "last_revision_id": rev,
+                    "seen_revision_ids": [rev],
+                    "attempt_count": int(
+                        (tomb or {}).get("attempt_count", 1) or 1) + 1,
+                    "revalidation_count": 1,
+                    "last_status": "explicit_revision_revalidation",
+                    "reason_codes": [],
+                    "first_attempt_at": (tomb or {}).get(
+                        "last_attempt_at") or now,
+                    "last_attempt_at": now,
+                    "source": (self.last_feed_meta.get(sym, {})
+                               or {}).get("source"),
+                    "finality": None,
+                    "semantics_version": SEMANTICS_VERSION}
+            self.rejected_candidates[eid] = qrec
+        else:
+            qrec["attempt_count"] = int(qrec.get("attempt_count", 1)) + 1
+            qrec["revalidation_count"] = \
+                int(qrec.get("revalidation_count", 0)) + 1
+            qrec["last_revision_id"] = rev
+            if rev not in qrec.setdefault("seen_revision_ids", []):
+                qrec["seen_revision_ids"].append(rev)
+            qrec["last_status"] = "explicit_revision_revalidation"
+            qrec["last_attempt_at"] = now
+        self.quarantine_ledger_last_changed_at = now
+        self.quarantine_last_event_id = eid
+        self.quarantine_last_reason = "explicit_revision_revalidation"
+        return {"action": "pass", "revalidated": True}
 
     def _price_integrity(self, df, sym, timeframe, meta):
         """v1.5.2-RC-02 (spec 5.3 Phase D + 5.2 rules 1-9): the ENGINE-LEVEL
@@ -1350,6 +1767,11 @@ class Engine:
                                     sort_keys=True, default=str)
         guard_before = json.dumps(self.last_bar_ts,
                                   sort_keys=True, default=str)
+        # RC032-P0-02 5.2: the quarantine ledger fingerprint BEFORE the
+        # cycle - a change is an independent durable-save trigger.
+        quarantine_before = json.dumps(
+            [self.rejected_candidates, self.quarantined_total],
+            sort_keys=True, default=str)
         trades_before = len(pf.trades)
         breaker_before = pf.breaker_tripped
 
@@ -1432,6 +1854,60 @@ class Engine:
                     "watermark": wm,
                     "reason": "candle older than the last committed event"})
                 continue
+            # ------------------------------------------------------------------
+            # v1.5.2-RC-03.2 (spec RC032-P0-01 4.2): QUARANTINE IDEMPOTENCY.
+            # - no NEW provable revision_id -> refused FAIL-CLOSED as
+            #   quarantined_duplicate (no DQ, no analysis, no decision,
+            #   no re-quarantine, no quarantined_total inflation);
+            # - a revision_id equal to (or already seen for) this event ->
+            #   refused as quarantined_revision_duplicate;
+            # - a NEW distinct revision_id -> the explicit revision
+            #   revalidation path, ONCE per revision, with the attempt
+            #   chain preserved (the original refusal record is kept);
+            # - a price change alone is NEVER a new revision (rule 4);
+            # - a missing revision identity never bypasses the block
+            #   (rule 5) and no implicit exception exists.
+            # ------------------------------------------------------------------
+            # ------------------------------------------------------------------
+            # v1.5.2-RC-03.2 (spec RC032-P0-01 4.2): THE QUARANTINE GATE.
+            # Consulted BEFORE a candidate may reach DQ again.
+            # ------------------------------------------------------------------
+            revalidated = False
+            gate = self._quarantine_gate(sym, ts, timeframe, eid,
+                                         revision_id, now)
+            if gate["action"] == "refuse":
+                self.event_counters["quarantine_redelivery"] += 1
+                rec = self.rejected_candidates.get(eid)
+                if rec is not None:
+                    rec["attempt_count"] = \
+                        int(rec.get("attempt_count", 1)) + 1
+                    rec["last_attempt_at"] = now
+                    rec["last_status"] = gate["ledger_status"]
+                self.last_rejections[sym] = {
+                    "status": gate["status"], "ts": ts,
+                    "timeframe": timeframe, "event_id": eid,
+                    "revision_id": gate.get("revision_id"),
+                    "reason_codes": gate["reason_codes"], "at": now}
+                self.journal("event_quarantined_redelivery_refused", {
+                    "symbol": sym, "timeframe": timeframe, "ts": ts,
+                    "event_id": eid,
+                    "revision_id": gate.get("revision_id"),
+                    "reason": gate["reason"], "committed": False})
+                continue
+            revalidated = gate.get("revalidated", False)
+            if revalidated:
+                qrec = self.rejected_candidates[eid]
+                self.event_counters["quarantine_revisions"] += 1
+                self.journal("quarantine_revision_revalidation", {
+                    "symbol": sym, "timeframe": timeframe, "ts": ts,
+                    "event_id": eid,
+                    "revision_id": str(revision_id)[:60],
+                    "attempt_count": qrec["attempt_count"],
+                    "revalidation_count": qrec["revalidation_count"],
+                    "policy": ("explicit revision revalidation path - "
+                               "one run per new revision id; the "
+                               "original refusal record is preserved "
+                               "(RC032-P0-01 rule 3/7)")})
             prev_guard = self.last_bar_ts.get(sym)
             prev_wm = self.bar_watermarks.get(wm_key)
             # RC031-P0-02 4.3: the feed's finality tracker is ALSO an
@@ -1501,7 +1977,12 @@ class Engine:
                 continue
             fresh[sym] = {"bars": bars_by_sym[sym], "ts": ts,
                           "price_integrity": "valid",
-                          "feed_finality": _FINALITY_FINAL}
+                          "feed_finality": _FINALITY_FINAL,
+                          # RC032-P0-03: the feed adapter's OWNED
+                          # attempt-conflict declaration travels to DQ.
+                          "attempt_conflict":
+                              feed_meta.get("attempt_conflict"),
+                          "revalidated": revalidated}
         processed_any = bool(fresh)
         # v1.5.1 gates travel with every context: a failed restore
         # (P0-06), a latched execution fault (P0-01) or an unpersisted
@@ -1526,6 +2007,11 @@ class Engine:
                          "event_status": "new",
                          "price_integrity": info["price_integrity"],
                          "feed_finality": info["feed_finality"],
+                         # RC032-P0-03: the attempt-conflict declaration
+                         # is passed through VERBATIM (the adapter owns
+                         # the truth; DQ consumes the declared state -
+                         # a missing value is UNKNOWN, never clear).
+                         "attempt_conflict": info["attempt_conflict"],
                          "phase": "fill",
                          "startup_state_ok": startup_ok}
         for sym, ctx in ctxs.items():
@@ -1545,8 +2031,14 @@ class Engine:
         # refused symbol never undoes another symbol's acceptance (T18).
         for sym in list(ctxs.keys()):
             contract = ctxs[sym].get("data_quality_contract")
+            # v1.5.2-RC-03.2 (spec P1-04): the barrier keys on
+            # EVENT ACCEPTANCE (the truth-table fact) - never on
+            # mark_eligible alone. A missing contract OR a missing/
+            # false acceptance fact rejects (fail-closed): the event
+            # never reaches Mark/Decide/Commit.
             rejected = (not isinstance(contract, dict)
-                        or contract.get("mark_eligible") is not True)
+                        or contract.get("event_acceptance_eligible")
+                        is not True)
             if not rejected:
                 continue
             prev = attempt_prev.get(sym, {})
@@ -1554,7 +2046,7 @@ class Engine:
             reasons = list((contract or {}).get("reason_codes")
                            or ["contract_missing"])
             if isinstance(contract, dict) and \
-                    contract.get("mark_eligible") is True:
+                    contract.get("event_acceptance_eligible") is True:
                 reasons = ["contract_missing"]
             if prev.get("guard") is None:
                 self.last_bar_ts.pop(sym, None)
@@ -1585,7 +2077,9 @@ class Engine:
                 fin = _FINALITY_UNKNOWN
             self._quarantine_candidate(
                 sym, ctxs[sym].get("bar_ts"), timeframe, eid, revision_id,
-                reasons, fin, src, now)
+                reasons, fin, src, now,
+                revalidated=bool(
+                    (fresh.get(sym) or {}).get("revalidated")))
             ctxs.pop(sym, None)
         # a quarantined candidate was never accepted: the cycle "processed"
         # something only if at least one accepted event remains (spec 4.3).
@@ -1598,10 +2092,12 @@ class Engine:
         # symbol without an eligible candle HOLDS its last valid mark
         # (held_last_valid), and one symbol's rejection can never move
         # the valuation of the others.
+        # MARK BARRIER: mark-eligible == event-ACCEPTED (RC-03.2 truth
+        # table: an accepted event may mark; a refused one never does).
         mark_prices = {}
         for s, ctx in ctxs.items():
             contract = ctx.get("data_quality_contract") or {}
-            if contract.get("mark_eligible") is True:
+            if contract.get("event_acceptance_eligible") is True:
                 mark_prices[s] = float(ctx["bars"]["close"].iloc[-1])
         if mark_prices:
             pf.mark_to_market(mark_prices, ts=now)
@@ -1642,6 +2138,16 @@ class Engine:
         committed_ids = list(event_ids.values())
         for eid in committed_ids:
             self.processed_events[eid] = now
+        # v1.5.2-RC-03.2 (spec RC032-P0-01 rule 3/7): a REVALIDATED event
+        # that passed every gate closes its quarantine chain explicitly -
+        # the original refusal record STAYS (never deleted) with the
+        # final status revalidated_accepted.
+        for sym, info in fresh.items():
+            if not info.get("revalidated"):
+                continue
+            rec = self.rejected_candidates.get(event_ids.get(sym))
+            if rec is not None:
+                rec["last_status"] = "revalidated_accepted"
         while len(self.processed_events) > 2000:
             self.processed_events.pop(next(iter(self.processed_events)))
         # v1.5.2-RC-02 (spec P1-01): at the SAME commit boundary the
@@ -1683,9 +2189,30 @@ class Engine:
         if json.dumps(self.last_bar_ts,
                       sort_keys=True, default=str) != guard_before:
             triggers.append("bar_guard_advanced")
+        # v1.5.2-RC-03.2 (spec RC032-P0-02 5.2): the QUARANTINE ledger is
+        # an INDEPENDENT save trigger - fingerprint the ledger + total at
+        # cycle start, compare at the commit boundary. A quarantine alone
+        # (no fill, no mark, no guard movement) MUST persist the refusal
+        # evidence in the same run_cycle() that produced it.
+        quarantine_after = json.dumps(
+            [self.rejected_candidates, self.quarantined_total],
+            sort_keys=True, default=str)
+        if quarantine_after != quarantine_before:
+            triggers.append("quarantine_ledger_changed")
         if triggers or self.durable_commit_pending:
-            self.save_state(reason="+".join(triggers)
-                            or "durable_commit_retry")
+            reason = "+".join(triggers) or "durable_commit_retry"
+            saved = self.save_state(reason=reason)
+            if "quarantine_ledger_changed" in triggers:
+                # spec 5.2: the journal DISTINGUISHES the quarantine
+                # checkpoint from the per-event quarantine record.
+                self.journal("quarantine_checkpoint", {
+                    "reason": reason,
+                    "saved": bool(saved),
+                    "ledger_size": len(self.rejected_candidates),
+                    "tombstones": len(self.quarantine_tombstones),
+                    "quarantined_total": self.quarantined_total,
+                    "last_event_id": self.quarantine_last_event_id,
+                    "durable_commit_pending": self.durable_commit_pending})
         if processed_any:
             self.cycles_run += 1
         else:
@@ -1959,6 +2486,52 @@ class Engine:
                     "reason_codes": v.get("reason_codes"),
                     "finality": v.get("finality")}
                 for k, v in last_rej}
+        # v1.5.2-RC-03.2 (spec 18): the DURABLE QUARANTINE + attempt-
+        # conflict facts - enough to understand what happened without
+        # reading raw logs. The declared UNKNOWN conflict state is shown
+        # as unknown, never as clear.
+        checks["quarantine_redeliveries_total"] = \
+            self.event_counters.get("quarantine_redelivery", 0)
+        checks["quarantine_revisions_seen_total"] = \
+            self.event_counters.get("quarantine_revisions", 0)
+        checks["quarantine_tombstones_total"] = \
+            len(self.quarantine_tombstones)
+        if self.quarantine_ledger_last_changed_at:
+            checks["quarantine_ledger_last_changed_at"] = \
+                self.quarantine_ledger_last_changed_at
+        if self.quarantine_last_reason:
+            checks["quarantine_last_reason"] = self.quarantine_last_reason
+        if self.quarantine_last_event_id:
+            checks["quarantine_last_event_id"] = \
+                self.quarantine_last_event_id
+        checks["quarantine_persistence_status"] = (
+            "pending" if self.durable_commit_pending else "ok")
+        # attempt_conflict_state per symbol: from the COMMITTED feed
+        # metadata (never attempt telemetry shown as committed truth).
+        ac_states, ac_sources = {}, {}
+        for s, m in self.last_committed_feed_meta.items():
+            ac = (m or {}).get("attempt_conflict") or {}
+            ac_states[s] = ac.get("state") or "unknown"
+            ac_sources[s] = ac.get("source")
+        if ac_states:
+            checks["attempt_conflict_state"] = ac_states
+            checks["attempt_conflict_source"] = ac_sources
+        # last_eligibility per symbol (incl. event_acceptance_eligible)
+        dq_contract_state = getattr(
+            agents["data_quality"], "last_contracts", None)
+        if isinstance(dq_contract_state, dict) and dq_contract_state:
+            checks["last_eligibility"] = {
+                s: {"event_acceptance_eligible":
+                        c.get("event_acceptance_eligible"),
+                    "mark_eligible": c.get("mark_eligible"),
+                    "entry_eligible": c.get("entry_eligible"),
+                    "price_execution_eligible":
+                        c.get("price_execution_eligible"),
+                    "stop_evaluation_eligible":
+                        c.get("stop_evaluation_eligible"),
+                    "attempt_conflict_state":
+                        c.get("attempt_conflict_state")}
+                for s, c in dq_contract_state.items()}
         # v1.5.2-RC-02 (spec 13): the separated feed/mark/session facts.
         checks["execution_mode"] = self.config.execution_mode
         checks["feed_last_committed"] = {
