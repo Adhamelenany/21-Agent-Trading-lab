@@ -432,8 +432,7 @@ def main(argv):
     print(f"\ncaught {c['caught']}/{summary['caught_ratio_denominator']} "
           f"(not_caught {c['not_caught']}, invalid_run {c['invalid_run']}, "
           f"plant_failed {c['plant_failed']})")
-    return 0 if c["caught"] == summary["caught_ratio_denominator"] \
-        else 1
+    return 0 if c["caught"] == summary["caught_ratio_denominator"] else 1
 
 
 if __name__ == "__main__":
