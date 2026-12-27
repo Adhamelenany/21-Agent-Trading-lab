@@ -238,10 +238,10 @@ def test_data_anomaly_keeps_signal_strength():
     out0 = agg.process({"symbol": "X", "votes": base})
     out_data = agg.process({"symbol": "X", "votes": base + [
         {"agent": "anomaly", "direction": "neutral", "strength": 0.0,
-         "anomaly": 1, "anomaly_type": "data"}]})
+         "anomaly": 1, "anomaly_type": "data"}]} )
     out_shock = agg.process({"symbol": "X", "votes": base + [
         {"agent": "anomaly", "direction": "neutral", "strength": 0.0,
-         "anomaly": 1, "anomaly_type": "market_shock"}]})
+         "anomaly": 1, "anomaly_type": "market_shock"}]} )
     assert out_data["signal_strength"] == out0["signal_strength"]
     assert out_shock["signal_strength"] == pytest.approx(
         out0["signal_strength"] * 0.5)
