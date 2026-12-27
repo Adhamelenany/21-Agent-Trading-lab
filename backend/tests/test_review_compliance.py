@@ -37,6 +37,9 @@ import pytest
 
 sys.path.insert(0, os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "..", "backend")))
+# v1.5.2-RC-03.2: explicit-metadata fixtures for the fail-closed gates.
+sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
+from rc03_compat import eligible_contract  # noqa: E402
 
 from engine.bus import EventBus  # noqa: E402
 from engine.config import EngineConfig  # noqa: E402
@@ -235,10 +238,10 @@ def test_data_anomaly_keeps_signal_strength():
     out0 = agg.process({"symbol": "X", "votes": base})
     out_data = agg.process({"symbol": "X", "votes": base + [
         {"agent": "anomaly", "direction": "neutral", "strength": 0.0,
-         "anomaly": 1, "anomaly_type": "data"}]} )
+         "anomaly": 1, "anomaly_type": "data"}]})
     out_shock = agg.process({"symbol": "X", "votes": base + [
         {"agent": "anomaly", "direction": "neutral", "strength": 0.0,
-         "anomaly": 1, "anomaly_type": "market_shock"}]} )
+         "anomaly": 1, "anomaly_type": "market_shock"}]})
     assert out_data["signal_strength"] == out0["signal_strength"]
     assert out_shock["signal_strength"] == pytest.approx(
         out0["signal_strength"] * 0.5)
@@ -501,6 +504,7 @@ def test_data_quality_gate_blocks_new_orders():
     pf = PortfolioAgent(bus, config)
     df = bars_frame([100.0, 100.5])
     ctx = {"agents": {"portfolio": pf}, "symbol": "X", "bars": df,
+           "execution_mode": "simulator",
            "features": {"vol20": 0.01},
            "signal": {"direction": "long", "signal_strength": 0.9},
            "data_quality": {"ok": False, "status": "degraded", "issues": {}}}
@@ -520,6 +524,7 @@ def test_clean_data_still_allows_orders():
     pf = PortfolioAgent(bus, config)
     df = bars_frame([100.0, 100.5])
     ctx = {"agents": {"portfolio": pf}, "symbol": "X", "bars": df,
+           "execution_mode": "simulator",
            "features": {"vol20": 0.01},
            "signal": {"direction": "long", "signal_strength": 0.9,
                       "families_agreeing": 2},
@@ -537,6 +542,7 @@ def test_missing_families_agreeing_is_fail_closed():
     rm = RiskManagerAgent(bus, config)
     pf = PortfolioAgent(bus, config)
     ctx = {"agents": {"portfolio": pf}, "symbol": "X",
+           "execution_mode": "simulator",
            "bars": bars_frame([100.0, 100.5]),
            "features": {"vol20": 0.01},
            "signal": {"direction": "long", "signal_strength": 0.9},
@@ -556,6 +562,7 @@ def test_risk_manager_reads_signal_strength_not_probability():
     pf = PortfolioAgent(bus, config)
     df = bars_frame([100.0, 100.5])
     ctx = {"agents": {"portfolio": pf}, "symbol": "X", "bars": df,
+           "execution_mode": "simulator",
            "features": {"vol20": 0.01},
            "signal": {"direction": "long", "confidence": 0.9,
                       "families_agreeing": 2},
@@ -575,6 +582,8 @@ def test_execution_fill_carries_cycle_for_duration():
                        "qty": 10.0, "ref_price": 100.0, "stop_dist": 0.02,
                        "signal_ts": "old"}
     ctx = {"agents": {"portfolio": pf}, "symbol": "X", "bars": df,
+           "execution_mode": "simulator",
+           "data_quality_contract": eligible_contract(),
            "cycle": 42, "time": "t", "bar_ts": "new"}
     out = ex.process(ctx)
     assert out["filled"] is True
