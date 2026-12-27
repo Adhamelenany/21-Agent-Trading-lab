@@ -15,6 +15,9 @@ import pandas as pd
 RC03_ELIGIBLE_CONTRACT = {
     "event_status": "new", "feed_finality": "final",
     "price_integrity": "valid", "mark_eligible": True,
+    # v1.5.2-RC-03.2: the acceptance fact is first-class.
+    "event_acceptance_eligible": True,
+    "attempt_conflict_state": "clear",
     "analysis_eligible": True, "entry_eligible": True,
     "freshness_eligible": True, "price_execution_eligible": True,
     "stop_evaluation_eligible": True, "calendar_trust": "not_applicable",

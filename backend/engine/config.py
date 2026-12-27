@@ -41,8 +41,8 @@ from dataclasses import dataclass, field, fields as dataclass_fields
 # under one semantics id. The v1.5.1 state migration is explicit
 # (engine.PREV_SEMANTICS): positions/ledger preserved, pending orders
 # cancelled (they predate the provenance contract).
-SEMANTICS_VERSION = ("v1.5.2-rc031-finality-tristate-quarantine-"
-                     "stop-gate-multiplier-path-a")
+SEMANTICS_VERSION = ("v1.5.2-rc032-quarantine-idempotency-"
+                     "attempt-conflict-truth-table-durable-evidence")
 
 # v1.5.2-RC-02 (spec P1-03 8.3): the CLOSED enum of operational execution
 # modes. source (what data we read) and execution_mode (how orders are
