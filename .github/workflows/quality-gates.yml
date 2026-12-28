@@ -32,7 +32,7 @@ jobs:
         run: python scripts/test_quality_lint.py
 
       - name: Gate 2 - source identity (blob SHA of every declared file)
-        run: python scripts/verify_source_identity.py
+        run: python scripts/verify_source_identity.py --verify
 
       - name: Gate 3 - full test suite (JUnit XML + transcript)
         run: |
