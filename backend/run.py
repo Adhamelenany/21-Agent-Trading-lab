@@ -46,6 +46,8 @@ v1.5.1 hardening (item 4): the loop body is extracted into
 latching, backoff, graceful checkpoint) is itself testable - the tests
 drive the same function main() runs, not a reimplementation of it.
 """
+import logging
+import logging.handlers
 import signal
 import threading
 import time
@@ -56,6 +58,25 @@ import uvicorn
 
 from api.server import create_app
 from engine.pipeline import build_engine
+
+
+def _setup_logging(log_dir="logs"):
+    """v1.6 (spec P1-2/P1-3): rotating operator log - capped size (10 MB
+    x 5 backups), no API keys or secrets are ever written (the key is
+    only compared inside the middleware, never logged)."""
+    import os
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+        fh = logging.handlers.RotatingFileHandler(
+            os.path.join(log_dir, "backend.log"),
+            maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8")
+        fmt = logging.Formatter(
+            "%(asctime)s %(levelname)s %(message)s")
+        fh.setFormatter(fmt)
+        logging.basicConfig(level=logging.INFO, handlers=[fh])
+    except OSError:
+        # read-only fs: keep console-only logging rather than failing
+        logging.basicConfig(level=logging.INFO)
 
 
 def supervised_loop(engine, stop, base_interval=None, on_exit=None):
@@ -139,28 +160,52 @@ def supervised_loop(engine, stop, base_interval=None, on_exit=None):
 
 
 def main():
+    _setup_logging()
     engine = build_engine()
+    # v1.6 (spec P1-2): the network-exposure guard - the same rule the
+    # API server enforces - checked BEFORE anything binds: a non-
+    # loopback host without an api_key is a REFUSED startup, not a
+    # warning (unauthenticated remote control was possible before).
+    from api.server import validate_network_exposure
+    problem = validate_network_exposure(engine.config)
+    if problem:
+        print("REFUSING TO START: " + problem)
+        logging.getLogger(__name__).error("startup refused: %s", problem)
+        raise SystemExit(2)
     stop = threading.Event()
-
-    def _handle_signal(signum, frame):
-        engine.journal("shutdown_signal", {"signal": str(signum)})
-        stop.set()
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            signal.signal(sig, _handle_signal)
-        except (ValueError, OSError):
-            pass  # not the main thread / unsupported platform
 
     threading.Thread(target=supervised_loop, daemon=True,
                      kwargs={"engine": engine, "stop": stop,
                              "on_exit": engine.shutdown}).start()
     host = getattr(engine.config, "api_host", "127.0.0.1")
     print(f"Quantitative Engine API -> http://{host}:8000  (docs at /docs)")
-    if host not in ("127.0.0.1", "localhost"):
-        print("WARNING: binding to a non-loopback interface - make sure this is intended (spec 5.7)")
+    logging.getLogger(__name__).info(
+        "backend starting: source=%s execution_mode=%s host=%s",
+        getattr(engine.config, "source", "-"),
+        getattr(engine.config, "execution_mode", "-"), host)
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        print("WARNING: binding to a non-loopback interface - the API key"
+              " requirement was verified at startup (spec 5.7 / P1-2)")
+    # v1.6 (spec P1-2): uvicorn runs as a SERVER OBJECT so the signal
+    # handler can request a graceful exit (drain requests -> shutdown
+    # event saves the paper state -> final engine checkpoint). The old
+    # uvicorn.run() install replaced uvicorn's own SIGTERM handler, so
+    # SIGTERM set the scheduler stop but never stopped the server.
+    uvi = uvicorn.Server(uvicorn.Config(
+        create_app(engine), host=host, port=8000, log_level="warning"))
+
+    def _handle_signal(signum, frame):
+        engine.journal("shutdown_signal", {"signal": str(signum)})
+        stop.set()               # scheduler loop exits -> engine.checkpoint
+        uvi.should_exit = True   # uvicorn drains and exits cleanly
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, _handle_signal)
+        except (ValueError, OSError):
+            pass  # not the main thread / unsupported platform
     try:
-        uvicorn.run(create_app(engine), host=host, port=8000, log_level="warning")
+        uvi.run()
     finally:
         stop.set()
         engine.shutdown()
