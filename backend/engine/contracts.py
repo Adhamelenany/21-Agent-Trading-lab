@@ -18,7 +18,11 @@ failures can never be mistaken for votes.
   ctx["bar_meta"]; analytical agents may read it but never relabel it
   (the v1.4 replay path used to rewrite source to "replay").
 """
+import hashlib
+import json
+import math
 import time
+from datetime import datetime, timezone
 
 from .validation import (_finite_int, _finite_num, _parse_ts_str,
                          _str_list)
@@ -43,6 +47,267 @@ CRITICAL_AGENTS = ("data_feed", "data_quality", "feature_engineer", "execution")
 # string equality. A configured block level blocks that level AND any
 # stronger one (block=medium blocks medium and high).
 CONFLICT_ORDER = {"low": 0, "medium": 1, "high": 2}
+
+
+# --------------------------------------------------------------------------
+# v1.5.2-RC032-PMRR (spec TIL-v1.5.2-RC032-PMRR-04 sec 4): THE CENTRAL
+# ATTEMPT-CONFLICT EVIDENCE CONTRACT. One producer (the Data Feed adapter /
+# the declaring provider), ONE validator (here), ONE canonical fingerprint
+# scheme - no consumer re-interprets the declaration in its own way.
+# --------------------------------------------------------------------------
+
+# the CLOSED enum of the attempt-conflict states. Anything outside it is
+# UNKNOWN downstream (fail-closed).
+ATTEMPT_CONFLICT_STATES = ("clear", "conflicted", "unknown",
+                           "resolved", "not_applicable")
+
+# the sources ALLOWED to declare not_applicable (the single-result source
+# contract): the internal adapters and the declared replay contract. An
+# external injection path can never grant itself not_applicable just by
+# sending single_result_contract=true (PMRR spec 4.3).
+TRUSTED_CONTRACT_SOURCES = ("simulator", "real",
+                            "declared_replay_single_result_contract")
+
+_SHA256_HEX = set("0123456789abcdef")
+
+
+def is_sha256_hex(value):
+    """PMRR spec 4.2: a fingerprint is a 64-char lowercase hex SHA-256."""
+    return (isinstance(value, str) and len(value) == 64
+            and all(c in _SHA256_HEX for c in value))
+
+
+def _parse_instant(value):
+    """Parse a declaration timestamp (epoch seconds or ISO-8601) into an
+    aware UTC datetime; None when unparseable."""
+    import pandas as _pd
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            if not math.isfinite(float(value)):
+                return None
+            return datetime.fromtimestamp(float(value), tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(value, str):
+        try:
+            ts = _pd.Timestamp(value)
+        except Exception:
+            return None
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("UTC")
+        return ts.to_pydatetime()
+    return None
+
+
+def canonical_payload_fingerprint(df, symbol=None, timeframe=None):
+    """PMRR spec 4.2: the SHA-256 fingerprint of the SERVED candle over a
+    CANONICAL representation: symbol identity, timeframe, the bar
+    timestamp and the OHLC (volume included when the source contract
+    carries it). NaN/Infinity are REFUSED (the function returns None ->
+    the declaration downstream is unknown, never a fingerprint of
+    non-finite data). Returns None on any structural failure."""
+    try:
+        if df is None or len(df) == 0:
+            return None
+        row = df.iloc[-1]
+        payload = {"symbol": None if symbol is None else str(symbol),
+                   "timeframe": None if timeframe is None else str(timeframe),
+                   "bar_ts": str(df.index[-1]) if len(df.index) else None}
+        for k in ("open", "high", "low", "close", "volume"):
+            if k not in df.columns:
+                continue
+            v = row.get(k)
+            if v is None:
+                payload[k] = None
+                continue
+            f = float(v)
+            if not math.isfinite(f):
+                return None
+            payload[k] = f
+        canonical = json.dumps(payload, sort_keys=True, allow_nan=False)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    except Exception:
+        return None
+
+
+def _attempt_pairs(decl):
+    """Extract the (attempt_id, payload_fingerprint) pairs from a
+    declaration: either the explicit `attempts` list of dicts or the
+    legacy parallel lists (paired by index, equal lengths required).
+    Returns (pairs, errors)."""
+    errors = []
+    attempts = decl.get("attempts")
+    if isinstance(attempts, list) and attempts:
+        pairs = []
+        for i, a in enumerate(attempts):
+            if not isinstance(a, dict):
+                errors.append(f"attempts[{i}] is not a dict")
+                continue
+            aid, fp = a.get("attempt_id"), a.get("payload_fingerprint")
+            if not isinstance(aid, str) or not aid.strip():
+                errors.append(f"attempts[{i}] attempt_id invalid")
+                continue
+            if not is_sha256_hex(fp):
+                errors.append(f"attempts[{i}] payload_fingerprint "
+                              "is not a 64-hex SHA-256")
+                continue
+            pairs.append((aid, fp))
+        return pairs, errors
+    ids = decl.get("attempt_ids") or []
+    fps = decl.get("payload_fingerprints") or []
+    if not isinstance(ids, (list, tuple)) or \
+            not isinstance(fps, (list, tuple)):
+        return [], ["attempt_ids/payload_fingerprints must be lists"]
+    ids = [i for i in ids if i is not None]
+    fps = [f for f in fps if f is not None]
+    if len(ids) != len(fps):
+        errors.append("attempt_ids and payload_fingerprints lengths differ")
+        return [], errors
+    pairs = []
+    for aid, fp in zip(ids, fps):
+        aid = str(aid)
+        if not aid.strip():
+            errors.append("an attempt_id is empty")
+            continue
+        if not is_sha256_hex(fp):
+            errors.append("a payload_fingerprint is not a 64-hex SHA-256")
+            continue
+        pairs.append((aid, str(fp)))
+    return pairs, errors
+
+
+def validate_attempt_conflict_evidence(decl, *, symbol, timeframe, bar_ts,
+                                       expected_fingerprint,
+                                       declared_replay=False):
+    """THE CENTRAL VALIDATOR (PMRR spec 4.2/4.3). Returns
+    (state, validation_errors, pairs, audit) where state is one of
+    ATTEMPT_CONFLICT_STATES - a deficient or non-matching declaration
+    becomes UNKNOWN (fail-closed), never clear, and the refusal reasons
+    travel in validation_errors for the audit trail.
+
+    Policy:
+    - missing declaration: declared replay -> not_applicable (the
+      documented single-result replay contract); otherwise unknown.
+    - non-dict declaration / unknown state value -> unknown.
+    - a known source + valid checked_at + matching event binding are
+      REQUIRED for every state (binding compares only declared fields -
+      a declaration that does not bind to THIS candle/symbol/timeframe
+      is corrupt evidence).
+    - clear: single_result_contract explicitly true, >=1 valid
+      (attempt_id, SHA-256 fingerprint) pair, and the declared
+      fingerprint must match the ACTUAL served payload (recomputed).
+    - conflicted: the source attempts and fingerprints are RETAINED
+      (>=1 valid pair required); never re-classified to clear.
+    - resolved: the chosen pair must exist AND the chosen fingerprint
+      must be the fingerprint of THAT attempt id AND must match the
+      payload actually delivered downstream.
+    - not_applicable: single_result_contract true AND a trusted source
+      contract (internal adapters / declared replay) - an untrusted
+      source becomes unknown.
+    - unknown: the default for absent/corrupt/failed evidence - never
+      upgraded automatically.
+    """
+    errors, audit = [], {}
+    if declared_replay and (decl is None or
+                            (isinstance(decl, dict) and
+                             decl.get("state") in (None, "not_applicable"))):
+        # the declared replay contract (execution_mode="replay"): the
+        # producer declares final-only, single-result frames - the mode
+        # is the declaration, never a guess from a missing field.
+        return ("not_applicable", [], [],
+                {"source": "declared_replay_single_result_contract"})
+    if decl is None:
+        return ("unknown", ["attempt_conflict_missing_declaration"], [],
+                {"source": None})
+    if not isinstance(decl, dict):
+        return ("unknown", ["attempt_conflict_not_a_dict"], [], {})
+    raw_state = decl.get("state")
+    source = decl.get("source")
+    audit["source"] = source if isinstance(source, str) else None
+    if raw_state not in ATTEMPT_CONFLICT_STATES or raw_state == "unknown":
+        if raw_state != "unknown":
+            errors.append(f"attempt_conflict_state_invalid: {raw_state!r}")
+        return ("unknown", errors, [], audit)
+    if not isinstance(source, str) or not source.strip():
+        errors.append("attempt_conflict_source_missing")
+    checked = decl.get("checked_at")
+    if _parse_instant(checked) is None:
+        errors.append("attempt_conflict_checked_at_unparseable")
+    # event binding: a DECLARED binding that does not match THIS event's
+    # symbol/timeframe/bar_ts is corrupt evidence (fail-closed).
+    for field, expected in (("symbol", symbol), ("timeframe", timeframe),
+                            ("bar_ts", bar_ts)):
+        declared = decl.get(field)
+        if declared is None or expected is None:
+            continue
+        if field == "bar_ts":
+            d_i, e_i = _parse_instant(declared), _parse_instant(expected)
+            if d_i is not None and e_i is not None:
+                if d_i != e_i:
+                    errors.append(f"attempt_conflict_{field}_mismatch")
+                continue
+        if str(declared) != str(expected):
+            errors.append(f"attempt_conflict_{field}_mismatch")
+    pairs, pair_errors = _attempt_pairs(decl)
+    errors.extend(pair_errors)
+    audit["attempt_ids"] = [p[0] for p in pairs]
+    audit["payload_fingerprints"] = [p[1] for p in pairs]
+    if raw_state == "clear":
+        if decl.get("single_result_contract") is not True:
+            errors.append("attempt_conflict_clear_without_"
+                          "single_result_contract")
+        if not pairs:
+            errors.append("attempt_conflict_clear_without_attempts")
+        elif expected_fingerprint is None:
+            errors.append("attempt_conflict_fingerprint_extraction_failed")
+        elif expected_fingerprint not in [p[1] for p in pairs]:
+            errors.append("attempt_conflict_fingerprint_mismatch")
+        if errors:
+            return ("unknown", errors, pairs, audit)
+        return ("clear", [], pairs, audit)
+    if raw_state == "conflicted":
+        # retain the source attempts; a conflicted declaration without
+        # any valid attempt pair, with an unknown source, an unparseable
+        # checked_at or a mismatched event binding is corrupt evidence
+        # -> unknown (fail-closed), never a "valid" conflicted verdict.
+        if not pairs:
+            errors.append("attempt_conflict_conflicted_without_attempts")
+        if errors:
+            return ("unknown", errors, pairs, audit)
+        return ("conflicted", [], pairs, audit)
+    if raw_state == "resolved":
+        chosen_id = decl.get("chosen_attempt_id")
+        chosen_fp = decl.get("chosen_payload_fingerprint")
+        if not isinstance(chosen_id, str) or not chosen_id.strip():
+            errors.append("attempt_conflict_resolved_without_chosen_id")
+        if not is_sha256_hex(chosen_fp):
+            errors.append("attempt_conflict_resolved_fingerprint_invalid")
+        pair_map = dict(pairs)
+        if isinstance(chosen_id, str) and chosen_id in pair_map:
+            if chosen_fp != pair_map[chosen_id]:
+                errors.append("attempt_conflict_resolved_pair_mismatch")
+        elif isinstance(chosen_id, str):
+            errors.append("attempt_conflict_resolved_unknown_attempt_id")
+        if expected_fingerprint is None:
+            errors.append("attempt_conflict_fingerprint_extraction_failed")
+        elif chosen_fp != expected_fingerprint:
+            errors.append("attempt_conflict_resolved_payload_mismatch")
+        if errors:
+            return ("unknown", errors, pairs, audit)
+        return ("resolved", [], pairs, audit)
+    if raw_state == "not_applicable":
+        if decl.get("single_result_contract") is not True:
+            errors.append("attempt_conflict_not_applicable_without_"
+                          "single_result_contract")
+        if source not in TRUSTED_CONTRACT_SOURCES:
+            errors.append("attempt_conflict_not_applicable_source_untrusted")
+        if errors:
+            return ("unknown", errors, pairs, audit)
+        return ("not_applicable", [], pairs, audit)
+    errors.append("attempt_conflict_state_unhandled")
+    return ("unknown", errors, pairs, audit)
 
 
 class DataQualityState:

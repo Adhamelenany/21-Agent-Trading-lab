@@ -53,18 +53,16 @@ If the envelope is ever stripped or malformed, DQ classifies the state
 as UNKNOWN (fail-closed) - the absence of a declaration is never read
 as "no conflict".
 """
-import hashlib
-import json as _json
 import time as _t
 
 from ..base_agent import BaseAgent
+from ..contracts import (ATTEMPT_CONFLICT_STATES,
+                         canonical_payload_fingerprint)
 from ..data.simulator import MarketSimulator
 from ..data.realfeed import RealDataFeed
 
-# v1.5.2-RC-03.2 (spec 6.2 rule 3): the CLOSED enum of the attempt-
-# conflict states. Anything outside it is UNKNOWN downstream.
-ATTEMPT_CONFLICT_STATES = ("clear", "conflicted", "unknown",
-                           "resolved", "not_applicable")
+# ATTEMPT_CONFLICT_STATES is imported from engine.contracts above - the
+# single definition of the closed enum (PMRR spec 4).
 
 
 class DataFeedAgent(BaseAgent):
@@ -80,43 +78,46 @@ class DataFeedAgent(BaseAgent):
         self.frames = {}          # symbol -> latest RAW bars (incl. forming row)
         self.last_final_ts = {}   # symbol -> last FINAL bar timestamp served
 
-    def _payload_fingerprint(self, df):
-        """RC032-P0-03: the SHA-256 fingerprint of the served candle's
-        payload (the last row's OHLCV identity) - the proof the
-        attempt-conflict declaration refers to THIS data."""
-        try:
-            row = df.iloc[-1]
-            payload = {k: (None if row.get(k) is None else float(row[k]))
-                       for k in ("open", "high", "low", "close", "volume")
-                       if k in df.columns}
-            payload["index"] = str(df.index[-1]) if len(df.index) else None
-            return hashlib.sha256(_json.dumps(
-                payload, sort_keys=True, default=str).encode()).hexdigest()
-        except Exception:
-            return None
+    def _payload_fingerprint(self, df, symbol=None, timeframe=None):
+        """RC032-P0-03 / PMRR spec 4.2: the SHA-256 fingerprint of the
+        served candle's payload over the SHARED canonical scheme (engine.
+        contracts.canonical_payload_fingerprint): symbol + timeframe +
+        bar timestamp + OHLC(V). Non-finite OHLCV is REFUSED (None) -
+        a NaN candle can never produce a valid fingerprint, so its
+        declaration becomes unknown downstream (fail-closed)."""
+        return canonical_payload_fingerprint(df, symbol=symbol,
+                                             timeframe=timeframe)
 
-    def _attempt_conflict_envelope(self, df, source):
-        """RC032-P0-03 6.2: the OWNER's declaration. This adapter's
-        documented contract is ONE trusted payload per request, so the
-        declared state is "clear" WITH PROOF (attempt id + payload
-        fingerprint) - never an implicit default from a missing field.
-        A provider-declared history (injection path) is validated and
-        passed through verbatim."""
+    def _attempt_conflict_envelope(self, df, source, symbol=None,
+                                   timeframe=None):
+        """RC032-P0-03 6.2 / PMRR spec 4.4 rule 4: the OWNER's
+        declaration. This adapter's documented contract is ONE trusted
+        payload per request, so the declared state is "clear" WITH
+        PROOF (attempt id + payload fingerprint + the event binding:
+        symbol/timeframe/bar_ts) - never an implicit default from a
+        missing field. The fingerprint uses the SHARED canonical scheme
+        so DQ can recompute and MATCH it against the payload actually
+        delivered. A provider-declared history (injection path) is
+        validated and passed through verbatim."""
         attempt_id = None
         try:
             attempt_id = f"{df.index[-1]}" if len(df.index) else None
         except Exception:
             attempt_id = None
+        fp = self._payload_fingerprint(df, symbol=symbol,
+                                       timeframe=timeframe)
         return {"state": "clear",
                 "source": source,
                 "checked_at": _t.time(),
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "bar_ts": attempt_id,
                 "attempt_ids": ([attempt_id] if attempt_id else []),
-                "payload_fingerprints": ([fp] if (fp :=
-                    self._payload_fingerprint(df)) else []),
+                "payload_fingerprints": ([fp] if fp else []),
                 "single_result_contract": True}
 
     def _envelope(self, sym, df, source, venue, is_final=True, note=None,
-                  attempt_conflict=None):
+                  attempt_conflict=None, declared_replay=False):
         ts = df.index[-1] if len(df) else None
         meta = {"symbol": sym,
                 "timeframe": f"{self.config.bar_minutes:g}m",
@@ -129,16 +130,51 @@ class DataFeedAgent(BaseAgent):
                 "volume_type": self.config.volume_type_for(sym)}
         if note:
             meta["note"] = note
-        # RC032-P0-03: the attempt-conflict declaration travels in EVERY
-        # envelope - a provider-declared history wins (validated against
-        # the closed enum); otherwise the adapter declares its own
-        # single-attempt contract with proof.
-        if isinstance(attempt_conflict, dict) and \
-                attempt_conflict.get("state") in ATTEMPT_CONFLICT_STATES:
-            meta["attempt_conflict"] = attempt_conflict
-        else:
+        # ------------------------------------------------------------------
+        # RC032-P0-03 / PMRR spec 4.4 (rules 2-4): the attempt-conflict
+        # declaration travels in EVERY envelope.
+        # - a provider-declared dict with a state in the CLOSED enum is
+        #   passed through VERBATIM (the adapter never re-interprets it;
+        #   DQ + the central validator enforce the contract);
+        # - a PRESENT but malformed declaration (unknown state, non-dict)
+        #   is NEVER replaced by an internal clear - it becomes UNKNOWN
+        #   with the rejection reason recorded (fail-closed);
+        # - an ABSENT declaration on the adapter's OWN documented
+        #   single-result paths (simulator / real feed / a DECLARED
+        #   replay) is the owner's clear WITH PROOF; on an UNDECLARED
+        #   injection path the absence of a declaration is UNKNOWN -
+        #   never an implicit "no conflict".
+        # ------------------------------------------------------------------
+        tf = f"{self.config.bar_minutes:g}m"
+        if isinstance(attempt_conflict, dict):
+            if attempt_conflict.get("state") in ATTEMPT_CONFLICT_STATES:
+                meta["attempt_conflict"] = attempt_conflict
+            else:
+                src = attempt_conflict.get("source")
+                meta["attempt_conflict"] = {
+                    "state": "unknown",
+                    "source": src if isinstance(src, str) else None,
+                    "validation_errors": [
+                        "external_declaration_state_invalid: "
+                        f"{attempt_conflict.get('state')!r}"]}
+        elif attempt_conflict is not None:
+            meta["attempt_conflict"] = {
+                "state": "unknown", "source": None,
+                "validation_errors": ["external_declaration_not_a_dict"]}
+        elif declared_replay:
             meta["attempt_conflict"] = self._attempt_conflict_envelope(
-                df, source)
+                df, source, symbol=sym, timeframe=tf)
+        elif source in ("simulator", "real"):
+            meta["attempt_conflict"] = self._attempt_conflict_envelope(
+                df, source, symbol=sym, timeframe=tf)
+        else:
+            # undeclared injection/replay path: no declaration was
+            # provided and this source has no documented single-result
+            # contract - UNKNOWN, never clear (PMRR spec 4.4 rule 3).
+            meta["attempt_conflict"] = {
+                "state": "unknown", "source": source,
+                "validation_errors": ["missing_declaration_"
+                                      "injection_path"]}
         if source == "simulator":
             meta["time_acceleration"] = (
                 f"1 simulated {self.config.bar_minutes:g}m bar per "
@@ -160,7 +196,10 @@ class DataFeedAgent(BaseAgent):
                                   ctx.get("meta_venue", "injected"),
                                   is_final=ctx.get("meta_is_final", True),
                                   attempt_conflict=ctx.get(
-                                      "attempt_conflict"))
+                                      "attempt_conflict"),
+                                  declared_replay=(
+                                      ctx.get("execution_mode")
+                                      == "replay"))
             ctx["bar_meta"] = meta
             return {"agent": "data_feed", "symbol": sym, "source": meta_src,
                     "rows": int(len(df)), "price": float(df["close"].iloc[-1]),
