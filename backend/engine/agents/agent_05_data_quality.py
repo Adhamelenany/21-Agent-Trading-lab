@@ -62,7 +62,8 @@ from datetime import datetime, timezone
 import pandas as pd
 
 from ..base_agent import BaseAgent
-from ..contracts import DataQualityState
+from ..contracts import (DataQualityState, canonical_payload_fingerprint,
+                         validate_attempt_conflict_evidence)
 from ..sessions import (session_context, session_assessment,
                         last_expected_session_close)
 
@@ -96,7 +97,8 @@ class DataQualityAgent(BaseAgent):
         """Explicit re-validation (never called implicitly)."""
         self.states[symbol] = DataQualityState(symbol)
 
-    def _eligibility_contract(self, ctx, st, issues, status, rows_in, rows_out):
+    def _eligibility_contract(self, ctx, st, issues, status, rows_in, rows_out,
+                              served_fingerprint=None):
         """v1.5.2-RC-02 (spec 4 + 5.3 Phase D): the EXPLICIT eligibility
         contract for this cycle's candle - the state dictionary the spec
         section 4 mandates. The DEFAULT for mark_eligible is False: a
@@ -198,48 +200,28 @@ class DataQualityAgent(BaseAgent):
         # missing envelope. It is the DECLARED mode that unlocks it,
         # never a guess from a missing field.
         ac = ctx.get("attempt_conflict")
-        ac_state, ac_source = None, None
-        ac_attempt_ids, ac_fingerprints = [], []
-        if isinstance(ac, dict):
-            raw_state = ac.get("state")
-            ac_source = ac.get("source")
-            ids = ac.get("attempt_ids") or []
-            fps = ac.get("payload_fingerprints") or []
-            if isinstance(ids, (list, tuple)):
-                ac_attempt_ids = [str(i)[:60] for i in ids if i is not None]
-            if isinstance(fps, (list, tuple)):
-                ac_fingerprints = [str(f)[:60] for f in fps if f is not None]
-            if raw_state == "clear":
-                ac_state = "clear"
-            elif raw_state == "conflicted":
-                ac_state = "conflicted"
-            elif raw_state == "resolved":
-                # resolved REQUIRES the chosen attempt id AND the chosen
-                # payload fingerprint, AND the fingerprint must MATCH a
-                # declared attempt fingerprint (spec 6.2 rule 8: the
-                # chosen result is the one actually used). An unproven
-                # resolution is UNKNOWN (fail-closed).
-                fps_l = [str(f)[:60] for f in (ac.get(
-                    "payload_fingerprints") or []) if f is not None]
-                if ac.get("chosen_attempt_id") and \
-                        ac.get("chosen_payload_fingerprint") and \
-                        str(ac["chosen_payload_fingerprint"])[:60] in fps_l:
-                    ac_state = "resolved"
-                else:
-                    ac_state = "unknown"
-            elif raw_state == "not_applicable":
-                ac_state = ("not_applicable"
-                            if ac.get("single_result_contract") is True
-                            else "unknown")
-            else:
-                ac_state = "unknown"
-        elif is_replay:
-            ac_state = "not_applicable"
-            ac_source = "declared_replay_single_result_contract"
-        else:
-            # missing / wrong type: the absence of a declaration is
-            # UNKNOWN - never clear, never False (spec 6.2 rule 4).
-            ac_state = "unknown"
+        # ------------------------------------------------------------------
+        # v1.5.2-RC032-PMRR (spec TIL-v1.5.2-RC032-PMRR-04 sec 4): the
+        # CENTRAL AttemptConflictEvidence validator - one definition of
+        # the acceptance policy, shared by every consumer. DQ recomputes
+        # the canonical fingerprint of the SERVED payload (the frame as
+        # it arrived, before any repair) and the validator proves the
+        # declaration against it: a deficient or non-matching clear/
+        # resolved becomes UNKNOWN (fail-closed), a malformed external
+        # declaration is never upgraded, and an untrusted source can
+        # never grant itself not_applicable.
+        # ------------------------------------------------------------------
+        ac_timeframe = ctx.get("timeframe") or \
+            f"{self.config.bar_minutes:g}m"
+        ac_state, ac_validation_errors, ac_pairs, ac_audit = \
+            validate_attempt_conflict_evidence(
+                ac, symbol=ctx.get("symbol"), timeframe=ac_timeframe,
+                bar_ts=ctx.get("bar_ts"),
+                expected_fingerprint=served_fingerprint,
+                declared_replay=is_replay)
+        ac_source = ac_audit.get("source")
+        ac_attempt_ids = ac_audit.get("attempt_ids", [])
+        ac_fingerprints = ac_audit.get("payload_fingerprints", [])
         conflict_reasons = []
         if ac_state in ("conflicted", "unknown"):
             conflict_reasons.append(f"attempt_conflict_{ac_state}")
@@ -254,16 +236,26 @@ class DataQualityAgent(BaseAgent):
         reasons.extend(conflict_reasons)
         event_acceptance_eligible = not reasons
         mark_eligible = not reasons
-        analysis_eligible = (event_status == "new"
+        # ---- v1.5.2-RC032-PMRR (spec sec 5.2): THE UNIFIED TRUTH TABLE.
+        # analysis_eligible and entry_eligible are now DERIVED FROM the
+        # acceptance verdict - an event that failed acceptance (incl. an
+        # unresolved attempt conflict) is NEVER analysis-eligible and
+        # NEVER entry-eligible, no matter how clean the rest of the
+        # candle looks. The old contradiction (acceptance NO while
+        # analysis YES) is closed.
+        analysis_eligible = (event_acceptance_eligible
+                             and event_status == "new"
                              and price_integrity == "valid"
                              and feed_finality == "final"
                              and rows_out > 0)
         # entry_eligible is the INDEPENDENT decision gate handed to the
         # risk manager (spec 5.3 Phase G): a new EXPOSURE decision may be
-        # born only from a provable calendar AND clean data.
+        # born only from a provable calendar AND clean data - and only
+        # after the event itself was accepted.
         entry_eligible = (analysis_eligible
                           and st.severity != "blocked"
-                          and st.calendar_trust in ("verified", "not_applicable"))
+                          and st.calendar_trust in ("verified",
+                                                    "not_applicable"))
         if analysis_eligible and st.severity == "blocked":
             reasons.append("entry_dq_blocked")
         if analysis_eligible and st.calendar_trust not in (
@@ -339,6 +331,25 @@ class DataQualityAgent(BaseAgent):
                     "calendar_trust": st.calendar_trust,
                     "session_state": st.session_state,
                     "reason_codes": sorted(set(reasons)),
+                    # RC032-PMRR spec 5.3: the SEPARATED reason lists -
+                    # each permission cites its own refusal reasons and
+                    # no list stands in for another.
+                    "acceptance_reason_codes": sorted(set(reasons)),
+                    "analysis_reason_codes": sorted(set(
+                        list(reasons) +
+                        ([] if analysis_eligible else
+                         (["price_integrity_unknown"]
+                          if price_integrity == "unknown" else [])))),
+                    "entry_reason_codes": sorted(set(
+                        list(reasons) +
+                        ([] if entry_eligible else
+                         (["entry_dq_blocked"]
+                          if analysis_eligible and st.severity == "blocked"
+                          else []) +
+                         ([f"entry_calendar_{st.calendar_trust}"]
+                          if analysis_eligible and st.calendar_trust
+                          not in ("verified", "not_applicable")
+                          else [])))),
                     # RC03-P0-01 3.4: the execution refusal reasons are a
                     # SEPARATE list - a mark/entry refusal reason must not
                     # be confused with an execution refusal reason.
@@ -365,7 +376,14 @@ class DataQualityAgent(BaseAgent):
                     "attempt_conflict_source": ac_source,
                     "attempt_conflict_attempt_ids": ac_attempt_ids,
                     "attempt_conflict_payload_fingerprints":
-                        ac_fingerprints}
+                        ac_fingerprints,
+                    # RC032-PMRR spec 4.3: the validator's refusal
+                    # reasons are first-class audit facts - a deficient
+                    # declaration is explainable, never silently downgraded.
+                    "attempt_conflict_validation_errors":
+                        list(ac_validation_errors),
+                    "attempt_conflict_served_fingerprint":
+                        served_fingerprint}
         ctx["data_quality_contract"] = contract
         # RC032 spec 18: the per-symbol contract is a health fact.
         self.last_contracts[str(ctx.get("symbol", "?"))] = contract
@@ -387,6 +405,15 @@ class DataQualityAgent(BaseAgent):
     def process(self, ctx):
         df = ctx["bars"]
         rows_in = len(df)
+        # v1.5.2-RC032-PMRR (spec sec 4.3): the canonical fingerprint of
+        # the SERVED payload - computed on the frame AS IT ARRIVED,
+        # before any repair or drop, over the SHARED scheme the Data
+        # Feed used to declare its attempt evidence. The central
+        # validator proves the declaration against THIS fingerprint.
+        served_fingerprint = canonical_payload_fingerprint(
+            df, symbol=ctx.get("symbol"),
+            timeframe=ctx.get("timeframe") or
+            f"{self.config.bar_minutes:g}m")
         st = self.state_for(ctx.get("symbol", "?"))
         issues = {"nan_rows": 0, "bad_prices": 0, "ohlc_violations": 0,
                   "bad_volume": 0, "duplicate_ts": 0, "non_monotonic": 0,
@@ -412,7 +439,8 @@ class DataQualityAgent(BaseAgent):
             ctx["data_quality_state"] = st.to_dict()
             # v1.5.2-RC-02: an empty frame is NEVER mark/analysis/entry
             # eligible (the contract default is False - spec 5.3 Phase D).
-            self._eligibility_contract(ctx, st, issues, "empty", rows_in, 0)
+            self._eligibility_contract(ctx, st, issues, "empty", rows_in, 0,
+                                       served_fingerprint=served_fingerprint)
             return {"agent": "data_quality", "rows_in": int(rows_in),
                     "rows_out": 0, "issues": issues, "status": "empty"}
 
@@ -638,7 +666,8 @@ class DataQualityAgent(BaseAgent):
         # v1.5.2-RC-02 (spec 5.3 Phase D): the explicit eligibility
         # contract travels with the cycle (mark/analysis/entry gates).
         self._eligibility_contract(ctx, st, issues, status, rows_in,
-                                   len(df))
+                                   len(df),
+                                   served_fingerprint=served_fingerprint)
         return {"agent": "data_quality", "rows_in": int(rows_in),
                 "rows_out": int(len(df)), "issues": issues,
                 "status": status, "severity": st.severity}
