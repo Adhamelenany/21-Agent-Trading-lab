@@ -1,71 +1,155 @@
-// v1.5 (spec 5.7): when the backend has api_key set, the dashboard must
-// send the SAME header the middleware checks. The key comes from the
-// environment at build time (NEXT_PUBLIC_API_KEY) - never hard-coded.
+// lib/api.js - the ONLY place the dashboard talks to the backend.
+//
+// v1.6 (Developer 3, spec P0-2 / P1-2):
+// - every request has a TIMEOUT (AbortController, 10s): a hung backend
+//   surfaces as "timeout", not as an eternal spinner;
+// - every error is normalized through the unified backend envelope
+//   { error: { code, reason, message } } with the legacy `detail` as
+//   fallback - the UI renders one string, never internals;
+// - the optional X-API-Key for protected deployments is entered by the
+//   user at runtime (stored in sessionStorage) - it is NEVER baked into
+//   the bundle via NEXT_PUBLIC_* (a NEXT_PUBLIC value ships to every
+//   browser; secrets must not live there).
+
+const TIMEOUT_MS = 10000;
+
+export function getApiKey() {
+  try { return window.sessionStorage.getItem("lab_api_key") || ""; }
+  catch { return ""; }
+}
+
+export function setApiKey(key) {
+  try {
+    if (key) window.sessionStorage.setItem("lab_api_key", key);
+    else window.sessionStorage.removeItem("lab_api_key");
+  } catch { /* storage unavailable */ }
+}
+
 function authHeaders() {
-  const key = typeof process !== "undefined" ? process.env.NEXT_PUBLIC_API_KEY : null;
+  const key = getApiKey();
   return key ? { "X-API-Key": key } : {};
 }
 
-async function check(res) {
+async function call(path, options = {}) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
+  let res;
+  try {
+    res = await fetch(path, { ...options, signal: ctrl.signal });
+  } catch (e) {
+    if (e && e.name === "AbortError")
+      throw new Error("request timeout - backend did not answer in " + TIMEOUT_MS / 1000 + "s");
+    throw new Error("backend unreachable - start it with: cd backend && python run.py");
+  } finally {
+    clearTimeout(t);
+  }
   if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
+    let msg = `HTTP ${res.status}`;
     try {
       const j = await res.json();
-      if (j?.detail) detail = j.detail;
+      // unified envelope first, legacy detail second
+      if (j?.error?.message) msg = j.error.message;
+      else if (j?.detail) msg = typeof j.detail === "string"
+        ? j.detail : JSON.stringify(j.detail);
     } catch { /* non-JSON error body */ }
-    throw new Error(detail);
+    throw new Error(msg);
   }
   return res.json();
 }
 
 export async function fetchState() {
-  const r = await fetch("/api/state", { cache: "no-store" });
-  return check(r);
+  return call("/api/state", { cache: "no-store" });
+}
+
+export async function fetchHealth() {
+  return call("/api/health", { cache: "no-store" });
 }
 
 export async function setSource(source) {
-  const r = await fetch("/api/config", {
+  return call("/api/config", {
     method: "POST",
     headers: { "Content-Type": "application/json", ...authHeaders() },
     body: JSON.stringify({ source }),
   });
-  return check(r);
 }
 
 export async function runCycles(n) {
-  const r = await fetch(`/api/cycles/${n}`, { method: "POST", headers: authHeaders() });
-  return check(r);
+  return call(`/api/cycles/${n}`, { method: "POST", headers: authHeaders() });
 }
 
-// v1.3: optional bars/modes (replay, out_of_sample, walk_forward,
-// monte_carlo); the backend maps non-replay modes onto the Research
-// Validation Lab suite, so one request can start both threads.
+// v1.6: the response now carries run identity (run_id, state) - the
+// caller can label every result with the run it belongs to.
 export async function startBacktest(bars, modes) {
   const body = {};
   if (bars) body.bars = bars;
   if (modes) body.modes = modes;
-  const r = await fetch("/api/backtest", {
+  return call("/api/backtest", {
     method: "POST",
     headers: { "Content-Type": "application/json", ...authHeaders() },
     body: JSON.stringify(body),
   });
-  return check(r);
 }
 
 export async function backtestStatus() {
-  const r = await fetch("/api/backtest/status", { cache: "no-store" });
-  return check(r);
+  return call("/api/backtest/status", { cache: "no-store" });
 }
 
-// v1.3: the Research Validation Lab (ablation, walk-forward, Monte Carlo,
-// cost stress, regime breakdown) runs on an isolated agent copy in its own
-// background thread; the panel polls it the same way as the backtest.
 export async function startResearch() {
-  const r = await fetch("/api/research", { method: "POST", headers: authHeaders() });
-  return check(r);
+  return call("/api/research", { method: "POST", headers: authHeaders() });
 }
 
 export async function researchStatus() {
-  const r = await fetch("/api/research/status", { cache: "no-store" });
-  return check(r);
+  return call("/api/research/status", { cache: "no-store" });
+}
+
+export async function clearSafeMode(operator, reason) {
+  return call("/api/safe_mode/clear", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify({ operator, reason }),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Paper trading (spec P1-1) - the isolated virtual account
+// ---------------------------------------------------------------------------
+
+export async function paperState() {
+  return call("/api/paper/state", { cache: "no-store" });
+}
+
+export async function paperOrder({ symbol, side, qty, reduceOnly, clientOrderId }) {
+  return call("/api/paper/order", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify({
+      symbol, side, qty,
+      reduce_only: !!reduceOnly,
+      client_order_id: clientOrderId || null,
+    }),
+  });
+}
+
+export async function paperKill(reason, operator = "dashboard") {
+  return call("/api/paper/kill", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify({ operator, reason }),
+  });
+}
+
+export async function paperKillClear(reason, operator = "dashboard") {
+  return call("/api/paper/kill/clear", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify({ operator, reason }),
+  });
+}
+
+export async function paperReconcile() {
+  return call("/api/paper/reconcile", { method: "POST", headers: authHeaders() });
+}
+
+export async function paperAudit() {
+  return call("/api/paper/audit", { cache: "no-store" });
 }
