@@ -152,7 +152,8 @@ class PortfolioAgent(BaseAgent):
                        # FIC-09 11.2: the price-model inputs travel into
                        # the ledger so the smoke run recomputes the fill
                        # price and the commission from INDEPENDENT inputs.
-                       "ref_price", "slippage_bps", "commission_bps",
+                       "ref_price", "slippage_bps", "spread_bps",
+                       "commission_bps",
                        "cost_multiplier")}
         cur = pos["qty"]
         fill_ts = fill.get("time")
