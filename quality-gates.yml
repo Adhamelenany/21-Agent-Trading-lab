@@ -1,0 +1,54 @@
+name: quality-gates
+
+# RC-03.2 quarantine-verification closure gates (branch research-integrity-rc032).
+# Order matters: cheap identity checks first, then the full suite, then the
+# durability harness. A gate failure fails the whole job (fail-closed).
+on:
+  push:
+    branches: [research-integrity-rc032]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  quality-gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pytest-metadata pytest-json-report httpx
+
+      - name: Gate 1 - test quality lint (no vacuous/bare-true assertions)
+        run: python scripts/test_quality_lint.py
+
+      - name: Gate 2 - source identity (blob SHA of every declared file)
+        run: python scripts/verify_source_identity.py
+
+      - name: Gate 3 - full test suite (JUnit XML + transcript)
+        run: |
+          python -m pytest backend/tests -v \
+            --junitxml=docs/evidence/pytest-rc032.xml \
+            | tee docs/evidence/pytest-rc032-final.log
+
+      - name: Gate 4 - negative smoke (quarantine durability / idempotency)
+        run: python scripts/negative_smoke_rc032.py
+
+      - name: Upload evidence artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc032-evidence
+          path: |
+            docs/evidence/pytest-rc032.xml
+            docs/evidence/pytest-rc032-final.log
+          if-no-files-found: warn
