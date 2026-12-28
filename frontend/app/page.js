@@ -6,13 +6,19 @@ import AgentsTable from "../components/AgentsTable";
 import SignalsPanel from "../components/SignalsPanel";
 import PortfolioPanel from "../components/PortfolioPanel";
 import BacktestPanel from "../components/BacktestPanel";
-import { fetchState, setSource, runCycles } from "../lib/api";
+import OpsPanel from "../components/OpsPanel";
+import PaperPanel from "../components/PaperPanel";
+import { fetchState, setSource, runCycles, getApiKey, setApiKey } from "../lib/api";
 
 export default function Home() {
   const [state, setState] = useState(null);
   const [selected, setSelected] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
+  const [keyInput, setKeyInput] = useState("");
+  const [keySaved, setKeySaved] = useState(false);
+
+  useEffect(() => { setKeyInput(getApiKey()); }, []);
 
   const load = useCallback(async () => {
     try {
@@ -20,7 +26,8 @@ export default function Home() {
       setState(data);
       setError(null);
     } catch (e) {
-      setError("Backend offline - start it with: cd backend && python run.py");
+      setError("Backend offline - start it with: cd backend && python run.py (" +
+        String(e.message || e) + ")");
     }
   }, []);
 
@@ -52,6 +59,13 @@ export default function Home() {
     setBusy(false);
   }
 
+  function saveKey() {
+    setApiKey(keyInput.trim());
+    setKeySaved(true);
+    setTimeout(() => setKeySaved(false), 2000);
+    load();
+  }
+
   const symbols = state?.symbols || [];
   const sym = symbols[selected] || symbols[0];
 
@@ -60,7 +74,10 @@ export default function Home() {
       <header className="header">
         <div>
           <h1>Quantitative Engine</h1>
-          <p className="sub">21-agent quantitative trading lab - cycle {state?.cycle ?? 0} - source: {state?.source ?? "-"}</p>
+          <p className="sub">
+            21-agent quantitative trading lab - cycle {state?.cycle ?? 0} -
+            source: {state?.source ?? "-"} - mode: {state?.execution_mode ?? "-"}
+          </p>
         </div>
         <div className="controls">
           {["simulator", "real"].map((s) => (
@@ -77,6 +94,16 @@ export default function Home() {
       {error && <div className="banner error">{error}</div>}
       {!state && !error && <div className="banner">Loading engine state...</div>}
 
+      <div className="keybar">
+        <span className="minor">
+          API key (only needed when the backend has one configured; kept in
+          this browser session, never bundled into the app):
+        </span>
+        <input type="password" placeholder="X-API-Key" value={keyInput}
+          onChange={(e) => setKeyInput(e.target.value)} />
+        <button className="btn" onClick={saveKey}>{keySaved ? "saved" : "save"}</button>
+      </div>
+
       {state && (
         <>
           <div className="symbol-tabs">
@@ -91,12 +118,16 @@ export default function Home() {
             ))}
           </div>
 
+          <OpsPanel state={state} />
+
           <div className="grid">
             <PriceChart symbol={sym} candles={state.candles[sym]} signal={state.signals[sym]} />
             <SignalsPanel votes={state.agents} signal={state.signals[sym]} symbol={sym} />
           </div>
 
           <PortfolioPanel portfolio={state.portfolio} report={state.report} health={state.health} />
+
+          <PaperPanel symbols={symbols} />
 
           <BacktestPanel />
 

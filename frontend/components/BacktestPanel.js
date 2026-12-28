@@ -15,6 +15,8 @@ import { startBacktest, backtestStatus, researchStatus } from "../lib/api";
  */
 export default function BacktestPanel() {
   const [running, setRunning] = useState(false);
+  const [run, setRun] = useState(null);          // v1.6: run identity (P0-2)
+  const [busyNote, setBusyNote] = useState(null);
   const [error, setError] = useState(null);
   const [result, setResult] = useState(null);
   const [research, setResearch] = useState(null);
@@ -28,6 +30,8 @@ export default function BacktestPanel() {
     try {
       const st = await backtestStatus();
       setRunning(st.running);
+      setRun(st.run || null);
+      setBusyNote(st.state === "busy" ? "engine busy - another run is in progress" : null);
       setError(st.error || null);
       setResult(st.result || null);
       if (!st.running && timer.current) {
@@ -61,17 +65,25 @@ export default function BacktestPanel() {
 
   async function onRun() {
     setError(null);
+    setBusyNote(null);
     try {
       // "replay" always runs; the validation modes map to the research suite
       // on the server side (one request can start both background threads).
       const modes = validate
         ? ["replay", "out_of_sample", "walk_forward", "monte_carlo"]
         : ["replay"];
-      await startBacktest(1500, modes);
-      setRunning(true);
+      const started = await startBacktest(1500, modes);
+      // v1.6 (P0-2): an already-running job is REFUSED server-side - the
+      // old result is never silently presented as the new run's outcome
+      if (started.ok === false) {
+        setBusyNote(started.detail || "a backtest is already running");
+        setRunning(true);
+      } else {
+        setRunning(true);
+      }
       if (!timer.current) timer.current = setInterval(poll, 2000);
       poll();
-      if (validate) {
+      if (validate && started.research_started !== false) {
         setResearchRunning(true);
         if (!rtimer.current) rtimer.current = setInterval(pollResearch, 2500);
         pollResearch();
@@ -81,11 +93,15 @@ export default function BacktestPanel() {
     }
   }
 
-  const bt = result?.portfolio || {};
+  const res0 = result?.engine_result || result;   // v1.6 shape with fallback
+  const bt = res0?.portfolio || res0 || {};
   const s = bt.strategy || {};
   const b = bt.buy_hold || {};
   const beats = bt.comparison?.beats_buy_hold;
   const mix = bt.signal_mix || {};
+  const ident = result?.semantics_version
+    ? `${result.semantics_version}, ${result.sample_bars ?? "?"} bars`
+    : "";
 
   const wf = research?.walk_forward;
   const mc = research?.monte_carlo;
@@ -109,6 +125,7 @@ export default function BacktestPanel() {
         </div>
       </div>
       {running && <div className="banner">Replaying the live pipeline over history - this takes a while...</div>}
+      {busyNote && <div className="banner warn">{busyNote}</div>}
       {error && <div className="banner error">{error}</div>}
       {researchRunning && <div className="banner">Research Validation Lab running (walk-forward, Monte Carlo, ablation, cost stress)...</div>}
       {researchError && <div className="banner error">{researchError}</div>}
@@ -116,7 +133,8 @@ export default function BacktestPanel() {
       {result && !running && (
         <>
           <div className="banner">
-            Shared portfolio: {bt.symbols?.length ?? 0} symbols over {bt.bars} bars
+            Result of run <b>{run?.run_id || "-"}</b> started {run?.started_at || "-"} ({ident || "semantics unknown"}) -
+            sample: {bt.symbols?.length ?? 0} symbols over {bt.bars} bars
             (warmup {bt.warmup}) - {bt.n_trades} fills ({bt.n_round_trips ?? "-"} round trips),
             {bt.forced_liquidations ? ` ${bt.forced_liquidations} forced liquidation(s) at backtest end -` : ""}
             signals: {mix.long ?? 0} long / {mix.short ?? 0} short / {mix.neutral ?? 0} neutral

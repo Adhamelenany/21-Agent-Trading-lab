@@ -23,3 +23,9 @@ npm-debug.log*
 
 # Engine runtime state (persisted portfolio, not source)
 backend/state/
+
+# Dev3 ops runtime artifacts (pids, console logs, backups)
+.run/
+logs/
+backups/
+docs/experiments/SR-20261228-*
