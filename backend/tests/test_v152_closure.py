@@ -274,11 +274,21 @@ def test_T113_failed_save_blocks_entries_until_the_snapshot_lands():
         "no ledger duplication across the save failure"
     assert e2.agents["execution"].fill_seq == in_memory_fills, \
         "fill ids never repeat across the save failure"
-    assert len({t.get("fill_id") for t in e2.agents["portfolio"].trades
-                if t.get("fill_id")}) == \
-        len([t for t in e2.agents["portfolio"].trades
-             if t.get("fill_id") and t.get("kind") != "close"]) or True
-
+    # RC-03.2 (spec P1-06): the fill-id verdict is REAL - the split legs
+    # of ONE execution event share the SAME fill id, so the number of
+    # DISTINCT fill ids equals the number of actual fill events, the set
+    # is identical before and after the restore, and no id exceeds the
+    # persisted fill sequence.
+    fill_ids_before = {t.get("fill_id") for t in e.agents["portfolio"].trades
+                       if t.get("fill_id")}
+    fill_ids_after = {t.get("fill_id") for t in e2.agents["portfolio"].trades
+                      if t.get("fill_id")}
+    assert fill_ids_after == fill_ids_before, \
+        "fill-id evidence is identical across the save failure"
+    assert len(fill_ids_after) == in_memory_fills, \
+        "distinct fill ids == actual fill events (legs share one id)"
+    assert all(int(str(fid)[1:]) <= in_memory_fills for fid in fill_ids_after), \
+        "every fill id is within the persisted fill sequence"
 
 
 def test_T114_aborted_cycle_leaves_no_bus_events_behind():
@@ -378,6 +388,7 @@ def test_T120_unknown_calendar_blocks_open_through_the_real_chain():
     bars = pd.DataFrame({"open": p, "high": p * 1.001, "low": p * 0.999,
                          "close": p, "volume": 1000.0}, index=idx)
     ctx = {"agents": {"portfolio": pf}, "symbol": "BTC/USD", "bars": bars,
+           "execution_mode": "live",
            "features": {"vol20": 0.02},
            "signal": {"direction": "long", "signal_strength": 0.9,
                       "families_agreeing": 3, "conflict_level": "low"},
@@ -428,6 +439,7 @@ def test_T121_out_of_coverage_day_is_partial_and_blocks_new_entry():
     pf.last_price["AAPL"] = 101.0
     pf.peak_equity = pf.equity_value()
     rctx = {"agents": {"portfolio": pf}, "symbol": "AAPL", "bars": df,
+            "execution_mode": "live",
             "features": {"vol20": 0.02},
             "signal": {"direction": "long", "signal_strength": 0.9,
                        "families_agreeing": 3, "conflict_level": "low"},
@@ -464,6 +476,7 @@ def test_T122_reduce_and_close_survive_the_calendar_gate():
 
     # REDUCE: the sized target (mid strength) < current 100
     ctx = {"agents": {"portfolio": pf}, "symbol": "X", "bars": bars,
+           "execution_mode": "simulator",
            "features": {"vol20": 0.02},
            "signal": {"direction": "long", "signal_strength": 0.3,
                       "families_agreeing": 3, "conflict_level": "low"},
