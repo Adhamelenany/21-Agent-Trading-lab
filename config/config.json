@@ -16,20 +16,25 @@
   "class_costs": {
     "crypto": {
       "commission_bps": 10.0,
-      "slippage_bps": 4.0
+      "slippage_bps": 4.0,
+      "spread_bps": 2.0
     },
     "equity": {
       "commission_bps": 1.0,
-      "slippage_bps": 2.0
+      "slippage_bps": 2.0,
+      "spread_bps": 1.0
     },
     "fx": {
       "commission_bps": 0.0,
-      "slippage_bps": 0.5
+      "slippage_bps": 0.5,
+      "spread_bps": 1.0
     }
   },
   "bar_minutes": 1,
   "real_period": "5d",
   "real_interval": "1m",
+  "oos_embargo_bars": 20,
+  "wf_embargo_bars": 10,
   "cycle_seconds": 1.5,
   "history_bars": 400,
   "max_position_pct": 0.25,
