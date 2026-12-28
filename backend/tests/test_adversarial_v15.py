@@ -8,6 +8,7 @@ unified Trade IDs, shared-portfolio backtest).
 
 Run:  python -m pytest backend/tests/test_adversarial_v15.py -v
 """
+import math
 import os
 import sys
 
@@ -16,6 +17,9 @@ import pandas as pd
 import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "backend")))
+# v1.5.2-RC-03.2: explicit-metadata fixtures for the fail-closed gates.
+sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
+from rc03_compat import eligible_contract  # noqa: E402
 
 from engine.bus import EventBus  # noqa: E402
 from engine.config import EngineConfig  # noqa: E402
@@ -87,6 +91,7 @@ def test_T01_critical_agent_failure_blocks_new_entry():
     pf.peak_equity = pf.equity_value()
     rm = RiskManagerAgent(bus, config)
     ctx = {"agents": {"portfolio": pf}, "symbol": "X",
+           "execution_mode": "simulator",
            "bars": bars_frame([100.0]), "features": {"vol20": 0.02},
            "signal": {"direction": "long", "signal_strength": 0.9},
            "critical_failure": True}
@@ -109,6 +114,7 @@ def test_T02_high_conflict_blocks_entry():
     pf.peak_equity = pf.equity_value()
     rm = RiskManagerAgent(bus, config)
     ctx = {"agents": {"portfolio": pf}, "symbol": "X",
+           "execution_mode": "simulator",
            "bars": bars_frame([100.0]), "features": {"vol20": 0.02},
            "signal": out}
     res = rm.process(ctx)
@@ -131,6 +137,7 @@ def test_T02_medium_conflict_reduces_size():
     sig_med = dict(sig_low, conflict_level="medium")
     vol = 0.02
     base = {"agents": {"portfolio": pf}, "symbol": "X",
+            "execution_mode": "simulator",
             "bars": bars_frame([100.0]), "features": {"vol20": vol}}
     out_low = rm.process(dict(base, signal=sig_low))
     out_med = rm.process(dict(base, signal=sig_med))
@@ -175,6 +182,7 @@ def test_T04_single_family_counts_once_and_fails_quorum():
     pf.peak_equity = pf.equity_value()
     rm = RiskManagerAgent(bus, config)
     res = rm.process({"agents": {"portfolio": pf}, "symbol": "X",
+                      "execution_mode": "simulator",
                       "bars": bars_frame([100.0]),
                       "features": {"vol20": 0.02},
                       "signal": {"direction": "long", "signal_strength": 0.9,
@@ -315,6 +323,8 @@ def test_T10_same_bar_stop_after_entry():
     ex.pending["X"] = {"kind": "target", "symbol": "X", "side": "buy",
                        "qty": 10.0, "stop_dist": 0.04}
     out = ex.process({"agents": {"portfolio": pf}, "symbol": "X",
+                      "execution_mode": "simulator",
+                      "data_quality_contract": eligible_contract(),
                       "bars": bars, "time": "t", "bar_ts": "t"})
     assert out.get("filled") is True                    # entry fill
     stop = out.get("intrabar_stop")
@@ -334,6 +344,8 @@ def test_T12_touch_and_rebound_fills_at_stop_not_better():
     bars = pd.DataFrame({"open": [97.5], "high": [98.0], "low": [95.8],
                          "close": [97.5], "volume": [1000.0]}, index=idx)
     out = ex.fill_phase({"agents": {"portfolio": pf}, "symbol": "X",
+                         "execution_mode": "simulator",
+                         "data_quality_contract": eligible_contract(),
                          "bars": bars, "time": "t"})
     stop = out.get("intrabar_stop")
     assert stop is not None
@@ -392,6 +404,7 @@ def test_T14_impossible_ohlc_blocks(engine):
     assert st["severity"] == "blocked"
     rm = eng.agents["risk_manager"]
     res = rm.process({"agents": eng.agents, "symbol": "BTC/USD",
+                      "execution_mode": "simulator",
                       "bars": ctx["bars"].tail(1),
                       "features": {"vol20": 0.02},
                       "signal": {"direction": "long", "signal_strength": 0.9,
@@ -545,7 +558,15 @@ def test_T24_cost_stress_changes_results(engine):
     out = research_mod.cost_stress(engine.agents, frames)
     stages = out["stages"]
     assert [s["cost_multiplier"] for s in stages] == [1.0, 1.5, 2.0]
-    assert stages[-1]["total_commission"] is None or True
+    # RC-03.2 (spec P1-06): the commission verdict is REAL - both stages
+    # report a finite, non-negative computed commission and the stressed
+    # stage never pays LESS than the baseline (cost escalation applies to
+    # every fill). A no-trade stage pays exactly 0.0, never None.
+    base_comm = stages[0]["total_commission"]
+    stressed_comm = stages[-1]["total_commission"]
+    assert base_comm is not None and stressed_comm is not None
+    assert math.isfinite(float(base_comm)) and math.isfinite(float(stressed_comm))
+    assert float(base_comm) >= 0.0 and float(stressed_comm) >= float(base_comm)
     # escalating costs degrade the result (or at least change it)
     assert stages[-1]["n_trades"] is not None
 
@@ -782,6 +803,7 @@ def test_risk_reports_expected_shortfall_alongside_proxy():
     pf.peak_equity = pf.equity_value()
     rm = RiskManagerAgent(bus, config)
     ctx = {"agents": {"portfolio": pf}, "symbol": "X",
+           "execution_mode": "simulator",
            "bars": bars_frame([100.0]), "features": {"vol20": 0.02},
            "signal": {"direction": "neutral", "signal_strength": 0.0}}
     out = rm.process(ctx)
