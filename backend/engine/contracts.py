@@ -136,6 +136,9 @@ def _attempt_pairs(decl):
     """Extract the (attempt_id, payload_fingerprint) pairs from a
     declaration: either the explicit `attempts` list of dicts or the
     legacy parallel lists (paired by index, equal lengths required).
+    PMRR spec 4.2: a DUPLICATE attempt_id bound to DIVERGENT payload
+    fingerprints is corrupt evidence (the same id saw two different
+    payloads) - rejected, never silently collapsed by a dict().
     Returns (pairs, errors)."""
     errors = []
     attempts = decl.get("attempts")
@@ -154,6 +157,8 @@ def _attempt_pairs(decl):
                               "is not a 64-hex SHA-256")
                 continue
             pairs.append((aid, fp))
+        pairs, pair_errors = _dedupe_pairs(pairs)
+        errors.extend(pair_errors)
         return pairs, errors
     ids = decl.get("attempt_ids") or []
     fps = decl.get("payload_fingerprints") or []
@@ -175,12 +180,31 @@ def _attempt_pairs(decl):
             errors.append("a payload_fingerprint is not a 64-hex SHA-256")
             continue
         pairs.append((aid, str(fp)))
+    pairs, pair_errors = _dedupe_pairs(pairs)
+    errors.extend(pair_errors)
     return pairs, errors
+
+
+def _dedupe_pairs(pairs):
+    """Collapse (id, fp) duplicates and REJECT a duplicate id that
+    carries two different fingerprints (corrupt evidence - PMRR 4.2)."""
+    errors, seen, out = [], {}, []
+    for aid, fp in pairs:
+        if aid in seen:
+            if seen[aid] != fp:
+                errors.append("attempt_conflict_duplicate_attempt_id_"
+                              "divergent_payloads")
+                continue
+            continue                       # idempotent redelivery
+        seen[aid] = fp
+        out.append((aid, fp))
+    return out, errors
 
 
 def validate_attempt_conflict_evidence(decl, *, symbol, timeframe, bar_ts,
                                        expected_fingerprint,
-                                       declared_replay=False):
+                                       declared_replay=False,
+                                       external_declaration=None):
     """THE CENTRAL VALIDATOR (PMRR spec 4.2/4.3). Returns
     (state, validation_errors, pairs, audit) where state is one of
     ATTEMPT_CONFLICT_STATES - a deficient or non-matching declaration
@@ -196,16 +220,22 @@ def validate_attempt_conflict_evidence(decl, *, symbol, timeframe, bar_ts,
       a declaration that does not bind to THIS candle/symbol/timeframe
       is corrupt evidence).
     - clear: single_result_contract explicitly true, >=1 valid
-      (attempt_id, SHA-256 fingerprint) pair, and the declared
-      fingerprint must match the ACTUAL served payload (recomputed).
+      (attempt_id, SHA-256 fingerprint) pair, ONE distinct payload
+      fingerprint across the pairs (divergent payloads are a CONFLICT,
+      never a clear) and the declared fingerprint must match the ACTUAL
+      served payload (recomputed).
     - conflicted: the source attempts and fingerprints are RETAINED
       (>=1 valid pair required); never re-classified to clear.
     - resolved: the chosen pair must exist AND the chosen fingerprint
       must be the fingerprint of THAT attempt id AND must match the
       payload actually delivered downstream.
     - not_applicable: single_result_contract true AND a trusted source
-      contract (internal adapters / declared replay) - an untrusted
-      source becomes unknown.
+      contract AND PROVEN INTERNAL ORIGIN (external_declaration is
+      False). The provenance flag is set by the Data Feed ADAPTER on
+      its own envelope - a value the injected JSON can never grant
+      itself (PMRR spec 4.3: an external injection path can never
+      grant itself not_applicable, no matter what source string it
+      claims). An unproven provenance (None) is fail-closed: unknown.
     - unknown: the default for absent/corrupt/failed evidence - never
       upgraded automatically.
     """
@@ -260,6 +290,12 @@ def validate_attempt_conflict_evidence(decl, *, symbol, timeframe, bar_ts,
                           "single_result_contract")
         if not pairs:
             errors.append("attempt_conflict_clear_without_attempts")
+        elif len({fp for _, fp in pairs}) > 1:
+            # PMRR spec 4.2: the attempt history itself reveals MORE
+            # THAN ONE divergent payload - that is a CONFLICT, and a
+            # clear verdict can never hide it (the served fingerprint
+            # matching one of them does not resolve the divergence).
+            errors.append("attempt_conflict_clear_with_divergent_payloads")
         elif expected_fingerprint is None:
             errors.append("attempt_conflict_fingerprint_extraction_failed")
         elif expected_fingerprint not in [p[1] for p in pairs]:
@@ -303,6 +339,16 @@ def validate_attempt_conflict_evidence(decl, *, symbol, timeframe, bar_ts,
                           "single_result_contract")
         if source not in TRUSTED_CONTRACT_SOURCES:
             errors.append("attempt_conflict_not_applicable_source_untrusted")
+        # PMRR spec 4.3: not_applicable is bound to a PROVEN INTERNAL
+        # ORIGIN. The provenance flag is asserted by the Data Feed
+        # adapter on its envelope (a sibling field the injected JSON
+        # cannot set); a self-declared source string proves nothing.
+        if external_declaration is True:
+            errors.append("attempt_conflict_not_applicable_"
+                          "external_declaration")
+        elif external_declaration is not False:
+            errors.append("attempt_conflict_not_applicable_"
+                          "provenance_unproven")
         if errors:
             return ("unknown", errors, pairs, audit)
         return ("not_applicable", [], pairs, audit)
