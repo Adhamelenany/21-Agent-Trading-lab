@@ -34,9 +34,12 @@ import time
 
 import numpy as np
 
+from .agents.agent_01_orchestrator import ANALYTICAL_ORDER, FILL_ORDER
+from .agents.agent_16_aggregator import FAMILIES
 from .agents.agent_20_backtest import WARMUP, _align
 from .agents.agent_21_report import compute_metrics
 from .config import SEMANTICS_VERSION
+from .data.audit import DATA_TIERS, audit_frames, dataset_manifest
 
 
 def experiment_manifest(config, mode, seed=42):
@@ -53,11 +56,17 @@ def experiment_manifest(config, mode, seed=42):
         "wf_folds": getattr(config, "wf_folds", 4),
         "mc_paths": getattr(config, "mc_paths", 1000),
         "mc_block": getattr(config, "mc_block", 20),
+        "oos_embargo_bars": getattr(config, "oos_embargo_bars", 0),
+        "wf_embargo_bars": getattr(config, "wf_embargo_bars", 0),
+        "data_source": getattr(config, "source", ""),
         "semantics": SEMANTICS_VERSION}, sort_keys=True)
     return {"code_version": SEMANTICS_VERSION,
             "config_hash": hashlib.sha256(blob.encode()).hexdigest()[:16],
             "symbols": list(config.symbols),
             "timeframe": f"{config.bar_minutes:g}m",
+            "oos_embargo_bars": getattr(config, "oos_embargo_bars", 0),
+            "wf_embargo_bars": getattr(config, "wf_embargo_bars", 0),
+            "data_source": getattr(config, "source", ""),
             "cost_model": f"per-class bps x{getattr(config, 'cost_multiplier', 1.0):g} "
                           f"(stop slippage x{getattr(config, 'stop_slippage_mult', 2.0):g})",
             "seed": seed, "test_mode": mode,
@@ -99,6 +108,21 @@ def _summary(metrics, n_trades):
             "n_trades": n_trades}
 
 
+def _embargo_for(config, key, explicit):
+    """v1.6-dev2 (spec P0-1): embargo bars at split/fold boundaries.
+
+    An explicit argument wins; otherwise the configured value; otherwise
+    0 (the pre-dev2 behavior, kept so historical results stay
+    reproducible). The embargo removes EVALUATION bars whose trade
+    horizon would straddle the boundary - indicator lookback into the
+    PAST stays legal everywhere (that is exactly what a live deployment
+    would see); what is forbidden is evaluating the same market window
+    on both sides of a split."""
+    if explicit is not None:
+        return max(0, int(explicit))
+    return max(0, int(getattr(config, key, 0) or 0))
+
+
 def ablation(agents, frames):
     """Cumulative family build-up: does each family add value after costs?
 
@@ -126,31 +150,47 @@ def ablation(agents, frames):
     return results
 
 
-def walk_forward(agents, frames, n_folds=4):
-    """Sequential out-of-sample folds with a fresh portfolio per fold."""
+def walk_forward(agents, frames, n_folds=4, embargo_bars=None):
+    """Sequential out-of-sample folds with a fresh portfolio per fold.
+
+    v1.6-dev2 (spec P0-1): EMBARGO BETWEEN FOLDS - every fold after the
+    first drops `embargo_bars` bars from the START of its evaluation
+    range, so the market window where the previous fold's terminal
+    trades would still have been live is evaluated by NEITHER fold. The
+    pre-fold lookback data (segment start) still reaches into the
+    previous fold for INDICATOR warm-up only - that is the past, exactly
+    what a live deployment would have; evaluation never overlaps."""
     aligned, common = _align({s: df.copy() for s, df in frames.items()})
     n = len(common)
     if n < WARMUP + 50:
         return {"error": f"not enough bars ({n}) for walk-forward "
                          f"(need >= {WARMUP + 50})"}
+    cfg = agents["backtest"].config
+    emb = _embargo_for(cfg, "wf_embargo_bars", embargo_bars)
     folds = np.array_split(np.arange(WARMUP, n), n_folds)
     lookback = 400
     symbols = list(aligned.keys())
-    bpy = agents["backtest"].config.bars_per_year_portfolio(symbols)
+    bpy = cfg.bars_per_year_portfolio(symbols)
     results = []
     chain_returns = []
     for k, idx in enumerate(folds):
         start, end = int(idx[0]), int(idx[-1])
+        eval_start = start + (emb if k > 0 else 0)
+        if eval_start > end:
+            continue  # embargo consumed the whole fold - skip honestly
         seg_start = max(0, start - lookback)
         seg = {s: df.iloc[seg_start:end + 1] for s, df in aligned.items()}
-        warmup = start - seg_start  # pre-fold bars = indicator lookback only
+        # pre-fold bars = indicator lookback only; + embargo bars are
+        # dropped from EVALUATION (still visible to indicators - past data)
+        warmup = eval_start - seg_start
         out = _run_backtest(agents, seg, warmup=warmup)
         eq = out.get("equity_full") or []
         if len(eq) > 1:
             arr = np.asarray(eq, dtype=float)
             chain_returns.append(np.diff(arr) / arr[:-1])
         results.append({"fold": k + 1,
-                        "bars": end - start + 1,
+                        "bars": end - eval_start + 1,
+                        "embargo_bars": emb if k > 0 else 0,
                         "metrics": out.get("strategy", {}),
                         "n_trades": out.get("n_trades", 0)})
     oos = {"note": "not enough data"}
@@ -159,6 +199,7 @@ def walk_forward(agents, frames, n_folds=4):
         eq_agg = list(100.0 * np.cumprod(1.0 + all_rets))
         oos = compute_metrics(eq_agg, [], bpy)
     return {"n_folds": int(n_folds), "folds": results,
+            "embargo_bars": emb,
             "out_of_sample": oos,
             "annualized_on": f"{int(bpy)} bars/year (common timeline)"}
 
@@ -303,30 +344,320 @@ def asset_attribution(agents, frames):
                        "separate from the portfolio-conditioned regime slices"}
 
 
+# ---------------- signal independence (spec P1-2) ----------------
+# What each analyst actually READS. Nine algorithms over the same OHLCV
+# series are NOT nine independent information sources - this table is
+# the honest declaration the correlation numbers below quantify.
+
+AGENT_INFORMATION_SOURCE = {
+    "trend": "price (close series)",
+    "momentum": "price (close series)",
+    "volatility": "price (high/low/close)",
+    "volume": "volume + price (VWAP/OBV)",
+    "pattern": "price (OHLC shape)",
+    "mean_reversion": "price (close z-score)",
+    "sentiment": "news headlines (live RSS only - abstains in replay)",
+    "anomaly": "price (return z-score)",
+    "regime": "price (volatility/trend state)",
+}
+
+_VOTE_NUM = {"long": 1.0, "short": -1.0, "neutral": 0.0}
+
+
+def _pairwise_corr(mat):
+    """Pairwise Pearson correlations of the columns of `mat`, computed on
+    the rows where BOTH columns are finite (abstentions are NaN and never
+    imputed - an abstention is not a neutral vote)."""
+    names = list(mat.keys())
+    out = {a: {} for a in names}
+    vals = {a: np.asarray(mat[a], dtype=float) for a in names}
+    for i, a in enumerate(names):
+        for b in names[i:]:
+            if a == b:
+                out[a][b] = 1.0
+                out[b][a] = 1.0
+                continue
+            xa, xb = vals[a], vals[b]
+            m = np.isfinite(xa) & np.isfinite(xb)
+            c = None
+            if m.sum() >= 10 and np.std(xa[m]) > 0 and np.std(xb[m]) > 0:
+                c = round(float(np.corrcoef(xa[m], xb[m])[0, 1]), 3)
+            out[a][b] = c
+            out[b][a] = c
+    return out
+
+
+def signal_independence(agents, frames, max_bars=600):
+    """Correlation of the analysts' actual VOTES (spec P1-2).
+
+    For every (symbol, bar) the live analyst chain runs on the same
+    window the backtest would use, and each analyst's direction is
+    recorded (abstain/error = NaN, never imputed). The report gives:
+    - per-agent information source, vote/abstain rates;
+    - the agent-vs-agent vote correlation matrix;
+    - the family-vs-family correlation matrix (families are the
+      aggregation the strategy actually trades on);
+    - the effective number of independent families:
+      n_eff = k / (1 + (k-1) * mean_pairwise_corr) - the equally-
+      correlated estimate. k_eff < k means the "21 agents" evidence base
+      is narrower than the agent count suggests (the project's own docs
+      already describe it as closer to 2 correlated sources)."""
+    aligned, common = _align({s: df.copy() for s, df in frames.items()})
+    n = len(common)
+    if n < WARMUP + 20:
+        return {"error": f"not enough bars ({n}) for a vote-correlation "
+                         f"report (need >= {WARMUP + 20})"}
+    symbols = list(aligned.keys())
+    start = WARMUP
+    end = min(n, start + int(max_bars))
+    votes = {aid: [] for aid in ANALYTICAL_ORDER}
+    for i in range(start, end):
+        ts = common[i]
+        for s in symbols:
+            j = i  # intersection alignment: symbol owns the common bar
+            window = aligned[s].iloc[max(0, j - 399):j + 1]
+            ctx = {"agents": agents, "cycle": i, "symbol": s,
+                   "time": str(ts), "bars": window, "bars_override": True,
+                   "meta_source": "replay",
+                   "bar_ts": str(window.index[-1]) if len(window.index) else str(ts),
+                   "bar_final": True, "replay": True, "votes": [],
+                   "execution_mode": "replay", "agent_failures": [],
+                   "phase": "decide"}
+            for aid in FILL_ORDER:
+                agents[aid].run(ctx)
+            row = {}
+            for aid in ANALYTICAL_ORDER:
+                out = agents[aid].run(ctx)
+                d = out.get("direction") if isinstance(out, dict) else None
+                row[aid] = _VOTE_NUM.get(d, np.nan)
+            for aid in ANALYTICAL_ORDER:
+                votes[aid].append(row[aid])
+    n_obs = end - start
+    agent_meta = {}
+    for aid in ANALYTICAL_ORDER:
+        arr = np.asarray(votes[aid], dtype=float)
+        agent_meta[aid] = {
+            "information_source": AGENT_INFORMATION_SOURCE.get(aid, "undeclared"),
+            "vote_rate": round(float(np.isfinite(arr).mean()), 3),
+            "abstain_rate": round(float(1.0 - np.isfinite(arr).mean()), 3),
+        }
+    agent_corr = _pairwise_corr(votes)
+    # family scores: mean of member votes per observation (all-abstain -> NaN)
+    fam_scores = {}
+    for fam, members in FAMILIES.items():
+        cols = [np.asarray(votes[m], dtype=float) for m in members
+                if m in votes]
+        if not cols:
+            continue
+        m = np.vstack(cols)
+        with np.errstate(invalid="ignore"):
+            fam_scores[fam] = np.where(
+                np.isfinite(m).any(axis=0), np.nanmean(m, axis=0), np.nan)
+    fam_corr = _pairwise_corr(fam_scores)
+    # effective independent families (equally-correlated estimate)
+    fam_names = list(fam_scores.keys())
+    k = len(fam_names)
+    offdiag = [fam_corr[a][b] for i, a in enumerate(fam_names)
+               for b in fam_names[i + 1:] if fam_corr[a][b] is not None]
+    n_eff = None
+    rho_bar = None
+    if k >= 2 and offdiag:
+        rho_bar = round(float(np.mean(offdiag)), 3)
+        denom = 1.0 + (k - 1) * rho_bar
+        if denom > 0:
+            n_eff = round(k / denom, 2)
+    return {
+        "n_observations": int(n_obs * len(symbols)),
+        "symbols": symbols,
+        "agents": agent_meta,
+        "agent_correlation": agent_corr,
+        "family_correlation": fam_corr,
+        "mean_pairwise_family_correlation": rho_bar,
+        "effective_independent_families": n_eff,
+        "declared_families": k,
+        "interpretation": (
+            "algorithmic diversity is not information diversity: 9 "
+            "analysts on one OHLCV series are ~2 correlated evidence "
+            "sources, and the estimate above quantifies it (spec P1-2). "
+            "Adding agents without adding information sources does not "
+            "add evidence."),
+    }
+
+
+# ---------------- explicit decision framework (spec P1-3) ----------------
+# FROZEN decision rules. A verdict is a function of the recorded numbers
+# under THESE constants - never a judgment call made after seeing the
+# results, and never edited to turn a rejection into an acceptance.
+
+VERDICT_RULES = {
+    "min_closed_trades": 30,        # below this the sample cannot decide
+    "oos_sharpe_retention_min": 0.5,  # OOS sharpe >= 50% of full-sample
+    "mc_p5_total_return_min": 0.0,  # bootstrap p5 must stay above zero
+}
+
+MULTIPLE_TESTING_NOTE = (
+    "Any verdict applies to the ONE frozen hypothesis recorded in its "
+    "manifest. If several windows/symbols/variants were tried, this "
+    "verdict is CONDITIONAL on that selection: report the number of "
+    "variants tried alongside it, and do not present the best of N runs "
+    "as an unbiased test (spec P1-3, multiple testing / selection bias).")
+
+
+def _tier_for_source(source):
+    """Map the config data source onto the audit module's data tiers.
+    Only 'historical_research' data (a frozen, manifest-carrying dataset
+    from the register) may support claims about market edge."""
+    return {"simulator": "synthetic_experiment",
+            "real": "real_exploratory_short"}.get(str(source or ""),
+                                                  "synthetic_experiment")
+
+
+def experiment_verdict(full=None, oos=None, mc=None,
+                       tier="synthetic_experiment", rules=None):
+    """accepted / rejected / inconclusive - with the deciding rule named.
+
+    Order of evaluation (first match decides):
+    1. data tier cannot support edge claims -> inconclusive;
+    2. closed-trade sample too small        -> inconclusive;
+    3. does not beat costed buy-and-hold    -> rejected;
+    4. OOS collapse (sharpe <= 0 or < 50% of full-sample retention)
+                                            -> rejected / inconclusive;
+    5. bootstrap p5 total return <= 0       -> inconclusive;
+    6. otherwise                            -> accepted (conditionally -
+       see the multiple-testing note; acceptance is always provisional
+       on the declared sample and frozen settings)."""
+    R = dict(VERDICT_RULES)
+    if rules:
+        R.update(rules)
+    full = full or {}
+    oos = oos if isinstance(oos, dict) else {}
+    mc = mc if isinstance(mc, dict) else {}
+    reasons = []
+
+    if not DATA_TIERS.get(tier, {}).get("may_support_oos_claims", False):
+        return {"decision": "inconclusive",
+                "deciding_rule": "data_tier",
+                "reasons": [f"data tier {tier!r} cannot support "
+                            "out-of-sample edge claims "
+                            f"({DATA_TIERS[tier]['note']})"],
+                "rules": R,
+                "multiple_testing_note": MULTIPLE_TESTING_NOTE}
+
+    n_trades = int(full.get("n_trades") or 0)
+    if n_trades < R["min_closed_trades"]:
+        return {"decision": "inconclusive",
+                "deciding_rule": "min_closed_trades",
+                "reasons": [f"{n_trades} closed trades < "
+                            f"{R['min_closed_trades']} - the sample "
+                            "cannot distinguish edge from noise"],
+                "rules": R,
+                "multiple_testing_note": MULTIPLE_TESTING_NOTE}
+
+    if full.get("beats_buy_hold") is False:
+        return {"decision": "rejected",
+                "deciding_rule": "beats_buy_hold",
+                "reasons": ["does not beat the costed buy-and-hold "
+                            "baseline on the same window and costs"],
+                "rules": R,
+                "multiple_testing_note": MULTIPLE_TESTING_NOTE}
+
+    if "error" in oos or not oos or oos.get("sharpe_per_bar") is None:
+        return {"decision": "inconclusive",
+                "deciding_rule": "oos_unavailable",
+                "reasons": ["out-of-sample result unavailable "
+                            f"({oos.get('error', 'not enough data')})"],
+                "rules": R,
+                "multiple_testing_note": MULTIPLE_TESTING_NOTE}
+
+    full_spb = full.get("sharpe_per_bar")
+    oos_spb = oos.get("sharpe_per_bar")
+    if oos_spb is not None and oos_spb <= 0:
+        return {"decision": "rejected",
+                "deciding_rule": "oos_collapse",
+                "reasons": [f"out-of-sample sharpe_per_bar {oos_spb} <= 0 "
+                            "- in-sample performance did not survive"],
+                "rules": R,
+                "multiple_testing_note": MULTIPLE_TESTING_NOTE}
+    if full_spb and oos_spb is not None and \
+            oos_spb < R["oos_sharpe_retention_min"] * full_spb:
+        return {"decision": "inconclusive",
+                "deciding_rule": "oos_retention",
+                "reasons": [f"out-of-sample sharpe_per_bar {oos_spb} < "
+                            f"{R['oos_sharpe_retention_min']}x in-sample "
+                            f"{full_spb} - the signal did not clearly "
+                            "persist out of sample"],
+                "rules": R,
+                "multiple_testing_note": MULTIPLE_TESTING_NOTE}
+
+    mc_p5 = (mc.get("total_return_pct") or {}).get("p5")
+    if mc_p5 is not None and mc_p5 <= R["mc_p5_total_return_min"]:
+        return {"decision": "inconclusive",
+                "deciding_rule": "mc_not_robust",
+                "reasons": [f"bootstrap p5 total return {mc_p5}% <= "
+                            f"{R['mc_p5_total_return_min']} - the result "
+                            "is not robust to resampling"],
+                "rules": R,
+                "multiple_testing_note": MULTIPLE_TESTING_NOTE}
+
+    return {"decision": "accepted",
+            "deciding_rule": "all_rules_passed",
+            "reasons": [f"beats costed buy-and-hold with {n_trades} "
+                        "closed trades, OOS retention above threshold, "
+                        "bootstrap p5 above zero - ACCEPTANCE IS "
+                        "PROVISIONAL on the frozen settings and the "
+                        "single declared hypothesis"],
+            "rules": R,
+            "multiple_testing_note": MULTIPLE_TESTING_NOTE}
+
+
 def run_research_suite(config, agents, frames):
     """Full suite on an isolated agent copy: baseline backtest + ablation
-    + walk-forward + Monte Carlo + cost stress + regime breakdown.
+    + walk-forward + Monte Carlo + cost stress + regime breakdown +
+    signal independence + data audit + an explicit verdict.
 
     v1.4: the Monte Carlo / walk-forward knobs come from the config file
     (mc_paths, mc_block, wf_folds) with the same defaults as before, so a
-    deployment can trade resolution against runtime without touching code."""
+    deployment can trade resolution against runtime without touching code.
+
+    v1.6-dev2: the suite ends in a DECISION (spec P1-3) - accepted /
+    rejected / inconclusive under frozen rules - and carries the data
+    audit + manifest of the exact frames it ran on (spec P0-2/P0-3), so
+    the result is reproducible against the data it claims to have used."""
     full = _run_backtest(agents, frames)
+    tier = _tier_for_source(getattr(config, "source", "simulator"))
+    wf = walk_forward(agents, frames,
+                      n_folds=int(getattr(config, "wf_folds", 4)))
+    mc = monte_carlo(full.get("equity_full") or [],
+                     n=int(getattr(config, "mc_paths", 1000)),
+                     block=int(getattr(config, "mc_block", 20)))
+    full_summary = {"beats_buy_hold": (full.get("comparison") or {})
+                    .get("beats_buy_hold"),
+                    **_summary(full.get("strategy", {}),
+                               full.get("n_trades", 0))}
     return {
         "mode": "research_suite",
         "manifest": experiment_manifest(config, "research_suite"),
+        "data_audit": {"tier": tier,
+                       "tier_policy": DATA_TIERS[tier],
+                       "dataset_manifest": dataset_manifest(
+                           frames=frames, tier=tier,
+                           source=str(getattr(config, "source", ""))),
+                       },
         "full_backtest": {"strategy": full.get("strategy", {}),
                           "buy_hold": full.get("buy_hold", {}),
                           "comparison": full.get("comparison", {}),
                           **_summary(full.get("strategy", {}),
                                      full.get("n_trades", 0))},
         "ablation": ablation(agents, frames),
-        "walk_forward": walk_forward(
-            agents, frames, n_folds=int(getattr(config, "wf_folds", 4))),
-        "monte_carlo": monte_carlo(full.get("equity_full") or [],
-                                   n=int(getattr(config, "mc_paths", 1000)),
-                                   block=int(getattr(config, "mc_block", 20))),
+        "walk_forward": wf,
+        "monte_carlo": mc,
         "cost_stress": cost_stress(agents, frames),
         "regime_breakdown": regime_breakdown(agents, frames),
+        "asset_attribution": asset_attribution(agents, frames),
+        "signal_independence": signal_independence(agents, frames),
+        "verdict": experiment_verdict(full_summary,
+                                      wf.get("out_of_sample") or {},
+                                      mc, tier=tier),
     }
 
 
@@ -335,35 +666,50 @@ def run_research_suite(config, agents, frames):
 # the explicit "research_suite" mode - never a silent default.
 
 MODE_DESCRIPTIONS = {
-    "out_of_sample": "IS/OOS timestamp split of one window (frozen thresholds)",
-    "walk_forward": "rolling evaluation folds only (no fitting inside a fold)",
+    "out_of_sample": "IS/OOS timestamp split of one window (frozen thresholds, embargoed boundary)",
+    "walk_forward": "rolling evaluation folds only (no fitting inside a fold; embargoed fold boundaries)",
     "monte_carlo": "stationary bootstrap of per-step strategy returns only",
     "ablation": "family ladder incl. a real trend-only baseline",
     "cost_stress": "replay with multiplied commission/slippage only",
     "regime_breakdown": "portfolio-conditioned regime slices only",
     "asset_attribution": "per-asset realized P&L + fees only",
+    "signal_independence": "agent/family vote correlation + effective independent sources only",
+    "data_audit": "per-symbol integrity audit + dataset manifest of the frames only",
     "research_suite": "runs ALL of the above (explicit only)",
 }
 
 
-def out_of_sample(agents, frames, split=0.7):
+def out_of_sample(agents, frames, split=0.7, embargo_bars=None):
     """IS/OOS split of one window by timestamp (spec 5.8). Thresholds are
-    code constants frozen before this run; they are never tuned on OOS."""
+    code constants frozen before this run; they are never tuned on OOS.
+
+    v1.6-dev2 (spec P0-1): EMBARGO - the OOS segment starts
+    `embargo_bars` AFTER the cut, so bars whose trade horizon straddles
+    the boundary are evaluated by NEITHER side. The IS segment keeps its
+    terminal liquidation (open positions are settled at IS end, v1.5
+    spec 4.2) and the OOS run re-warms its indicators inside its own
+    segment, so no indicator window or open trade crosses the split."""
     aligned, common = _align({s: df.copy() for s, df in frames.items()})
     n = len(common)
     if n < WARMUP + 60:
         return {"error": f"not enough bars ({n}) for an IS/OOS split"}
+    cfg = agents["backtest"].config
+    emb = _embargo_for(cfg, "oos_embargo_bars", embargo_bars)
     cut_i = int(n * float(split))
+    oos_start = min(n, cut_i + emb)
     is_frames = {s: df.iloc[:cut_i] for s, df in aligned.items()}
-    oos_frames = {s: df.iloc[cut_i:] for s, df in aligned.items()}
+    oos_frames = {s: df.iloc[oos_start:] for s, df in aligned.items()}
     r_is = _run_backtest(agents, is_frames)
     r_oos = _run_backtest(agents, oos_frames)
     return {"split_at": str(common[cut_i]),
+            "embargo_bars": emb,
+            "oos_eval_starts_at": str(common[oos_start]) if oos_start < n else None,
             "in_sample": _summary(r_is.get("strategy", {}),
                                   r_is.get("n_trades", 0)),
             "out_of_sample": _summary(r_oos.get("strategy", {}),
                                       r_oos.get("n_trades", 0)),
-            "note": "thresholds frozen before the run; never tuned on OOS"}
+            "note": "thresholds frozen before the run; never tuned on OOS; "
+                    "embargo bars evaluated by neither side"}
 
 
 def run_mode(mode, config, agents, frames):
@@ -394,6 +740,18 @@ def run_mode(mode, config, agents, frames):
     if mode == "asset_attribution":
         return {"manifest": experiment_manifest(config, mode),
                 "result": asset_attribution(agents, frames)}
+    if mode == "signal_independence":
+        return {"manifest": experiment_manifest(config, mode),
+                "result": signal_independence(agents, frames)}
+    if mode == "data_audit":
+        tier = _tier_for_source(getattr(config, "source", "simulator"))
+        return {"manifest": experiment_manifest(config, mode),
+                "result": {"tier": tier,
+                           "tier_policy": DATA_TIERS[tier],
+                           "dataset_manifest": dataset_manifest(
+                               frames=frames, tier=tier,
+                               source=str(getattr(config, "source", ""))),
+                           "audit": audit_frames(frames)}}
     if mode == "research_suite":
         return run_research_suite(config, agents, frames)
     raise ValueError("unknown research mode '%s'; known modes: %s"
