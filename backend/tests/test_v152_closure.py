@@ -291,6 +291,7 @@ def test_T113_failed_save_blocks_entries_until_the_snapshot_lands():
         "every fill id is within the persisted fill sequence"
 
 
+
 def test_T114_aborted_cycle_leaves_no_bus_events_behind():
     """spec 2.4 T114: the bus is fully in-process (no external
     subscribers in build_engine) and the rollback truncates every topic
