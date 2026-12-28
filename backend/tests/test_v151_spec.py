@@ -65,7 +65,10 @@ def bars_frame(prices):
 
 def risk_ctx(pf, signal, critical=False, dq=None, vol=0.02,
              price=100.0, **extra):
+    # v1.5.2-RC-03.2: the mode is EXPLICIT - a missing execution_mode is a
+    # loud refusal in the production gates (RC031-P1-02), never a default.
     ctx = {"agents": {"portfolio": pf}, "symbol": "X",
+           "execution_mode": "simulator",
            "bars": bars_frame([price]),
            "features": {"vol20": vol}, "signal": signal,
            "data_quality": dq or {"ok": True, "status": "ok", "issues": {}}}
@@ -112,6 +115,7 @@ def test_T29_fill_phase_exception_blocks_new_entries():
     agents["execution"].fill_phase = _boom
     df = bars_frame(list(np.linspace(100, 130, 300)))
     ctx = {"agents": agents, "cycle": 1, "symbol": "TEST/USD",
+           "execution_mode": "replay",
            "time": "t", "bars": df, "bars_override": True,
            "replay": True, "votes": [], "phase": "full"}
     agents["orchestrator"].run(ctx)
@@ -135,6 +139,7 @@ def test_T30_queue_phase_failure_is_visible_and_latched():
     agents["execution"].queue_phase = _boom
     df = bars_frame(list(np.linspace(100, 130, 300)))
     ctx = {"agents": agents, "cycle": 1, "symbol": "TEST/USD",
+           "execution_mode": "replay",
            "time": "t", "bars": df, "bars_override": True,
            "replay": True, "votes": [], "phase": "full"}
     agents["orchestrator"].run(ctx)
@@ -152,6 +157,7 @@ def test_T30b_queue_fault_latch_blocks_next_cycle_entries():
     engine = build_engine(make_config())
     engine.execution_fault_latch = True
     ctx = {"agents": engine.agents, "cycle": 2, "symbol": "TEST/USD",
+           "execution_mode": "replay",
            "time": "t", "bars": bars_frame([100.0] * 300),
            "bars_override": True, "replay": True, "votes": [],
            "features": {"vol20": 0.02},
@@ -849,6 +855,7 @@ def test_T58b_fault_injection_feed_failure_blocks_entries():
     assert "data_feed" in h["checks"]["agent_errors"]
     # the cycle recorded the critical failure and refused new entries
     ctx = {"agents": engine.agents, "cycle": 99, "symbol": "TEST/USD",
+           "execution_mode": "replay",
            "bars": bars_frame([100.0] * 300), "bars_override": True,
            "replay": True, "votes": [], "features": {"vol20": 0.02},
            "data_quality": {"ok": True, "status": "ok", "issues": {}},
