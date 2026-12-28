@@ -45,7 +45,7 @@ from engine.pipeline import build_engine  # noqa: E402
 # v1.5.2 (spec 5.5): the FIXED UTC anchor - two deterministic runs see the
 # same simulator timestamps, so results, hashes and event counts must be
 # byte-identical (T145). Run with SMOKE_DETERMINISTIC=0 to anchor at wall
-clock (live calendar testing mode, disclosed separately).
+# clock (live calendar testing mode, disclosed separately).
 SIM_ANCHOR = os.environ.get("SMOKE_ANCHOR", "2026-01-01T00:00:00Z")
 DETERMINISTIC = os.environ.get("SMOKE_DETERMINISTIC", "1") == "1"
 

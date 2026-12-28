@@ -193,7 +193,7 @@ class BacktestAgent(BaseAgent):
                                 idx[sym_positions[s] + 1] <= ts:
                             sym_positions[s] += 1
                 regimes = {}
-                # v1.5.1 (spec P1-04): every symbol's availability is
+                # v1.5.1 (spec P0-04): every symbol's availability is
                 # decided BEFORE any fill or decision runs.
                 # v1.5.2 (spec P0-05): availability is split into TWO
                 # classes with different rights - `fresh` (the symbol's
