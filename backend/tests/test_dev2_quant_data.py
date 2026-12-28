@@ -1,7 +1,7 @@
 """Developer 2 - Quantitative Research, Market Data & Validation tests.
 
 v1.6-dev2 batch (spec sections P0-1..P1-3). Every methodology claim the
-research lab makes is backed here by a test, and every ANTI-METHODOLOGY
+research lab makes is backed here by a test, and every ANTI-mETHODOLOGY
 behavior (lookahead, boundary leak, cost skipping, post-hoc data edits,
 correlated-evidence inflation) has a NEGATIVE test proving the lab
 catches or refuses it.
