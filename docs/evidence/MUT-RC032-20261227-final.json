@@ -1,0 +1,203 @@
+{
+  "generated_at": "20261227-130846",
+  "classification_counts": {
+    "caught": 10,
+    "not_caught": 0,
+    "invalid_run": 0,
+    "plant_failed": 0
+  },
+  "caught_ratio_denominator": 10,
+  "note": "caught counts ONLY expected-test assertion failures on the planted source with zero collection/import/syntax errors (spec 10.2); invalid_run NEVER raises the ratio",
+  "results": [
+    {
+      "id": "M01",
+      "description": "turn missing finality into final",
+      "target": "backend/engine/engine.py",
+      "expected_test": "test_rc031_unknown_finality_is_never_a_default_true",
+      "sha256_before": "0a567cd15612661b55f90d04b52fedea05f1edfdd4d1cfcda0cb611ce62c9812",
+      "planted": true,
+      "restored": true,
+      "sha256_after": "0a567cd15612661b55f90d04b52fedea05f1edfdd4d1cfcda0cb611ce62c9812",
+      "classification": "caught",
+      "expected_test_collected": true,
+      "expected_test_failed_by_assertion": true,
+      "collection_errors": 0,
+      "import_errors": 0,
+      "syntax_errors": 0,
+      "notes": [
+        "KeyError: 'BTC/USD'"
+      ]
+    },
+    {
+      "id": "M02",
+      "description": "allow quarantined re-entry without revision",
+      "target": "backend/engine/engine.py",
+      "expected_test": "test_T02_redelivery_without_revision_id_is_refused_before_dq",
+      "sha256_before": "0a567cd15612661b55f90d04b52fedea05f1edfdd4d1cfcda0cb611ce62c9812",
+      "planted": true,
+      "restored": true,
+      "sha256_after": "0a567cd15612661b55f90d04b52fedea05f1edfdd4d1cfcda0cb611ce62c9812",
+      "classification": "caught",
+      "expected_test_collected": true,
+      "expected_test_failed_by_assertion": true,
+      "collection_errors": 0,
+      "import_errors": 0,
+      "syntax_errors": 0,
+      "notes": [
+        "AssertionError: re-quarantine must not inflate the total\nassert 2 == 1\n +  where 2 = <engine.engine.Engine object at 0x7f5821470ef0>.quarantined_total"
+      ]
+    },
+    {
+      "id": "M03",
+      "description": "skip the guard restore on quarantine",
+      "target": "backend/engine/engine.py",
+      "expected_test": "test_rc031_quarantine_rollback_is_exact",
+      "sha256_before": "0a567cd15612661b55f90d04b52fedea05f1edfdd4d1cfcda0cb611ce62c9812",
+      "planted": true,
+      "restored": true,
+      "sha256_after": "0a567cd15612661b55f90d04b52fedea05f1edfdd4d1cfcda0cb611ce62c9812",
+      "classification": "caught",
+      "expected_test_collected": true,
+      "expected_test_failed_by_assertion": true,
+      "collection_errors": 0,
+      "import_errors": 0,
+      "syntax_errors": 0,
+      "notes": [
+        "AssertionError: the guard is restored EXACTLY\nassert {'AAPL': '202...:08:00+00:00'} == {'AAPL': '202...:08:00+00:00'}\n  \n  Omitting 2 identical items, use -vv t"
+      ]
+    },
+    {
+      "id": "M04",
+      "description": "skip the watermark restore on quarantine",
+      "target": "backend/engine/engine.py",
+      "expected_test": "test_rc031_quarantine_rollback_is_exact",
+      "sha256_before": "0a567cd15612661b55f90d04b52fedea05f1edfdd4d1cfcda0cb611ce62c9812",
+      "planted": true,
+      "restored": true,
+      "sha256_after": "0a567cd15612661b55f90d04b52fedea05f1edfdd4d1cfcda0cb611ce62c9812",
+      "classification": "caught",
+      "expected_test_collected": true,
+      "expected_test_failed_by_assertion": true,
+      "collection_errors": 0,
+      "import_errors": 0,
+      "syntax_errors": 0,
+      "notes": [
+        "AssertionError: the watermark is restored\nassert {'AAPL|1m': '...:09:00+00:00'} == {'AAPL|1m': '...:09:00+00:00'}\n  \n  Omitting 2 identical items, use -vv to sh"
+      ]
+    },
+    {
+      "id": "M05",
+      "description": "commit a quarantined event to the ledger",
+      "target": "backend/engine/engine.py",
+      "expected_test": "test_T19_a_quarantined_event_never_enters_processed_events",
+      "sha256_before": "0a567cd15612661b55f90d04b52fedea05f1edfdd4d1cfcda0cb611ce62c9812",
+      "planted": true,
+      "restored": true,
+      "sha256_after": "0a567cd15612661b55f90d04b52fedea05f1edfdd4d1cfcda0cb611ce62c9812",
+      "classification": "caught",
+      "expected_test_collected": true,
+      "expected_test_failed_by_assertion": true,
+      "collection_errors": 0,
+      "import_errors": 0,
+      "syntax_errors": 0,
+      "notes": [
+        "AssertionError: assert 'evt:v2|BTC/USD|1m|2026-12-27T13:14:00+00:00' not in {'evt:v2|AAPL|1m|2026-12-27T13:09:00+00:00': '2026-12-27T13:09:05.518901+00:00', 'ev"
+      ]
+    },
+    {
+      "id": "M06",
+      "description": "drop the quarantine_ledger_changed trigger",
+      "target": "backend/engine/engine.py",
+      "expected_test": "test_T12_run_cycle_persists_the_ledger_without_manual_save",
+      "sha256_before": "0a567cd15612661b55f90d04b52fedea05f1edfdd4d1cfcda0cb611ce62c9812",
+      "planted": true,
+      "restored": true,
+      "sha256_after": "0a567cd15612661b55f90d04b52fedea05f1edfdd4d1cfcda0cb611ce62c9812",
+      "classification": "caught",
+      "expected_test_collected": true,
+      "expected_test_failed_by_assertion": true,
+      "collection_errors": 0,
+      "import_errors": 0,
+      "syntax_errors": 0,
+      "notes": [
+        "AssertionError: the refusal evidence is on disk after run_cycle alone\nassert 'evt:v2|BTC/USD|1m|2026-12-27T13:14:00+00:00' in {}"
+      ]
+    },
+    {
+      "id": "M07",
+      "description": "absent conflict evidence becomes clear",
+      "target": "backend/engine/agents/agent_05_data_quality.py",
+      "expected_test": "test_T21_missing_attempt_conflict_is_unknown_never_clear",
+      "sha256_before": "6717686e975952d82d14cfcaaf595a80756e12fa62d7700e3010c7cde6e71f77",
+      "planted": true,
+      "restored": true,
+      "sha256_after": "6717686e975952d82d14cfcaaf595a80756e12fa62d7700e3010c7cde6e71f77",
+      "classification": "caught",
+      "expected_test_collected": true,
+      "expected_test_failed_by_assertion": true,
+      "collection_errors": 0,
+      "import_errors": 0,
+      "syntax_errors": 0,
+      "notes": [
+        "AssertionError: assert 'clear' == 'unknown'\n  \n  - unknown\n  + clear"
+      ]
+    },
+    {
+      "id": "M08",
+      "description": "copy price_execution verdict into stop verdict",
+      "target": "backend/engine/agents/agent_05_data_quality.py",
+      "expected_test": "test_T27_the_verdicts_match_the_truth_table",
+      "sha256_before": "6717686e975952d82d14cfcaaf595a80756e12fa62d7700e3010c7cde6e71f77",
+      "planted": true,
+      "restored": true,
+      "sha256_after": "6717686e975952d82d14cfcaaf595a80756e12fa62d7700e3010c7cde6e71f77",
+      "classification": "caught",
+      "expected_test_collected": true,
+      "expected_test_failed_by_assertion": true,
+      "collection_errors": 0,
+      "import_errors": 0,
+      "syntax_errors": 0,
+      "notes": [
+        "assert False is True"
+      ]
+    },
+    {
+      "id": "M09",
+      "description": "a vacuous assertion sneaks back into a test file",
+      "target": "backend/tests/test_v152_rc03.py",
+      "expected_test": "test_T29_no_vacuous_or_true_assertions_in_the_test_tree",
+      "sha256_before": "13b2bef0a246776ba6c25180754a1f9d03c6b3bbf1e53748cf35546e475a9c37",
+      "planted": true,
+      "restored": true,
+      "sha256_after": "13b2bef0a246776ba6c25180754a1f9d03c6b3bbf1e53748cf35546e475a9c37",
+      "classification": "caught",
+      "expected_test_collected": true,
+      "expected_test_failed_by_assertion": true,
+      "collection_errors": 0,
+      "import_errors": 0,
+      "syntax_errors": 0,
+      "notes": [
+        "AssertionError: or True found: [{'kind': 'or_true_assert', 'file': '/home/z/my-project/21agent/rc032/backend/tests/test_v152_rc03.py', 'line': 103, 'snippet': b"
+      ]
+    },
+    {
+      "id": "M10",
+      "description": "harness accepts collection errors as caught",
+      "target": "scripts/mutation_rc03.py",
+      "expected_test": "test_T34_collection_and_syntax_errors_are_invalid_run",
+      "sha256_before": "be4b49dfed0ece3991d49375e602504325b0f02594178f0e735aaa4034f4639f",
+      "planted": true,
+      "restored": true,
+      "sha256_after": "be4b49dfed0ece3991d49375e602504325b0f02594178f0e735aaa4034f4639f",
+      "classification": "caught",
+      "expected_test_collected": true,
+      "expected_test_failed_by_assertion": true,
+      "collection_errors": 0,
+      "import_errors": 0,
+      "syntax_errors": 0,
+      "notes": [
+        "AssertionError: an ImportError/CollectionError is NEVER a caught mutation\nassert 'caught' == 'invalid_run'\n  \n  - invalid_run\n  + caught"
+      ]
+    }
+  ]
+}

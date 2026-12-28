@@ -41,6 +41,10 @@ sys.path.insert(0, os.path.abspath(
 
 from engine.bus import EventBus  # noqa: E402
 from engine.config import EngineConfig  # noqa: E402
+# v1.5.2-RC-03.2 (spec P1-06): the execution-phase tests provide the
+# EXPLICIT metadata the fail-closed gates require - no implicit upgrades.
+sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
+from rc03_compat import eligible_contract  # noqa: E402
 from engine.indicators import (sma, ema, rsi, macd, bollinger, atr, adx,  # noqa: E402
                                stochastic, obv, vwap, vwap_session, zscore)
 from engine.pipeline import build_engine  # noqa: E402
@@ -255,6 +259,7 @@ def test_drawdown_circuit_breaker_flattens():
     assert pf.breaker_active is True
     rm = RiskManagerAgent(bus, config)
     ctx = {"agents": {"portfolio": pf}, "symbol": "X",
+           "execution_mode": "simulator",
            "bars": bars_frame([80.0]),
            "features": {"vol20": 0.01},
            "signal": {"direction": "long", "confidence": 0.9}}
@@ -283,6 +288,8 @@ def test_stop_loss_closes_position():
     bar = pd.DataFrame({"open": [96.5], "high": [96.8], "low": [95.0],
                         "close": [95.0], "volume": [1000.0]}, index=idx)
     out = ex.fill_phase({"agents": {"portfolio": pf}, "symbol": "X",
+                         "execution_mode": "simulator",
+                         "data_quality_contract": eligible_contract(),
                          "bars": bar, "time": "t"})
     stop = out.get("intrabar_stop")
     assert stop is not None and stop["filled"] is True
@@ -310,6 +317,8 @@ def test_stop_triggers_on_intrabar_low_not_only_close():
     bar = pd.DataFrame({"open": [97.0], "high": [98.0], "low": [95.5],
                         "close": [97.0], "volume": [1000.0]}, index=idx)
     out = ex.fill_phase({"agents": {"portfolio": pf}, "symbol": "X",
+                         "execution_mode": "simulator",
+                         "data_quality_contract": eligible_contract(),
                          "bars": bar, "time": "t"})
     stop = out.get("intrabar_stop")
     assert stop is not None
@@ -333,6 +342,8 @@ def test_stop_gap_flag_when_open_breaches_stop():
     bar = pd.DataFrame({"open": [90.0], "high": [91.0], "low": [89.0],
                         "close": [90.0], "volume": [1000.0]}, index=idx)
     out = ex.fill_phase({"agents": {"portfolio": pf}, "symbol": "X",
+                         "execution_mode": "simulator",
+                         "data_quality_contract": eligible_contract(),
                          "bars": bar, "time": "t"})
     stop = out.get("intrabar_stop")
     assert stop is not None
@@ -448,6 +459,7 @@ def test_gross_exposure_cap_blocks_new_orders():
     # v1.5.1 (spec P0-03/T36): the signal must carry its quorum evidence -
     # a missing families_agreeing is fail-closed and blocks before the cap.
     ctx = {"agents": {"portfolio": pf}, "symbol": "D",
+           "execution_mode": "simulator",
            "bars": bars_frame([1.0]),
            "features": {"vol20": 0.01},
            "signal": {"direction": "long", "confidence": 0.9,
@@ -476,6 +488,7 @@ def test_exposure_cap_allows_risk_reducing_orders():
     pf.peak_equity = pf.equity_value()
     rm = RiskManagerAgent(bus, config)
     ctx = {"agents": {"portfolio": pf}, "symbol": "X",
+           "execution_mode": "simulator",
            "bars": bars_frame([1.0]),
            "features": {"vol20": 0.01},
            "signal": {"direction": "short", "confidence": 0.9,
@@ -495,6 +508,7 @@ def test_sizing_respects_per_trade_risk():
     rm = RiskManagerAgent(bus, config)
     vol = 0.02  # 2-sigma stop distance = 4% of price
     ctx = {"agents": {"portfolio": pf}, "symbol": "X",
+           "execution_mode": "simulator",
            "bars": bars_frame([100.0]),
            "features": {"vol20": vol},
            "signal": {"direction": "long", "confidence": 1.0,
@@ -516,12 +530,16 @@ def test_execution_queues_then_fills_at_next_open():
     ex = ExecutionAgent(bus, config)
     order = {"symbol": "X", "side": "buy", "qty": 10.0, "ref_price": 100.0}
     ctx1 = {"symbol": "X", "bars": bars_frame([100.0]),
+            "execution_mode": "simulator",
+            "data_quality_contract": eligible_contract(),
             "agents": {"portfolio": pf}, "order_result": {"order": order},
             "time": "t1"}
     out1 = ex.process(ctx1)
     assert out1.get("queued") is True and out1.get("filled") is False
     assert pf.cash == config.initial_capital          # nothing filled yet
     ctx2 = {"symbol": "X", "bars": bars_frame([100.0, 102.0]),
+            "execution_mode": "simulator",
+            "data_quality_contract": eligible_contract(),
             "agents": {"portfolio": pf}, "order_result": {}, "time": "t2"}
     out2 = ex.process(ctx2)
     assert out2.get("filled") is True
@@ -540,6 +558,8 @@ def test_execution_refuses_same_bar_fill():
     ex = ExecutionAgent(bus, config)
     ts = "2026-01-01 00:01:00+00:00"
     ctx = {"symbol": "X", "bars": bars_frame([100.0, 101.0]),
+           "execution_mode": "simulator",
+           "data_quality_contract": eligible_contract(),
            "agents": {"portfolio": pf}, "time": "t", "bar_ts": ts}
     ex.pending["X"] = {"kind": "target", "symbol": "X", "side": "buy",
                        "qty": 10.0, "ref_price": 100.0, "signal_ts": ts}
@@ -550,6 +570,8 @@ def test_execution_refuses_same_bar_fill():
     assert pf.cash == config.initial_capital        # nothing filled
     # a genuinely NEW bar fills normally
     ctx2 = {"symbol": "X", "bars": bars_frame([100.0, 101.0, 102.0]),
+            "execution_mode": "simulator",
+            "data_quality_contract": eligible_contract(),
             "agents": {"portfolio": pf}, "time": "t2",
             "bar_ts": "2026-01-01 00:02:00+00:00"}
     out2 = ex.process(ctx2)
@@ -568,6 +590,8 @@ def test_stop_order_fills_with_extra_slippage():
     pf.positions["X"] = {"qty": 10.0, "avg": 100.0}
     pf.last_price["X"] = 100.0
     ctx = {"symbol": "X", "bars": bars_frame([100.0, 95.0]),
+           "execution_mode": "simulator",
+           "data_quality_contract": eligible_contract(),
            "agents": {"portfolio": pf}, "time": "t"}
     out = ex.process(ctx)
     assert out["filled"] is True and out["stop_order"] is True
@@ -758,6 +782,8 @@ def test_stale_orders_reconciled_at_fill():
     pf = PortfolioAgent(bus, config)
     ex = ExecutionAgent(bus, config)
     ctx = {"symbol": "X", "bars": bars_frame([100.0]),
+           "execution_mode": "simulator",
+           "data_quality_contract": eligible_contract(),
            "agents": {"portfolio": pf}, "time": "t"}
 
     # stale close for a long 50, but the position is already flat -> skipped
@@ -780,6 +806,8 @@ def test_stale_orders_reconciled_at_fill():
     pf.last_price["Y"] = 100.0
     ex.pending["Y"] = {"kind": "target", "symbol": "Y", "side": "buy", "qty": 30.0}
     ctxY = {"symbol": "Y", "bars": bars_frame([100.0]),
+            "execution_mode": "simulator",
+            "data_quality_contract": eligible_contract(),
             "agents": {"portfolio": pf}, "time": "t2"}
     out = ex.process(ctxY)
     assert out["filled"] is True
@@ -794,13 +822,25 @@ def test_candle_guard_runs_pipeline_once_per_candle():
     pipeline when the last bar's timestamp was never processed. The old
     loop re-analysed the SAME candle every 1.5 s (~40 duplicate cycles per
     1-minute bar), issuing duplicate orders against stale next-opens."""
-    eng = build_engine(EngineConfig(persist_path=""))
+    eng = build_engine(EngineConfig(persist_path="",
+                                    dq_time_anchor="2026-01-01T01:00:00+00:00"))
     df = bars_frame([100.0] * 60)
     feed = eng.agents["data_feed"]
 
     def fixed(ctx):
         ctx["bars"] = df.tail(400)
-        return {"agent": "data_feed", "source": "fixed"}
+        # RC-03.2: the stub declares the SAME envelope facts the real feed
+        # adapter declares - identity + provenance + finality + the OWNED
+        # attempt-conflict declaration (never a missing-metadata
+        # implicit upgrade).
+        return {"agent": "data_feed", "source": "fixed",
+                "last_bar_ts": str(df.index[-1]),
+                "bar_meta": {"symbol": ctx.get("symbol"), "timeframe": "1m",
+                             "timestamp": str(df.index[-1]),
+                             "is_final": True,
+                             "attempt_conflict":
+                                 feed._attempt_conflict_envelope(
+                                     df, "fixed")}}
 
     feed.process = fixed
     runs0 = eng.agents["orchestrator"].runs
@@ -818,11 +858,23 @@ def test_candle_guard_runs_pipeline_once_per_candle():
 def test_engine_marks_all_positions_to_market_before_cycle():
     """v1.3: mark_to_market re-prices every position BEFORE the pipelines
     run, so risk sizing/cap/VaR/breaker see the current bar's prices."""
-    eng = build_engine(EngineConfig(persist_path=""))
+    eng = build_engine(EngineConfig(persist_path="",
+                                    dq_time_anchor="2026-01-01T01:00:00+00:00"))
     df = bars_frame([100.0] * 60)
     feed = eng.agents["data_feed"]
-    feed.process = lambda ctx: (ctx.update({"bars": df.tail(400)}),
-                                {"agent": "data_feed", "source": "fixed"})[1]
+
+    def fixed_stub(ctx):
+        ctx["bars"] = df.tail(400)
+        return {"agent": "data_feed", "source": "fixed",
+                "last_bar_ts": str(df.index[-1]),
+                "bar_meta": {"symbol": ctx.get("symbol"), "timeframe": "1m",
+                             "timestamp": str(df.index[-1]),
+                             "is_final": True,
+                             "attempt_conflict":
+                                 feed._attempt_conflict_envelope(
+                                     df, "fixed")}}
+
+    feed.process = fixed_stub
     pf = eng.agents["portfolio"]
     pf.positions["AAPL"] = {"qty": 10.0, "avg": 90.0}
     pf.last_price["AAPL"] = 90.0
