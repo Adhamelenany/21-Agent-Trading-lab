@@ -20,7 +20,7 @@ backend/tests/test_adversarial_v15.py::test_T07_terminal_liquidation_finalizes_e
 backend/tests/test_adversarial_v15.py::test_T07_terminal_point_is_last PASSED [  2%]
 backend/tests/test_adversarial_v15.py::test_T08_symmetric_benchmark_pays_costs PASSED [  2%]
 backend/tests/test_adversarial_v15.py::test_T09_flip_splits_ledger PASSED [  2%]
-backend/tests/test_adversarial_v15.py::test_T09_short_flip_and_partial_close_same_id PASSED [ 3%]
+backend/tests/test_adversarial_v15.py::test_T09_short_flip_and_partial_close_same_id PASSED [  3%]
 backend/tests/test_adversarial_v15.py::test_T10_same_bar_stop_after_entry PASSED [  3%]
 backend/tests/test_adversarial_v15.py::test_T12_touch_and_rebound_fills_at_stop_not_better PASSED [  3%]
 backend/tests/test_adversarial_v15.py::test_T13_real_feed_serves_only_final_bars PASSED [  3%]
