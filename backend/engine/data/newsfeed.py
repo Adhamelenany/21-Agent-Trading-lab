@@ -8,6 +8,13 @@ This feed gives that agent its own information source: actual headlines
 for the symbol's Yahoo Finance ticker.
 
 Design constraints (deterministic, offline-safe):
+- POINT-IN-TIME STATUS (v1.6-dev2, spec P1-1): this feed is LIVE-ONLY.
+  It is not a historical news archive - it cannot be replayed for a past
+  date, and it must NEVER be used inside a historical backtest (the
+  sentiment agent abstains in replay mode for exactly this reason). A
+  historical evaluation of sentiment requires a point-in-time archive
+  with publish-time, receive-time and revision metadata; none is
+  available under the current sources (see docs/DATA_SOURCES.md).
 - per-symbol cache refreshed every config.news_refresh_seconds;
 - failures are cached briefly (FAILURE_TTL) so a dead network never adds
   a latency spike to every cycle;
@@ -24,6 +31,7 @@ classification / negation handling stays out of scope until a proper
 point-in-time historical news source exists (the spec's own P2 gate:
 prove out-of-sample value or keep it disabled).
 """
+import hashlib
 import re
 import time
 import urllib.request
@@ -71,7 +79,8 @@ class NewsFeed:
                 f"?s={ticker}&region=US&lang=en-US")
 
     def get_headlines(self, symbol):
-        """Fresh headlines for a symbol: [{"title": str, "published": str}].
+        """Fresh headlines for a symbol: items with title/published/link/
+        guid/fingerprint/source/age_hours (v1.6-dev2 P1-1 provenance).
 
         Returns [] when nothing fresh is available (offline, blocked, no
         items) - callers must treat [] as "no news", not "neutral news".
@@ -84,54 +93,82 @@ class NewsFeed:
                 return []
             if not cached.get("failed") and now - cached["ts"] < refresh:
                 return cached["items"]
-        items = []
         try:
             req = urllib.request.Request(
                 self._rss_url(symbol),
                 headers={"User-Agent": "Mozilla/5.0 (trading-lab research)"})
             with urllib.request.urlopen(req, timeout=5.0) as resp:
                 data = resp.read()
-            root = ET.fromstring(data)
-            max_items = int(getattr(self.config, "news_max_headlines", 15))
-            seen_titles = set()
-            now_dt = datetime.now(timezone.utc)
-            for item in root.iter("item"):
-                title = (item.findtext("title") or "").strip()
-                pub = (item.findtext("pubDate") or "").strip()
-                if not title:
-                    continue
-                title = re.sub(r"\s+", " ", title)
-                # v1.5 spec 6.1: dedup by normalized title - a repeated
-                # headline must not double its lexicon weight
-                key = title.lower()
-                if key in seen_titles:
-                    continue
-                seen_titles.add(key)
-                # recency: parse the pub date; undated or stale items are
-                # rejected (stale news must not weight a live decision)
-                age_h = None
-                try:
-                    from email.utils import parsedate_to_datetime
-                    dt = parsedate_to_datetime(pub)
-                    if dt is not None:
-                        if dt.tzinfo is None:
-                            dt = dt.replace(tzinfo=timezone.utc)
-                        age_h = (now_dt - dt.astimezone(timezone.utc)).total_seconds() / 3600.0
-                except (TypeError, ValueError):
-                    age_h = None
-                if self.MAX_AGE_HOURS is not None and \
-                        (age_h is None or age_h > self.MAX_AGE_HOURS):
-                    continue
-                items.append({"title": title, "published": pub,
-                              "age_hours": round(age_h, 1) if age_h is not None else None})
-                if len(items) >= max_items:
-                    break
+            items = self._parse_items(
+                data, int(getattr(self.config, "news_max_headlines", 15)))
             self._cache[symbol] = {"items": items, "ts": now,
                                    "failed": not items}
             return items
         except Exception:
             self._cache[symbol] = {"items": [], "ts": now, "failed": True}
             return []
+
+    @staticmethod
+    def fingerprint(title, published, link=""):
+        """v1.6-dev2 (spec P1-1): stable content fingerprint for a news
+        item - sha256 over the normalized title + the raw published date
+        + the link. Duplicate stories (same fingerprint) are dropped once
+        and can never double their lexicon weight; a story edited later
+        gets a NEW fingerprint (both versions stay distinct and
+        auditable, never silently overwritten)."""
+        blob = "|".join([re.sub(r"\s+", " ", (title or "")).strip().lower(),
+                         (published or "").strip(), (link or "").strip()])
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+    def _parse_items(self, data, max_items):
+        """Parse an RSS payload into provenance-carrying items.
+
+        v1.6-dev2 (spec P1-1): every kept item carries its LINK, its
+        provider GUID, a CONTENT FINGERPRINT and the FEED URL as its
+        source - a vote that cites news is auditable back to the exact
+        story, and dedup keys on the fingerprint (not the bare title)."""
+        root = ET.fromstring(data)
+        items = []
+        seen = set()
+        now_dt = datetime.now(timezone.utc)
+        for item in root.iter("item"):
+            title = (item.findtext("title") or "").strip()
+            pub = (item.findtext("pubDate") or "").strip()
+            link = (item.findtext("link") or "").strip()
+            guid = (item.findtext("guid") or "").strip()
+            if not title:
+                continue
+            title = re.sub(r"\s+", " ", title)
+            fp = self.fingerprint(title, pub, link)
+            # v1.5 spec 6.1 + v1.6-dev2 P1-1: dedup by content
+            # fingerprint - a repeated story must not double its weight
+            if fp in seen:
+                continue
+            seen.add(fp)
+            # recency: parse the pub date; undated or stale items are
+            # rejected (stale news must not weight a live decision)
+            age_h = None
+            try:
+                from email.utils import parsedate_to_datetime
+                dt = parsedate_to_datetime(pub)
+                if dt is not None:
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    age_h = (now_dt - dt.astimezone(timezone.utc)).total_seconds() / 3600.0
+            except (TypeError, ValueError):
+                age_h = None
+            if self.MAX_AGE_HOURS is not None and \
+                    (age_h is None or age_h > self.MAX_AGE_HOURS):
+                continue
+            items.append({"title": title, "published": pub,
+                          "link": link or None,
+                          "guid": guid or None,
+                          "fingerprint": fp,
+                          "source": "yahoo_rss",
+                          "age_hours": round(age_h, 1) if age_h is not None else None})
+            if len(items) >= max_items:
+                break
+        return items
 
     @staticmethod
     def score(headlines):

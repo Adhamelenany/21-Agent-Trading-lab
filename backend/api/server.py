@@ -74,7 +74,8 @@ class BacktestBody(BaseModel):
 # "research_suite" mode. Unknown modes get 400 with the descriptions.
 VALID_MODES = {"replay", "out_of_sample", "walk_forward", "monte_carlo",
                "ablation", "cost_stress", "regime_breakdown",
-               "asset_attribution", "research_suite"}
+               "asset_attribution", "signal_independence", "data_audit",
+               "research_suite"}
 
 
 def create_app(engine):
