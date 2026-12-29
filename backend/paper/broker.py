@@ -230,7 +230,7 @@ class PaperBroker:
                 and not order["reduce_only"]:
             return False, "kill_switch_active"
         # 5. fresh FINAL price required for entry orders (stale/missing
-        #    data must never produce an entry fill)
+        # data must never produce an entry fill)
         px = self._valid_price(sym)
         if px is None and not order["reduce_only"]:
             return False, "no_valid_price_data"
