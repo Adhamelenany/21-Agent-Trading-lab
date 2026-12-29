@@ -177,3 +177,22 @@ audited against main@c43dc8d. 19 fixes, all P0 items closed:
 **قرارات الفرضيات القائمة تحت الدفعة:** كل نتائج المحاكي/النوافذ القصيرة تبقى **inconclusive بنيوياً** (طبقة البيانات) — لا ادعاء ربحية جديد، ولا تراجع عن أي قرار سابق.
 
 **ملاحظات تنسيق:** تعديل سطر واحد في `agent_18_portfolio.py` (إضافة `spread_bps` إلى قائمة provenance البيضاء) مطلوب ليدخل السبريد دفتر الحسابات — تنسيق مع Developer 1 عند الدمج.
+
+## E22 — دفعة إغلاق dev2 (v1.6-closure): تصحيح False Acceptance والصفقات المكتملة وتوحيد نموذج التكلفة | Closure Batch B
+
+**التاريخ:** 2026-12-29 | **المرجع:** التكليف التنفيذي الموحّد (Unified Final Developer Brief) أقسام B1–B6 | **الفرع:** `work/dev2-quant-data-research` محدّث على `main@6e74807`
+**التصنيف:** تصحيح منهجية وتصلب تحقق — **لا تغيير في العتبات أو الأوزان أو حدود المخاطر أو عدد الوكلاء.**
+
+| # | الخلل المُصلَح | الإصلاح | الاختبار |
+|---|---|---|---|
+| E22-1 (B1) | `experiment_verdict` يقبل ضمنياً عند غياب أدلة إلزامية: `beats_buy_hold=None` يمر، وغياب `mc.p5` يمر، وNaN/Inf تعبر المقارنات | كل دليل مفقود/غير صالح ⇒ `inconclusive` بقاعدة قرار مسماة (`buy_hold_unavailable`, `mc_unavailable`, `mc_invalid`, `oos_invalid`, `full_metrics_invalid`) + تحقق finite إلزامي لكل مقياس | `test_verdict_b1_*` (4 اختبارات) |
+| E22-2 (B2) | قاعدة `min_closed_trades` كانت تستقبل `n_trades` = عدد أحداث التنفيذ في الدفتر، لا الصفقات المكتملة | عدّ صريح `n_closed_round_trips` من سجلات `trade_closed` + فصل مسميات `n_fill_events`/`n_orders`/`n_open_positions`؛ الحكم لا يقبل عدّاً مفقوداً ولا يعود للأحداث | `test_b2_*` (3 اختبارات: قلب/إغلاق جزئي/تسميات المحرك) |
+| E22-3 (B3) | `rules` override كان يسمح بتخفيف القواعد المجمدة (R.update) | `_stricten_rules`: تخفيف أي قاعدة ⇒ `ValueError` صريح؛ التشديد فقط مسموح ومسجل في النتيجة | `test_verdict_b3_weakening_overrides_are_rejected` |
+| E22-4 (B4) | لا مسار متكامل لتحميل Dataset تاريخي مُتحقق منه قبل البحث | `engine/data/dataset.py`: mapping صريح → تحميل → تحقق بنيوي (أعمدة/ترتيب/Inf/OHLC) → `verify_manifest` للـ Manifest المحفوظ → هوية بيانات تسافر مع النتيجة؛ الطبقة `historical_research` تُكتسب بتحقق فعل لا بنص من المستخدم | `test_b4_*` (2 اختباران: roundtrip + رفض كل فشل) |
+| E22-5 (B5) | `audit_frames`: تسريب cadence بين الرموز، فحص NaN فقط، manifest_sha256 مقتطع 16 خانة، verify لا يفحص الملخص الكامل | cadence محلي لكل رمز (scalar/dict/استدلال ذاتي)، فحص Inf/سالب/OHLC مستحيل، تصنيف فجوات Session-aware بتقويم معلن (بلا تخمين)، بصمة 64 خانة، verify يشمل digest كامل + رموز ناقصة/زائدة | `test_b5_*` (4 اختبارات) |
+| E22-6 (B6) | Paper كان يطبق spread كاملاً + سبريد ثابت 1.0 لكل رمز بعيداً عن جدول المحرك | Paper وBacktest يقرآن `cost_detail_for` نفسها؛ نصف السبريد لكل اتجاه + Slippage + Commission مرة واحدة؛ سجل الملء يحمل `spread_bps/slippage_bps/commission_bps/cost_multiplier` | `test_b6_*` (2 اختباران) |
+| E22-7 (A1) | M07 mutation anchor اختفى بعد إعادة هيكلة PR #11 (المُصادق المركزي) | إعادة تأصيل M07 إلى `contracts.py::validate_attempt_conflict_evidence` — غياب التصريح يصبح "clear" ويجب أن يُكتشف | mutation 10/10 بلا plant_failed |
+
+**الأدلة:** 47/47 في `test_dev2_quant_data.py`؛ المجموعة الكاملة 491 passed / 15 failed (الفشل الخمسة عشر مطابقة حرفياً لـ main@6e74807 — مُسجّلة كخط الأساس، لا شيء منها من هذه الدفعة)؛ lint نظيف؛ Negative Smoke RC-032 **18/18**؛ Mutation **10/10** (`not_caught 0, invalid_run 0, plant_failed 0`).
+
+**قرارات الفرضيات:** لا قرار قبول جديد — التصحيح يزيل مسارات قبول زائفة فقط. كل نتيجة سابقة بقيت على قرارها؛ أي نتيجة كانت ستُقبل بنقص أدلة ستصبح الآن `inconclusive` بقرار مسمى.
