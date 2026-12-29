@@ -44,23 +44,41 @@ def make_broker(tmp_path=None, **kw):
     return PaperBroker(**kw)
 
 
+# v1.6-closure (C2): the event-clock contract - orders fill only on a
+# candle STRICTLY NEWER than the one they were decided on, at that new
+# candle's OPEN. These helpers feed explicit, increasing bar timestamps.
+def _ts(i):
+    return f"2026-01-01T00:{i:02d}:00+00:00"
+
+
+def feed(b, sym, price, i, final=True, source="test"):
+    b.observe_price(sym, price, ts=_ts(i), final=final,
+                    bar={"open": price, "high": price * 1.001,
+                         "low": price * 0.999, "close": price,
+                         "volume": 10.0}, source=source)
+
+
 # ----------------------------------------------------------------------
 # the order cycle
 # ----------------------------------------------------------------------
 def test_order_cycle_queued_fill_ledger_audit():
     b = make_broker()
-    b.observe_price("BTC/USD", 60000.0, final=True)
+    feed(b, "BTC/USD", 60000.0, 1)                 # candle 1 (final)
     o = b.submit_intent({"symbol": "BTC/USD", "side": "buy", "qty": 0.2,
                          "client_order_id": "c1"})
     assert o["status"] == "queued"          # phase 3: queued
+    assert b.tick() == []                    # C2: same candle NEVER fills
+    feed(b, "BTC/USD", 60100.0, 2)                 # candle 2 (final)
     fills = b.tick()                        # phase 4: paper fill
     assert len(fills) == 1
     f = fills[0]
-    # assumed costs: buy pays spread+slippage above the reference price
-    assert f["exec_price"] > 60000.0
+    # C2: filled at candle 2's OPEN (60100) + half-spread (1bps) +
+    # slippage (2bps) = 60100 * 1.0003 under the default cost table
+    assert f["exec_price"] == pytest.approx(60100.0 * 1.0003, rel=1e-9)
     assert f["commission"] > 0
     assert f["cost_basis"] == "assumed"     # never presented as real
     assert f["fill_id"].startswith("PF-") and f["order_id"].startswith("PO-")
+    assert f["bar_ts"] == _ts(2) and f["bar_final"] is True
     # phase 5: position update from the ledger
     assert b.positions["BTC/USD"]["qty"] == pytest.approx(0.2)
     # phase 6: cash debited notional + commission
@@ -76,21 +94,22 @@ def test_reject_reasons_are_explicit_not_silent():
     r = b.submit_intent({"symbol": "BTC/USD", "side": "buy", "qty": 0.1})
     assert r["status"] == "rejected" and r["reason_code"] == "no_valid_price_data"
     # stale price is not a fill price
-    b.observe_price("BTC/USD", 60000.0, final=True)
-    b.last_price["BTC/USD"]["received_at"] = time.time() - 9999
+    feed(b, "BTC/USD", 60000.0, 1)
+    b.last_final_bar["BTC/USD"]["received_at"] = time.time() - 9999
     r = b.submit_intent({"symbol": "BTC/USD", "side": "buy", "qty": 0.1})
     assert r["reason_code"] == "no_valid_price_data"
     # non-final (in-progress) candle is not a fill price either
-    b.observe_price("BTC/USD", 60000.0, final=False)
+    feed(b, "BTC/USD", 60000.0, 2, final=False)
     r = b.submit_intent({"symbol": "BTC/USD", "side": "buy", "qty": 0.1})
     assert r["reason_code"] == "no_valid_price_data"
 
 
 def test_idempotency_retry_never_executes_twice():
     b = make_broker()
-    b.observe_price("BTC/USD", 60000.0, final=True)
+    feed(b, "BTC/USD", 60000.0, 1)
     first = b.submit_intent({"symbol": "BTC/USD", "side": "buy", "qty": 0.1,
                              "client_order_id": "dup-1"})
+    feed(b, "BTC/USD", 60100.0, 2)
     b.tick()
     again = b.submit_intent({"symbol": "BTC/USD", "side": "buy", "qty": 0.1,
                              "client_order_id": "dup-1"})
@@ -114,7 +133,7 @@ def test_strict_intent_validation():
 
 def test_position_and_gross_caps():
     b = make_broker()  # max_position_pct 0.25, gross cap 0.75 default
-    b.observe_price("BTC/USD", 60000.0, final=True)
+    feed(b, "BTC/USD", 60000.0, 1)
     r = b.submit_intent({"symbol": "BTC/USD", "side": "buy", "qty": 0.5})
     assert r["reason_code"] == "position_cap_exceeded"
     assert r["status"] == "rejected"
@@ -122,14 +141,14 @@ def test_position_and_gross_caps():
 
 def test_session_order_budget():
     b = make_broker(max_orders_per_session=2)
-    b.observe_price("BTC/USD", 60000.0, final=True)
+    feed(b, "BTC/USD", 60000.0, 1)
     assert b.submit_intent({"symbol": "BTC/USD", "side": "buy",
                             "qty": 0.001})["status"] == "queued"
-    b.tick()
+    feed(b, "BTC/USD", 60100.0, 2)
+    b.tick()                              # the buy fills on candle 2
     assert b.submit_intent({"symbol": "BTC/USD", "side": "sell",
                             "qty": 0.001,
                             "reduce_only": True})["status"] == "queued"
-    b.tick()
     r = b.submit_intent({"symbol": "BTC/USD", "side": "buy", "qty": 0.001})
     assert r["reason_code"] == "session_order_budget_exhausted"
 
@@ -139,10 +158,12 @@ def test_session_order_budget():
 # ----------------------------------------------------------------------
 def test_kill_switch_blocks_new_exposure_allows_reduction():
     b = make_broker()
-    b.observe_price("BTC/USD", 60000.0, final=True)
+    feed(b, "BTC/USD", 60000.0, 1)
     b.submit_intent({"symbol": "BTC/USD", "side": "buy", "qty": 0.2})
-    b.tick()
+    feed(b, "BTC/USD", 60000.0, 2)
+    b.tick()                              # the buy fills on candle 2
     b.activate_kill_switch("ops", "circuit test")
+    feed(b, "AAPL", 200.0, 3)
     assert b.submit_intent({"symbol": "AAPL", "side": "buy",
                             "qty": 5})["reason_code"] == "kill_switch_active"
     grow = b.submit_intent({"symbol": "BTC/USD", "side": "buy", "qty": 0.2})
@@ -150,19 +171,21 @@ def test_kill_switch_blocks_new_exposure_allows_reduction():
     reduce = b.submit_intent({"symbol": "BTC/USD", "side": "sell", "qty": 0.1,
                               "reduce_only": True})
     assert reduce["status"] == "queued"       # risk reduction stays possible
+    feed(b, "BTC/USD", 60000.0, 4)
     b.tick()
     assert b.positions["BTC/USD"]["qty"] == pytest.approx(0.1)
     b.deactivate_kill_switch("ops", "restored")
-    b.observe_price("AAPL", 200.0, final=True)
+    feed(b, "AAPL", 200.0, 5)
     ok = b.submit_intent({"symbol": "AAPL", "side": "buy", "qty": 1})
     assert ok["status"] == "queued"
 
 
 def test_reduce_only_cannot_increase():
     b = make_broker()
-    b.observe_price("BTC/USD", 60000.0, final=True)
+    feed(b, "BTC/USD", 60000.0, 1)
     b.submit_intent({"symbol": "BTC/USD", "side": "buy", "qty": 0.2})
-    b.tick()
+    feed(b, "BTC/USD", 60000.0, 2)
+    b.tick()                              # the buy fills on candle 2
     r = b.submit_intent({"symbol": "BTC/USD", "side": "sell", "qty": 0.9,
                          "reduce_only": True})
     assert r["reason_code"] == "reduce_only_violation"
@@ -189,14 +212,15 @@ def test_reconciliation_ok_by_default():
 
 def test_reconciliation_breach_blocks_entries_not_reductions():
     b = make_broker()
-    b.observe_price("BTC/USD", 60000.0, final=True)
+    feed(b, "BTC/USD", 60000.0, 1)
     b.submit_intent({"symbol": "BTC/USD", "side": "buy", "qty": 0.2})
+    feed(b, "BTC/USD", 60000.0, 2)
     b.tick()
     b.cash += 1234.5                        # tamper: ledger disagrees
     r = b.reconcile()
     assert r["ok"] is False
     assert r["breach"]["mismatches"]
-    b.observe_price("BTC/USD", 60000.0, final=True)
+    feed(b, "BTC/USD", 60000.0, 3)
     entry = b.submit_intent({"symbol": "AAPL", "side": "buy", "qty": 1})
     assert entry["reason_code"] == "reconciliation_breach"
     reduce = b.submit_intent({"symbol": "BTC/USD", "side": "sell",
@@ -209,10 +233,11 @@ def test_reconciliation_breach_blocks_entries_not_reductions():
 # ----------------------------------------------------------------------
 def test_restore_preserves_account_and_cancels_queued(tmp_path):
     b = make_broker(tmp_path)
-    b.observe_price("BTC/USD", 60000.0, final=True)
+    feed(b, "BTC/USD", 60000.0, 1)
     b.submit_intent({"symbol": "BTC/USD", "side": "buy", "qty": 0.2,
                      "client_order_id": "r-1"})
-    b.tick()
+    feed(b, "BTC/USD", 60000.0, 2)
+    b.tick()                                 # the buy fills on candle 2
     # a queued order that must NOT survive as executable
     b.submit_intent({"symbol": "BTC/USD", "side": "sell", "qty": 0.05,
                      "reduce_only": True, "client_order_id": "r-2"})
@@ -237,7 +262,7 @@ def test_save_is_atomic_and_versioned(tmp_path):
     b = make_broker(tmp_path)
     b.save_state()
     raw = json.load(open(str(tmp_path / "paper_state.json")))
-    assert raw["schema_version"] == 1
+    assert raw["schema_version"] == 2        # v1.6-closure (C5/C8) schema
     assert not os.path.exists(str(tmp_path / "paper_state.json.tmp"))
 
 
