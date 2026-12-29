@@ -79,7 +79,7 @@
       "expected_test_collected": true,
       "expected_test_failed_by_assertion": true,
       "collection_errors": 0,
-      "import_errors": 1,
+      "import_errors": 0,
       "syntax_errors": 0,
       "notes": [
         "AssertionError: the watermark is restored\nassert {'BTC/USD|1m'...:55:00+00:00'} == {'BTC/USD|1m'...:55:00+00:00'}\n  \n  Omitting 2 identical items, use -vv to sh"
