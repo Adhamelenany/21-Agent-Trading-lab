@@ -10,6 +10,17 @@ A full quantitative-trading lab powered by **21 agents** (each with its own anal
 >
 > Run with paper money only. After the adversarial v1.2 review we state plainly: the 9 analysts all read the **same price series** (after family aggregation the true signal sources ≈ 2 correlated signals, not 21 independent ones), the free yfinance window is for exploration, not statistical validation, and every displayed metric is annualized on the configured bar frequency (`bar_minutes`).
 
+## ما الجديد في v1.6 | What's new in v1.6 — Product, Operations & Paper Trading (Developer 3)
+
+طبقة الاستخدام والتشغيل الكاملة (الوثيقة `03_Developer_Product_Operations_Paper.md`):
+
+1. **Paper Trading معزول بالكامل** — طبقة `backend/paper/` بحساب افتراضي مستقل، دورة أمر موثقة (intent → risk → queued → fill/reject → position → ledger → audit)، تكاليف موسومة `assumed`، Idempotency بـ`client_order_id` (عبر الـ restart أيضاً)، استعادة دون إعادة تنفيذ الأوامر القديمة، مصالحة دورية توقف الدخول الجديد عند أي اختلاف، Kill Switch يحافظ على أوامر خفض المخاطر، وسجل تدقيق قابل للتصدير. **لا يوجد أي نقل أوامر إلى وسيط** (برهان ثلاثي: فحص imports + بوابة adapter مغلقة + عقد البيانات) — `docs/PAPER-TRADING-REPORT.md`.
+2. **عقد API محكم** — مظروف أخطاء موحد `{code, reason, message}`، رفض صريح للقيم خارج النطاق بدل القصّ الصامت، هوية تشغيل (`run_id` + حالة `running/busy/completed/failed`) لكل Backtest/Research فلا تُعرض نتيجة قديمة كنتيجة حالية، واختبارات تكامل تثبت تطابق الواجهة مع FastAPI — `docs/API-CONTRACT.md`.
+3. **صدق تشغيلي في اللوحة** — `OpsPanel` جديد: مصدر البيانات ووضع التنفيذ، نهائية الشمعة (tri-state)، حالة السوق منفصلة عن تقادم البيانات، شدة DQ وأسبابها، عدادات العزل/الرفض، القاطع، `durable_commit_pending`، وضع SAFE، وحالات الوكلاء success/abstain/error/skipped بلا تمييع.
+4. **أوامر تشغيل موحدة** — `scripts/lab.sh` (Linux/macOS) و`scripts/lab.ps1` (Windows): setup / start / stop / health / backup / restore مع preflight عملي — `docs/INSTALL-OPERATIONS.md`.
+5. **أمان محلي** — رفض الإقلاع عند ربط غير loopback بلا `api_key`، لا أسرار في حزمة الواجهة (المفتاح يُدخل وقت التشغيل)، سجلات دوّارة بلا مفاتيح، إيقاف Graceful مع checkpoint نهائي (أصلح خطأ SIGTERM في run.py)، نسخ احتياطي/استعادة موثقة مع خطة rollback.
+6. **تثبيت قابل للتكرار** — `requirements-lock.txt` + `package-lock.json`، ورحلة استخدام قابلة لإعادة الإنتاج: `scripts/journey_check.sh` يولّد دليل 14/14 خطوة في `docs/evidence/JOURNEY-*.md`.
+
 ## ما الجديد في v1.5 | What's new in v1.5 (Adversarial Audit & Research Integrity)
 
 المراجعة الخصمية الثالثة بمواصفة هندسية كاملة، مبنية على `main - c43dc8d`. الإصلاحات تُغلق عيوب P0 في اتساق Backtest مع المحرك الحي، والمحاسبة، وبوابات القرار:
@@ -27,7 +38,7 @@ A full quantitative-trading lab powered by **21 agents** (each with its own anal
 11. **تصفية نهائية بنقطة أسهم ختامية** — المواصفة 4.2: التصفية القسرية كانت تُغلق المراكز بالتكاليف لكن المقاييس حُسبت من منحنى **قبل** التصفية؛ الآن نقطة Equity ختامية بعد التسوية تدخل كل المقاييس.
 12. **Bootstrap حرفي** — المواصفة 6.7: monte_carlo كان يرسم أطوال كتل منتظمة التوزيع ويسميها "stationary bootstrap"؛ الآن Politis-Romano حرفياً: أطوال كتل هندسية بمتوسط `mc_block` وبدايات دائرية، مع ذكر الخوارزمية والseed وعدد المسارات.
 13. **فصل الـ attribution** — المواصفة 4.9: `regime_breakdown` كان يدلو عائد **المحفظة** المشروطاً بنظام كل رمز على أنه عائد الرمز؛ الآن مخرجان مفصولان ومسميان صراحة: portfolio-conditioned slices وasset P&L (`asset_attribution`).
-14. **خط أساس trend-only حقيقي** — المواصفة 4.8: `baseline_trend_only` كان يفعّل صفر عائلات فلا يصوت ولا يتداول؛ الآن وكيل Trend يصوت وحده عبر `vote_allow` والمرحلة تُصنف baseline مقابل no_trade_control، والحصة العائلية تُخفض إلى 1 داخل الـ ablation فقط.
+14. **خط أساس trend-only حقيقي** — المواصفة 4.8: `baseline_trend_only` كان يفعّل صفر عائلات فلا يصوت ولا يتداول؛ الآن وكيل Trend يصوت وحده عبر `vote_allow` والمرحلة تُصنف baseline مقابل no_trade_control، والحصة العائلية تُُخفض إلى 1 داخل الـ ablation فقط.
 15. **أوضاع بحث صريحة** — المواصفة 5.8: كل وضع يشغّل تجربته فقط (`out_of_sample` / `walk_forward` / `monte_carlo` / `ablation` / `cost_stress` / `regime_breakdown` / `asset_attribution`)، والمجموعة الكاملة اسمها الصريح `research_suite`؛ الوضع المجهول = 400 مع وصف كل وضع.
 16. **مقاييس صادقة** — المواصفة 6.5: `var_1d` يُسلم باسمه الحقيقي `one_bar_parametric_loss_proxy` (σ شمعة واحدة × 1.65) مع Expected Shortfall (2.33σ) بجانبه، و`target_vol` حذف من الإعدادات (بلا مستهلك ولا تحكم فعلي).
 17. **انضباط الأصوات** — المواصفة 6.3/6.4/6.9: Mean Reversion يخفض صوته ×0.5 في النظام الاتجاهي (regime_fit قرار لا نص)، وكيل Volume يمتنع عند نقص/انعدام الحجم (كان ZeroDivisionError صامتاً)، Pattern يعتزل عند تعادل الصاعد والهابط بنفس القوة، Regime بخدودية `regime_hold_bars`، ونص Trend أصبح "elevated ADX>18" كما يُقاس فعلاً، وبذور wick/volume للمحاكي منفصلة لكل رمز (T28).
@@ -123,25 +134,40 @@ A full quantitative-trading lab powered by **21 agents** (each with its own anal
 
 ## البدء السريع | Quickstart
 
-### 1) المحرك الخلفي (Python)
+### الطريقة الموحدة (موصى بها — v1.6)
+
+```bash
+./scripts/lab.sh setup    # تثبيت الاعتمادات المثبتة الإصدارات + بناء الواجهة
+./scripts/lab.sh start    # preflight ثم تشغيل الخلفية والواجهة معاً
+./scripts/lab.sh health   # فحص الحالة المشتقة للخلفية والواجهة
+./scripts/lab.sh stop     # إيقاف Graceful مع checkpoint نهائي وحفظ حساب Paper
+./scripts/lab.sh backup   # نسخة احتياطية موقّتة لحالة المحرك وPaper (آخر 10)
+./scripts/lab.sh restore backups/state-<timestamp>
+```
+
+على Windows: الأوامر نفسها عبر `scripts\lab.ps1`. الدليل الكامل: `docs/INSTALL-OPERATIONS.md`، ورحلة الاستخدام القابلة للتحقق: `scripts/journey_check.sh`.
+
+### يدوياً (كما في الإصدارات السابقة)
+
+**المحرك الخلفي (Python)**
 
 ```bash
 cd backend
-pip install -r ../requirements.txt
+pip install -r ../requirements-lock.txt   # إصدارات مثبتة
 python run.py
 # API: http://localhost:8000  — Swagger: http://localhost:8000/docs
 ```
 
-### 2) لوحة التحكم (Next.js)
+**لوحة التحكم (Next.js)**
 
 ```bash
 cd frontend
-npm install
-npm run dev
+npm ci           # من package-lock.json
+npm run start    # بعد npm run build
 # Dashboard: http://localhost:3000
 ```
 
-### 3) التبديل بين المحاكاة والبيانات الحقيقية
+### التبديل بين المحاكاة والبيانات الحقيقية
 
 - من اللوحة: أزرار `simulator` / `real` أعلى الصفحة.
 - من الملف: عدّل `config/config.json` → `"source": "simulator" | "real"`.

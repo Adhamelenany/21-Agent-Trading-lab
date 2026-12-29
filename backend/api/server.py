@@ -1,45 +1,36 @@
-"""REST API: engine state, manual cycles, data-source switch, backtest, research.
+"""REST API: engine state, manual cycles, data-source switch, backtest,
+research, health, safe mode and the isolated paper-trading layer.
 
-v1.1: engine entry points are lock-guarded inside Engine, and an optional
-API key (config.api_key) protects the mutating endpoints: when set, every
-POST under /api/ requires an X-API-Key header. /api/health stays open for
-probes. Leave api_key null for local development.
+v1.1-v1.5.2 history: see git log (API key middleware, background
+backtest/research threads, research mode contract, derived health,
+CORS restriction, safe-mode clear). The v1.5.x behaviours are preserved.
 
-v1.2: the backtest runs in a background thread (POST /api/backtest starts
-it, GET /api/backtest/status polls it) - the old synchronous endpoint held
-the engine lock for minutes and froze every other request. Switching the
-data source is refused while positions are open: mixing simulated fills
-with real market prices turns equity and PnL into nonsense.
+v1.6 (Developer 3, spec P0-2 / P1-1 / P1-2):
 
-v1.3: POST /api/research + GET /api/research/status expose the Research
-Validation Lab (ablation, walk-forward, Monte Carlo) - it runs on an
-isolated copy of the agents in a background thread, exactly like the
-backtest, and can never block or corrupt the live engine.
-
-v1.4 (API-surface merge): POST /api/backtest accepts an optional
-{bars, modes} body (replay, out_of_sample, walk_forward, monte_carlo).
-The replay runs in the backtest thread; every non-replay mode maps to the
-Research Validation Lab suite (walk-forward folds, Monte Carlo block
-bootstrap, ablation, cost stress, regime breakdown), which is started in
-its own thread - the backtest agent stays a pure replay and the heavy
-validation is never duplicated in two code paths.
-
-v1.5 (spec 5.6/5.7/5.8):
-- /api/health reflects the DERIVED engine status (healthy / degraded /
-  critical with reason codes) instead of a constant ok, and exposes no
-  secrets or account data.
-- CORS restricted to the configured dashboard origins - no wildcard; the
-  server binds 127.0.0.1 by default (run.py / config.api_host).
-- research modes have an explicit contract: each mode runs ONLY the
-  experiment its name states; the full suite is the explicit
-  'research_suite' mode; unknown modes get 400 with the mode list and
-  descriptions; the response announces what will run BEFORE starting.
-
-v1.5.1 (spec P0-06): POST /api/safe_mode/clear is the ONLY documented
-way to resume trading after a failed state restore - an explicit, logged
-operator action (engine.journal records operator + reason); 409 when the
-engine is not in SAFE mode.
+- UNIFIED ERROR ENVELOPE: every error response carries BOTH the legacy
+  ``detail`` (backward compatibility) and a structured
+  ``error: {"code", "reason", "message"}`` block the frontend can render
+  safely - machine-readable code, specific reason, user-safe message
+  (never stack traces, paths or secrets).
+- STRICT INPUT VALIDATION: out-of-range values are REJECTED with 400
+  and the allowed range instead of silently clamped (cycles 1..500,
+  backtest bars 100..5000); unknown sources / research modes keep the
+  400-with-description contract.
+- RUN IDENTITY: every backtest/research run gets a run_id, state
+  (running / completed / failed / busy), start/finish timestamps and
+  the run's config identity (semantics version, execution mode, source,
+  bars) so the dashboard can never present an old result as the result
+  of the current run. Engine files are untouched - the tracker wraps
+  the engine's own job API.
+- PAPER TRADING (spec P1-1): the isolated PaperBroker is exposed at
+  /api/paper/* - state, order (idempotent by client_order_id), kill
+  switch, reconciliation and the exportable audit log. It is VIRTUAL
+  ONLY: no broker transport exists or can be registered in this build.
+- NETWORK EXPOSURE GUARD (spec P1-2): create_app refuses to start when
+  the configured API host is non-loopback and no api_key is set - the
+  old default allowed unauthenticated remote control.
 """
+import time
 from typing import List, Optional
 
 from fastapi import FastAPI, HTTPException, Request
@@ -50,9 +41,13 @@ from pydantic import BaseModel
 try:
     from ..engine import research as research_mod
     from ..engine.config import SEMANTICS_VERSION
+    from ..paper import PaperOrderError
+    from ..paper import settings as paper_settings
 except ImportError:  # 'backend' as the sys.path root
     from engine import research as research_mod
     from engine.config import SEMANTICS_VERSION
+    from paper import PaperOrderError
+    from paper import settings as paper_settings
 
 
 class SourceBody(BaseModel):
@@ -69,6 +64,19 @@ class BacktestBody(BaseModel):
     modes: Optional[List[str]] = None
 
 
+class PaperOrderBody(BaseModel):
+    symbol: str
+    side: str
+    qty: float
+    reduce_only: bool = False
+    client_order_id: Optional[str] = None
+
+
+class KillSwitchBody(BaseModel):
+    operator: str = "unknown"
+    reason: str = "not given"
+
+
 # v1.5 (spec 5.8): explicit mode contract - each research mode runs ONLY
 # the experiment its name states; the full suite is the explicit
 # "research_suite" mode. Unknown modes get 400 with the descriptions.
@@ -77,32 +85,147 @@ VALID_MODES = {"replay", "out_of_sample", "walk_forward", "monte_carlo",
                "asset_attribution", "signal_independence", "data_audit",
                "research_suite"}
 
+CYCLES_MIN, CYCLES_MAX = 1, 500
+BARS_MIN, BARS_MAX = 100, 5000
+
+
+def api_error(status: int, code: str, reason: str, message: str,
+              legacy_detail=None):
+    """The unified error contract (spec P0-2). ``legacy_detail`` keeps
+    the old ``detail`` field (e.g. the research mode descriptions) so
+    existing consumers keep working."""
+    detail = legacy_detail if legacy_detail is not None else message
+    return JSONResponse(
+        status_code=status,
+        content={"detail": detail,
+                 "error": {"code": code, "reason": reason,
+                           "message": message}})
+
+
+def validate_network_exposure(config):
+    """Spec P1-2: a non-loopback API host without authentication is a
+    refused startup, not a warning. Returns the reason when binding is
+    allowed (loopback = trusted local process by default)."""
+    host = str(getattr(config, "api_host", "127.0.0.1"))
+    key = getattr(config, "api_key", None)
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        if not key:
+            return (f"refusing to expose the API on {host} without "
+                    "authentication: set a strong 'api_key' in "
+                    "config/config.json (spec 5.7/P1-2). Local binding "
+                    "127.0.0.1 needs no key.")
+    return None
+
+
+class RunTracker:
+    """Run identity for background jobs (spec P0-2). Wraps the engine's
+    start_* / *_status pair WITHOUT touching engine files: assigns a
+    run_id, records start/finish timestamps and the run's config
+    identity, and derives an explicit state machine
+    running -> completed / failed (or 'busy' when a second start was
+    refused)."""
+
+    def __init__(self):
+        self._runs = {}
+
+    @staticmethod
+    def _now_iso():
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    def begin(self, kind, started: bool, **identity):
+        run = {"run_id": None if not started else
+               f"{kind}-{identity.get('bars', '')}-{int(time.time())}",
+               "kind": kind, "state": "running" if started else "busy",
+               "started_at": self._now_iso(),
+               "finished_at": None,
+               "config_identity": identity}
+        if started:
+            self._runs[kind] = run
+        return run
+
+    def attach(self, kind, status_getter):
+        """Merge the engine's live job status with the tracked run."""
+        live = status_getter()
+        run = self._runs.get(kind)
+        out = dict(live)
+        if run:
+            if not live.get("running"):
+                if run["state"] == "running":
+                    run["state"] = "failed" if live.get("error") \
+                        else "completed"
+                    run["finished_at"] = self._now_iso()
+            out["run"] = dict(run)
+            out["state"] = run["state"]
+        return out
+
 
 def create_app(engine):
-    app = FastAPI(title="Quantitative Engine", version="1.5.1")
+    exposure_problem = validate_network_exposure(engine.config)
+    if exposure_problem:
+        raise RuntimeError(exposure_problem)
+
+    app = FastAPI(title="Quantitative Engine", version="1.6.0")
     # v1.5 (spec 5.7): CORS restricted to the configured dashboard origins -
     # the wildcard allowed any website to call the local engine.
-    origins = list(getattr(engine.config, "cors_origins", None) or ["http://localhost:3000"])
+    origins = list(getattr(engine.config, "cors_origins", None)
+                   or ["http://localhost:3000"])
     app.add_middleware(
         CORSMiddleware, allow_origins=origins,
-        allow_methods=["GET", "POST"], allow_headers=["X-API-Key", "Content-Type"])
+        allow_methods=["GET", "POST"], allow_headers=["X-API-Key",
+                                                      "Content-Type"])
+
+    # the isolated paper layer (spec P1-1). None when disabled in config.
+    paper = paper_settings.build_paper_broker(engine)
+    runs = RunTracker()
+
+    # unified error envelope: HTTPException -> detail + error block
+    @app.exception_handler(HTTPException)
+    async def http_error(request: Request, exc: HTTPException):
+        return api_error(exc.status_code,
+                         code=f"http_{exc.status_code}",
+                         reason="request_refused",
+                         message=str(exc.detail)
+                         if not isinstance(exc.detail, dict) else
+                         "request refused - see detail",
+                         legacy_detail=exc.detail)
 
     @app.middleware("http")
     async def require_api_key(request: Request, call_next):
         key = getattr(engine.config, "api_key", None)
-        if key and request.method == "POST" and request.url.path.startswith("/api/"):
+        if key and request.method == "POST" \
+                and request.url.path.startswith("/api/"):
             if request.headers.get("X-API-Key") != key:
-                return JSONResponse(status_code=401,
-                                    content={"detail": "invalid or missing X-API-Key"})
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "invalid or missing X-API-Key",
+                             "error": {"code": "unauthorized",
+                                       "reason": "invalid_or_missing_api_key",
+                                       "message": "invalid or missing "
+                                                  "X-API-Key header"}})
         return await call_next(request)
 
+    def _identity():
+        return {"semantics_version": SEMANTICS_VERSION,
+                "execution_mode": getattr(engine.config, "execution_mode",
+                                          "simulator"),
+                "source": getattr(engine.config, "source", "-"),
+                "cycle": engine.cycle}
+
+    # ------------------------------------------------------------------
+    # engine state / control
+    # ------------------------------------------------------------------
     @app.get("/api/state")
     def state():
         return engine.snapshot()
 
     @app.post("/api/cycles/{n}")
     def cycles(n: int):
-        n = max(1, min(n, 500))
+        # strict bounds (spec P0-2): invalid input is rejected with the
+        # allowed range, never silently clamped
+        if not CYCLES_MIN <= n <= CYCLES_MAX:
+            return api_error(
+                400, "invalid_value", "cycles_out_of_range",
+                f"cycles must be between {CYCLES_MIN} and {CYCLES_MAX}")
         for _ in range(n):
             engine.run_cycle()
         return {"ok": True, "cycle": engine.cycle}
@@ -110,8 +233,10 @@ def create_app(engine):
     @app.post("/api/config")
     def set_source(body: SourceBody):
         if body.source not in ("simulator", "real"):
-            raise HTTPException(status_code=400,
-                                detail="source must be 'simulator' or 'real'")
+            raise HTTPException(
+                status_code=400,
+                detail={"error": f"unknown source {body.source!r}",
+                        "allowed": ["simulator", "real"]})
         if body.source != engine.config.source:
             open_pos = engine.agents["portfolio"].positions
             if open_pos:
@@ -126,71 +251,156 @@ def create_app(engine):
     @app.post("/api/backtest")
     def backtest(body: BacktestBody = None):
         payload = body or BacktestBody()
-        bars = max(100, min(int(payload.bars), 5000))
-        modes = payload.modes or getattr(engine.config, "backtest_modes", None)
+        if not BARS_MIN <= int(payload.bars) <= BARS_MAX:
+            return api_error(
+                400, "invalid_value", "bars_out_of_range",
+                f"bars must be between {BARS_MIN} and {BARS_MAX}")
+        bars = int(payload.bars)
+        modes = payload.modes or getattr(engine.config, "backtest_modes",
+                                          None)
         if modes:
             bad = [m for m in modes if m not in VALID_MODES]
             if bad:
-                raise HTTPException(status_code=400,
-                                    detail={"error": f"unknown modes {bad}",
-                                            "known_modes": research_mod.MODE_DESCRIPTIONS})
+                raise HTTPException(
+                    status_code=400,
+                    detail={"error": f"unknown modes {bad}",
+                            "known_modes": research_mod.MODE_DESCRIPTIONS})
         started = engine.start_backtest(bars=bars)
-        # v1.5 (spec 5.8): every requested mode runs ONLY the experiment
-        # its name states (research.run_mode dispatch); "replay" stays a
-        # pure replay in the backtest thread. All requested research modes
-        # run sequentially in ONE research thread.
         non_replay = [m for m in (modes or []) if m != "replay"]
         research_started = None
         if non_replay:
-            research_started = engine.start_research(bars=bars, modes=non_replay)
-        return {"ok": started, "running": True,
+            research_started = engine.start_research(bars=bars,
+                                                     modes=non_replay)
+        run = runs.begin("backtest", started, bars=bars,
+                         modes=modes or ["replay"], **_identity())
+        return {"ok": started, "running": started,
+                "state": run["state"], "run_id": run["run_id"],
                 "modes": modes or ["replay"],
-                "will_run": {m: research_mod.MODE_DESCRIPTIONS[m] for m in non_replay},
+                "will_run": {m: research_mod.MODE_DESCRIPTIONS[m]
+                             for m in non_replay},
                 "research_started": research_started,
-                "detail": None if started else "a backtest is already running"}
+                "detail": None if started
+                else "a backtest is already running"}
 
     @app.get("/api/backtest/status")
     def backtest_status():
-        return engine.backtest_status()
+        out = runs.attach("backtest", engine.backtest_status)
+        if out.get("result") is not None:
+            out["result"] = {"sample_bars": out["run"]["config_identity"]
+                              .get("bars") if out.get("run") else None,
+                              "semantics_version": SEMANTICS_VERSION,
+                              "engine_result": out["result"]}
+        return out
 
     @app.post("/api/research")
     @app.post("/api/research/{mode}")
     def research(mode: str = "research_suite"):
-        # v1.5 (spec 5.8): the named mode runs only its own experiment;
-        # unknown modes return 400 with the full descriptions.
         if mode not in research_mod.MODE_DESCRIPTIONS:
-            raise HTTPException(status_code=400,
-                                detail={"error": f"unknown research mode '{mode}'",
-                                        "known_modes": research_mod.MODE_DESCRIPTIONS})
+            raise HTTPException(
+                status_code=400,
+                detail={"error": f"unknown research mode '{mode}'",
+                        "known_modes": research_mod.MODE_DESCRIPTIONS})
         started = engine.start_research(modes=[mode])
-        return {"ok": started, "running": True, "mode": mode,
+        run = runs.begin("research", started, modes=[mode],
+                         **_identity())
+        return {"ok": started, "running": started,
+                "state": run["state"], "run_id": run["run_id"],
+                "mode": mode,
                 "will_run": research_mod.MODE_DESCRIPTIONS[mode],
-                "detail": None if started else "research is already running"}
+                "detail": None if started
+                else "research is already running"}
 
     @app.get("/api/research/status")
     def research_status():
-        return engine.research_status()
+        return runs.attach("research", engine.research_status)
 
     @app.get("/api/health")
     def health():
         # v1.5 (spec 5.6): DERIVED status - healthy / degraded / critical
         # with reason codes, from agent errors, data freshness, DQ
-        # severity, persistence state and the breaker. Never a constant ok;
-        # exposes no secrets or account data. v1.5.1 adds entries_allowed
-        # and separates market_closed from stale data (P1-06).
+        # severity, persistence state and the breaker.
         return engine.health_status()
 
     @app.post("/api/safe_mode/clear")
     def clear_safe_mode(body: SafeModeBody):
         """v1.5.1 (spec P0-06): the ONLY documented way to resume trading
         after a failed state restore - an explicit, logged operator
-        action (engine.journal records operator + reason). An 409 is
-        returned when the engine is not in safe mode."""
+        action. 409 when the engine is not in safe mode."""
         if engine.state_restored_ok:
             raise HTTPException(status_code=409,
                                 detail="engine is not in SAFE mode")
         engine.clear_safe_mode(operator=body.operator, reason=body.reason)
         return {"ok": True, "entries_allowed": engine.entries_allowed,
                 "note": engine.restore_note}
+
+    # ------------------------------------------------------------------
+    # paper trading (spec P1-1) - virtual only, no broker transport
+    # ------------------------------------------------------------------
+    def _paper_or_404():
+        if paper is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": "paper layer disabled",
+                        "hint": "set config 'paper.enabled' = true"})
+        return paper
+
+    @app.get("/api/paper/state")
+    def paper_state():
+        b = _paper_or_404()
+        # fill evaluation happens on every state read: the queued order
+        # is filled/rejected at the CURRENT committed price (spec P1-1
+        # order cycle), never at the submit-time price
+        paper_settings.feed_prices_from_engine(b, engine)
+        b.tick()
+        return b.state()
+
+    @app.post("/api/paper/order")
+    def paper_order(body: PaperOrderBody):
+        b = _paper_or_404()
+        try:
+            order = b.submit_intent(body.model_dump())
+        except PaperOrderError as exc:
+            return api_error(400, "invalid_intent", "paper_intent_refused",
+                             str(exc))
+        paper_settings.feed_prices_from_engine(b, engine)
+        b.tick()
+        # the response carries the order's state AFTER the fill
+        # evaluation (the submit-time copy can be a stale 'queued')
+        order = dict(b.orders[order["order_id"]])
+        state = b.state()
+        return {"ok": order["status"] != "rejected",
+                "order": order, "state": state}
+
+    @app.post("/api/paper/kill")
+    def paper_kill(body: KillSwitchBody):
+        b = _paper_or_404()
+        b.activate_kill_switch(operator=body.operator, reason=body.reason)
+        return {"ok": True, "kill_switch": b.state()["kill_switch"]}
+
+    @app.post("/api/paper/kill/clear")
+    def paper_kill_clear(body: KillSwitchBody):
+        b = _paper_or_404()
+        b.deactivate_kill_switch(operator=body.operator, reason=body.reason)
+        return {"ok": True, "kill_switch": b.state()["kill_switch"]}
+
+    @app.post("/api/paper/reconcile")
+    def paper_reconcile():
+        b = _paper_or_404()
+        result = b.reconcile()
+        return {"ok": result["ok"], "reconciliation": result}
+
+    @app.get("/api/paper/audit")
+    def paper_audit():
+        b = _paper_or_404()
+        log = b.export_audit()
+        return {"count": len(log), "audit": log}
+
+    @app.on_event("shutdown")
+    def _save_paper_state():
+        if paper is not None:
+            try:
+                paper.save_state()
+            except Exception:  # noqa: BLE001 - never block shutdown
+                pass
 
     return app

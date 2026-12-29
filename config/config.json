@@ -71,5 +71,15 @@
     "BTC/USD": "BTC-USD",
     "AAPL": "AAPL",
     "EUR/USD": "EURUSD=X"
+  },
+  "paper": {
+    "enabled": true,
+    "initial_cash": 100000.0,
+    "max_position_pct": 0.25,
+    "gross_exposure_cap": 0.75,
+    "max_price_age_sec": 120.0,
+    "order_ttl_sec": 900.0,
+    "max_orders_per_session": 200,
+    "state_path": "state/paper_state.json"
   }
 }

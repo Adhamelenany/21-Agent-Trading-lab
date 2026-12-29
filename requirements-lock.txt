@@ -1,0 +1,11 @@
+# requirements-lock.txt - EXACT versions for reproducible installs
+# (Developer 3, spec P1-3: pinned so an install never changes behaviour
+# silently). Verified on Python 3.12 / the v1.6 clean-install journey.
+# Install with:  pip install -r requirements-lock.txt
+pandas==2.2.3
+numpy==2.1.3
+fastapi==0.128.0
+uvicorn[standard]==0.44.0
+httpx==0.28.1
+# optional: real market data (source = "real"); not needed for simulator
+yfinance==1.9.0
