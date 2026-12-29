@@ -77,9 +77,39 @@ FILES = [
     "scripts/report_lib.py",
     "scripts/run_full_tests.sh",
     "scripts/smoke_run_300.py",
+    # paper trading layer (unified brief A3: the identity covers every
+    # product file the customer runs - backend/paper/ was missing)
+    "backend/paper/__init__.py",
+    "backend/paper/broker.py",
+    "backend/paper/settings.py",
+    "backend/paper/adapter.py",
+    # lockfiles (reproducible installs are part of the identity)
+    "requirements.txt",
+    "requirements-lock.txt",
     # config
     "config/config.json",
-    "requirements.txt",
+    # frontend (app + components + lib + lockfile - the UI the customer
+    # runs is as much "the source" as the backend)
+    "frontend/package.json",
+    "frontend/package-lock.json",
+    "frontend/next.config.mjs",
+    "frontend/app/layout.js",
+    "frontend/app/page.js",
+    "frontend/app/globals.css",
+    "frontend/lib/api.js",
+    "frontend/components/AgentsTable.js",
+    "frontend/components/BacktestPanel.js",
+    "frontend/components/OpsPanel.js",
+    "frontend/components/PaperPanel.js",
+    "frontend/components/PortfolioPanel.js",
+    "frontend/components/PriceChart.js",
+    "frontend/components/SignalsPanel.js",
+    # operations scripts (install/start/stop/backup/restore + journey)
+    "scripts/lab.sh",
+    "scripts/lab.ps1",
+    "scripts/journey_check.sh",
+    # the CI workflow itself is part of the tested product (A2/A3)
+    ".github/workflows/quality-gates.yml",
 ]
 
 
@@ -136,7 +166,7 @@ def build_identity():
     return ident
 
 
-def verify():
+def verify(ci_branch_check=True):
     ident_path = os.path.join(_repo_root, "docs", "evidence",
                               "rc032-source-identity.json")
     with open(ident_path) as f:
@@ -178,7 +208,8 @@ def verify():
             ident.get("tested_source_commit") and \
             current["tested_source_commit"] != ident["tested_source_commit"]:
         commit_advanced = True
-    if current["branch"] and ident.get("branch") and \
+    if ci_branch_check and current["branch"] and \
+            ident.get("branch") and \
             current["branch"] != ident.get("branch"):
         errors.append({"kind": "branch_mismatch",
                        "declared": ident.get("branch"),
@@ -209,6 +240,12 @@ def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument("--generate", action="store_true")
     ap.add_argument("--verify", action="store_true")
+    ap.add_argument("--ci", action="store_true",
+                    help="GitHub PR checkouts run on synthetic merge "
+                         "refs, so the branch NAME may differ from the "
+                         "generation branch. Relax ONLY the branch-name "
+                         "comparison; blob SHAs, file counts and "
+                         "commit-drift checks stay strict.")
     args = ap.parse_args(argv)
     if args.generate:
         ident = build_identity()
@@ -224,7 +261,7 @@ def main(argv):
             return 1
         return 0
     if args.verify:
-        result = verify()
+        result = verify(ci_branch_check=not args.ci)
         print(json.dumps(result, indent=2))
         return 0 if result["all_matched"] else 1
     ap.print_help()
