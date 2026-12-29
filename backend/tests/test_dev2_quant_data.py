@@ -64,11 +64,9 @@ def test_oos_embargo_pushes_oos_evaluation_past_the_cut(engine):
     frames = {"AAA": bars_frame(random_walk(400, seed=21))}
     res = out_of_sample(engine.agents, frames, embargo_bars=25)
     assert res["embargo_bars"] == 25
-    # the OOS evaluation window begins 25 bars after the split timestamp
     idx = frames["AAA"].index
     cut_pos = idx.get_loc(pd.Timestamp(res["split_at"]))
     assert idx.get_loc(pd.Timestamp(res["oos_eval_starts_at"])) == cut_pos + 25
-    # and the embargoed gap is present in the declared outputs
     assert res["oos_eval_starts_at"] != res["split_at"]
 
 
@@ -79,7 +77,6 @@ def test_oos_without_embargo_keeps_legacy_behavior(engine):
     frames = {"AAA": bars_frame(random_walk(400, seed=21))}
     res = out_of_sample(engine.agents, frames, embargo_bars=0)
     assert res["embargo_bars"] == 0
-    # with zero embargo the OOS segment starts AT the cut
     assert res["oos_eval_starts_at"] == res["split_at"]
 
 
@@ -92,14 +89,11 @@ def test_walk_forward_embargo_shrinks_fold_evaluation_not_lookback(engine):
     res0 = walk_forward(engine.agents, frames, n_folds=3, embargo_bars=0)
     resE = walk_forward(engine.agents, frames, n_folds=3, embargo_bars=10)
     assert resE["embargo_bars"] == 10
-    # fold 1 (the first) is never embargoed
     assert resE["folds"][0]["bars"] == res0["folds"][0]["bars"]
     assert resE["folds"][0]["embargo_bars"] == 0
-    # every later fold evaluates 10 fewer bars
     for a, b in zip(res0["folds"][1:], resE["folds"][1:]):
         assert b["bars"] == a["bars"] - 10
         assert b["embargo_bars"] == 10
-    # the total evaluation shrinks by 2 x embargo (2 interior boundaries)
     tot0 = sum(f["bars"] for f in res0["folds"])
     totE = sum(f["bars"] for f in resE["folds"])
     assert totE == tot0 - 2 * 10
@@ -125,7 +119,6 @@ def test_no_future_information_in_oos_indicators(engine):
     base = random_walk(400, seed=31)
     frames_a = {"AAA": bars_frame(base)}
     res_a = out_of_sample(engine.agents, frames_a, embargo_bars=5)
-    # mutate ONLY the tail - well after the IS segment ends
     corrupted = list(base)
     for i in range(360, 400):
         corrupted[i] = corrupted[i] * 1.5
@@ -144,18 +137,15 @@ def test_audit_frames_detects_duplicates_gaps_and_disorder():
     idx = pd.date_range("2026-01-01", periods=100, freq="1min", tz="UTC")
     df = pd.DataFrame({"open": 1.0, "high": 1.0, "low": 1.0,
                        "close": 1.0, "volume": 10.0}, index=list(idx))
-    # disorder: swap two timestamps
     lst = list(idx)
     lst[10], lst[11] = lst[11], lst[10]
     df2 = df.set_axis(pd.DatetimeIndex(lst))
     a = audit_frames({"X": df2})
     assert a["X"]["timestamps_monotonic"] is False
-    # gap: drop 20 bars in the middle
     df3 = df.drop(index=idx[40:60])
     a3 = audit_frames({"X": df3})
     assert a3["X"]["n_gaps"] >= 1
     assert a3["X"]["missing_bars_vs_continuous"] >= 19
-    # clean frame: no duplicates, monotonic, no gaps
     a0 = audit_frames({"X": df})
     assert a0["X"]["timestamps_monotonic"] is True
     assert a0["X"]["duplicate_timestamps"] == 0
@@ -203,9 +193,7 @@ def test_cost_detail_separates_the_three_channels():
     assert d["commission_bps"] == 10.0
     assert d["spread_bps"] == 2.0
     assert d["slippage_bps"] == 4.0
-    # the basis is declared - an assumption is never a provider quote
     assert "NOT provider quotes" in d["basis"]
-    # the legacy 2-tuple still works for existing callers
     assert cfg.cost_for("BTC/USD") == (10.0, 4.0)
 
 
@@ -235,16 +223,13 @@ def test_fill_crosses_half_spread_exactly_once():
     ex = ExecutionAgent(bus, cfg)
     pf = PortfolioAgent(bus, cfg)
     out = ex._execute_fill(pf, "X", "buy", 10.0, 100.0, "t")
-    # expected: 100 * (1 + (8/2 + 2)/1e4) = 100 * 1.0006
     assert out["fill_price"] == pytest.approx(100.0 * 1.0006, abs=1e-6)
     assert out["spread_bps"] == 8.0
-    # the LEDGER record recomputes from its own declared inputs
     rec = next(t for t in pf.trades if t.get("fill_id") == out["fill_id"])
     sign = 1.0 if rec["side"] == "buy" else -1.0
     recomputed = rec["ref_price"] * (1 + sign * (
         rec["slippage_bps"] + rec["spread_bps"] / 2.0) / 1e4)
     assert abs(recomputed - rec["price"]) < 1e-6
-    # a sell crosses the SAME half-spread downwards
     out2 = ex._execute_fill(pf, "X", "sell", 10.0, 100.0, "t")
     assert out2["fill_price"] == pytest.approx(100.0 * (1 - 0.0006),
                                                abs=1e-6)
@@ -284,11 +269,7 @@ def test_buy_hold_pays_the_same_cost_channels(engine):
                                            "slippage_bps": 5.0}
     frames = {"AAA": bars_frame([100.0] * 300)}
     out = _run_backtest(engine.agents, frames)
-    # the COSTED final equity (entry + exit friction both applied) is
-    # what the comparison uses; the mid-marked curve metric stays 0% on
-    # a flat series by construction.
     final_eq = out["comparison"]["buy_hold_final_equity"]
-    # round-trip friction: 2x(commission+slippage) + full spread = 30 bps
     assert final_eq == pytest.approx(engine.config.initial_capital * 0.997,
                                      rel=0.001)
 
@@ -382,20 +363,13 @@ def test_signal_independence_reports_correlations(engine):
     frames = {"AAA": bars_frame(trending(320, seed=41))}
     rep = signal_independence(engine.agents, frames, max_bars=120)
     assert rep["n_observations"] > 0
-    # every analyst declares its actual information source
     for aid, meta in rep["agents"].items():
         assert meta["information_source"] != "undeclared"
-    # trend and momentum both read the close series - their votes must
-    # be measurably correlated (this is the whole point: the count of
-    # agents overstates the count of evidence sources)
     tc = rep["agent_correlation"]["trend"]["momentum"]
     assert tc is not None
-    # family correlation matrix is square over the declared families
     fams = list(rep["family_correlation"].keys())
     assert set(fams) == {"momentum_family", "reversion_family",
                          "flow_family"}
-    # the effective count never exceeds the declared count, and both are
-    # reported with the interpretation caveat
     if rep["effective_independent_families"] is not None:
         assert rep["effective_independent_families"] <= len(fams)
     assert "not information diversity" in rep["interpretation"]
@@ -474,7 +448,6 @@ def test_verdict_accepted_only_when_all_rules_pass():
                            tier="historical_research")
     assert v["decision"] == "accepted"
     assert v["deciding_rule"] == "all_rules_passed"
-    # acceptance is always provisional + carries the multiple-testing note
     assert "PROVISIONAL" in v["reasons"][0]
     assert "selection" in v["multiple_testing_note"]
 
@@ -530,7 +503,6 @@ def test_suite_carries_verdict_audit_and_independence(engine):
     assert "manifest_sha256" in out["data_audit"]["dataset_manifest"]
     assert "signal_independence" in out
     assert "asset_attribution" in out
-    # the embargo the run used is recorded in the manifest
     assert "oos_embargo_bars" in out["manifest"]
 
 
@@ -567,7 +539,7 @@ def test_verdict_b1_missing_buy_hold_is_inconclusive():
     v = _verdict({"beats_buy_hold": None})
     assert v["decision"] == "inconclusive"
     assert v["deciding_rule"] == "buy_hold_unavailable"
-    v = _verdict({"beats_buy_hold": "yes"})   # non-boolean
+    v = _verdict({"beats_buy_hold": "yes"})
     assert v["decision"] == "inconclusive"
     assert v["deciding_rule"] == "buy_hold_unavailable"
 
@@ -619,7 +591,6 @@ def test_verdict_b3_weakening_overrides_are_rejected():
         with pytest.raises(ValueError):
             experiment_verdict(_HIST, _OOS_OK, _MC_OK,
                                tier="historical_research", rules=rules)
-    # equal-to-default and strictening remain allowed
     v = _verdict(rules={"min_closed_trades": 30})
     assert v["rules"]["min_closed_trades"] == 30
     v = _verdict(rules={"mc_p5_total_return_min": 1.0})
@@ -640,11 +611,8 @@ def test_b2_portfolio_flip_counts_one_closed_round_trip():
                    "price": 110.0, "commission": 0.0, "time": "t2",
                    "cycle": 2})
     n_closed = sum(1 for t in pf.trades if t.get("trade_closed"))
-    # a flip writes THREE ledger records (open + close + flip-open) but
-    # only ONE closed round trip - exactly the fill-count inflation the
-    # verdict must not consume as its sample size
     assert len(pf.trades) == 3
-    assert n_closed == 1                  # exactly one CLOSED trade
+    assert n_closed == 1
     assert pf.positions["X"]["qty"] == pytest.approx(-5.0)
     assert pf.positions["X"]["avg"] == pytest.approx(110.0)
 
@@ -653,7 +621,6 @@ def test_b2_partial_close_and_add_do_not_inflate_the_count():
     from engine.agents.agent_18_portfolio import PortfolioAgent
     cfg = EngineConfig(persist_path="")
     pf = PortfolioAgent(EventBus(), cfg)
-    # add in the same direction: one open trade, no closes
     pf.apply_fill({"symbol": "X", "side": "buy", "qty": 10,
                    "price": 100.0, "commission": 0.0, "time": "t1",
                    "cycle": 1})
@@ -661,14 +628,12 @@ def test_b2_partial_close_and_add_do_not_inflate_the_count():
                    "price": 102.0, "commission": 0.0, "time": "t2",
                    "cycle": 2})
     assert sum(1 for t in pf.trades if t.get("trade_closed")) == 0
-    # partial close: leg closed, trade lifecycle still OPEN
     pf.apply_fill({"symbol": "X", "side": "sell", "qty": 4,
                    "price": 105.0, "commission": 0.0, "time": "t3",
                    "cycle": 3})
     last = pf.trades[-1]
     assert last["leg_closed"] is True and last["trade_closed"] is False
     assert sum(1 for t in pf.trades if t.get("trade_closed")) == 0
-    # full close of the remainder: now exactly ONE closed round trip
     pf.apply_fill({"symbol": "X", "side": "sell", "qty": 11,
                    "price": 107.0, "commission": 0.0, "time": "t4",
                    "cycle": 4})
@@ -682,19 +647,17 @@ def test_b2_backtest_reports_the_four_named_counts(engine):
     assert out["n_fill_events"] == out["n_trades"]
     assert isinstance(out["n_closed_round_trips"], int)
     assert isinstance(out["n_open_positions"], int)
-    # a closed count can never exceed the fill-event ledger it came from
     assert 0 <= out["n_closed_round_trips"] <= out["n_fill_events"]
     assert out["n_open_positions"] >= 0
 
 
 def test_b5_cadence_is_per_symbol_never_leaked_across_symbols():
-    a = bars_frame(random_walk(120, seed=71))                 # 1-min bars
+    a = bars_frame(random_walk(120, seed=71))
     b = bars_frame(random_walk(120, seed=72),
-                   start="2026-01-01", freq="5min")           # 5-min bars
+                   start="2026-01-01", freq="5min")
     out = audit_frames({"AAA": a, "BBB": b})
     assert out["AAA"]["expected_minutes"] == pytest.approx(1.0)
     assert out["BBB"]["expected_minutes"] == pytest.approx(5.0)
-    # no spurious gaps: each symbol audited against its OWN cadence
     assert out["AAA"]["n_gaps"] == 0
     assert out["BBB"]["n_gaps"] == 0
 
@@ -716,7 +679,6 @@ def test_b5_audit_catches_inf_negative_and_impossible_ohlc():
 
 
 def test_b5_weekend_gaps_are_classified_session_aware():
-    # Friday 22:00 UTC -> Monday 00:00 UTC is one weekend closure
     idx = pd.DatetimeIndex([
         "2026-01-02 22:00:00+00:00", "2026-01-02 22:01:00+00:00",
         "2026-01-05 00:00:00+00:00", "2026-01-05 00:01:00+00:00"])
@@ -728,10 +690,8 @@ def test_b5_weekend_gaps_are_classified_session_aware():
     assert g["gaps_total"] == 1
     assert g["gaps_expected_closure"] == 1
     assert g["gaps_suspect"] == 0
-    # crypto 24/7: the same gap is REAL
     out2 = audit_frames({"X": df}, session_calendars={"X": "crypto_24_7"})
     assert out2["X"]["gaps"]["gaps_suspect"] == 1
-    # undeclared calendar: raw count only, no guessing
     out3 = audit_frames({"X": df})
     assert out3["X"]["gaps"]["session_aware"] is False
     assert out3["X"]["gaps"]["gaps_expected_closure"] is None
@@ -751,23 +711,18 @@ def test_b5_verify_catches_missing_extra_symbols_and_metadata_edits():
     df = bars_frame(random_walk(100, seed=76))
     m = dataset_manifest(frames={"AAA": df, "BBB": df.iloc[:80]},
                           tier="historical_research", source="t")
-    # baseline verifies
     assert verify_manifest(m, {"AAA": df, "BBB": df.iloc[:80]})["all_match"]
-    # symbol REMOVED from the frames
     v = verify_manifest(m, {"AAA": df})
     assert v["all_match"] is False
     assert "BBB" in v["symbols_missing_from_frames"]
-    # symbol silently ADDED
     v = verify_manifest(m, {"AAA": df, "BBB": df.iloc[:80], "CCC": df})
     assert v["all_match"] is False
     assert "CCC" in v["symbols_not_in_manifest"]
-    # post-hoc METADATA edit: source rewritten, digest stale
     m2 = dict(m)
     m2["source"] = "rewritten-after-the-fact"
     v = verify_manifest(m2, {"AAA": df, "BBB": df.iloc[:80]})
     assert v["all_match"] is False
     assert v["manifest_digest_match"] is False
-    # legacy 16-hex manifest has no valid digest
     m3 = dict(m)
     m3["manifest_sha256"] = m["manifest_sha256"][:16]
     v = verify_manifest(m3, {"AAA": df, "BBB": df.iloc[:80]})
@@ -784,7 +739,6 @@ def test_b4_dataset_loader_roundtrip_and_failures(tmp_path):
                          tier="historical_research", source="unit-test")
     (tmp_path / "manifest.json").write_text(
         __import__("json").dumps(m, default=str))
-    # happy path: verified load
     ds = load_historical_dataset(
         mapping={"AAA": str(tmp_path / "AAA.csv")},
         manifest_path=str(tmp_path / "manifest.json"))
@@ -793,7 +747,6 @@ def test_b4_dataset_loader_roundtrip_and_failures(tmp_path):
     ident = fresh_dataset_identity(ds)
     assert ident["manifest_sha256"] == m["manifest_sha256"]
     assert ident["symbols"]["AAA"]["n_bars"] == 150
-    # tampered data after freezing the manifest
     df2 = df.copy()
     df2.iloc[10, df2.columns.get_loc("close")] *= 1.05
     df2.to_csv(tmp_path / "AAA.csv")
@@ -801,15 +754,12 @@ def test_b4_dataset_loader_roundtrip_and_failures(tmp_path):
         load_historical_dataset(
             mapping={"AAA": str(tmp_path / "AAA.csv")},
             manifest_path=str(tmp_path / "manifest.json"))
-    # missing file
     with pytest.raises(DatasetError):
         load_historical_dataset(
             mapping={"AAA": str(tmp_path / "nope.csv")},
             manifest_path=str(tmp_path / "manifest.json"))
-    # no manifest at all - historical is never accepted on faith
     with pytest.raises(DatasetError):
         load_historical_dataset(mapping={"AAA": str(tmp_path / "AAA.csv")})
-    # mapping with a symbol absent from the manifest
     with pytest.raises(DatasetError):
         load_historical_dataset(
             mapping={"ZZZ": str(tmp_path / "AAA.csv")},
@@ -830,11 +780,9 @@ def test_b4_suite_with_dataset_uses_its_verified_tier(engine, tmp_path):
         manifest_path=str(tmp_path / "manifest.json"))
     out = run_mode("research_suite", engine.config, engine.agents,
                    ds["frames"], dataset=ds)
-    # the run carries the dataset identity + the SAVED manifest
     assert out["dataset"]["manifest_sha256"] == m["manifest_sha256"]
     assert out["data_audit"]["tier"] == "historical_research"
     assert out["data_audit"]["dataset_manifest"]["source"] == "unit-test"
-    # and the verdict no longer dies on the simulator data_tier rule
     assert out["verdict"]["deciding_rule"] != "data_tier"
 
 
@@ -847,20 +795,27 @@ def test_b6_paper_fill_matches_engine_cost_formula():
                                  "spread_bps": 8.0,
                                  "slippage_bps": 2.0}},
                     initial_cash=100000.0)
-    b.observe_price("X", 100.0, final=True)
+    b.observe_price("X", 100.0, ts="2026-01-01T00:01:00+00:00",
+                    final=True, bar={"open": 100.0, "high": 100.0,
+                                    "low": 100.0, "close": 100.0})
     b.submit_intent({"symbol": "X", "side": "buy", "qty": 10,
                      "client_order_id": "c1"})
+    # C2 event clock: the fill happens on the NEXT candle's OPEN
+    b.observe_price("X", 100.0, ts="2026-01-01T00:02:00+00:00",
+                    final=True, bar={"open": 100.0, "high": 100.0,
+                                    "low": 100.0, "close": 100.0})
     f = b.tick()[0]
-    # engine formula: 100 * (1 + (8/2 + 2)/1e4) = 100.06
     assert f["exec_price"] == pytest.approx(100.06, abs=1e-6)
     assert f["commission"] == pytest.approx(
         f["exec_price"] * 10 * 1.0 / 1e4, abs=1e-9)
     assert f["spread_bps"] == 8.0 and f["slippage_bps"] == 2.0
     assert f["commission_bps"] == 1.0 and f["cost_multiplier"] == 1.0
     assert f["cost_basis"] == "assumed"
-    # sell side: symmetric, receives price reduced by the same channels
     b.submit_intent({"symbol": "X", "side": "sell", "qty": 10,
                      "client_order_id": "c2"})
+    b.observe_price("X", 100.0, ts="2026-01-01T00:03:00+00:00",
+                    final=True, bar={"open": 100.0, "high": 100.0,
+                                    "low": 100.0, "close": 100.0})
     f2 = b.tick()[0]
     assert f2["exec_price"] == pytest.approx(100.0 * (1 - 6.0 / 1e4),
                                              rel=1e-9)
@@ -874,7 +829,6 @@ def test_b6_build_paper_broker_uses_engine_cost_table(tmp_path):
     cfg.class_costs["crypto"] = {"commission_bps": 12.0,
                                  "spread_bps": 3.0, "slippage_bps": 1.5}
     eng = build_engine(cfg)
-    # point the paper state at a temp dir so nothing leaks out
     settings = load_paper_settings()
     settings["state_path"] = str(tmp_path / "paper_state.json")
     broker = build_paper_broker(eng, settings=settings)
