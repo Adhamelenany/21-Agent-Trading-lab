@@ -83,3 +83,44 @@
 ## 9. قابلية إعادة الإنتاج
 
 كل نتيجة من `research_suite` تحمل: `manifest` (code_version, config_hash, seed, symbols, timeframe, cost model, embargo, مصدر البيانات)، `data_audit` (الطبقة + manifest الـ dataset ببصمات sha256 لكل رمز)، والنتائج الكاملة لكل نمط. أي تعديل للبيانات بعد النتيجة يُكشف بـ `verify_manifest`.
+
+---
+
+## 11. تصلب الإغلاق (v1.6-closure، أقسام B1–B6 من التكليف الموحّد)
+
+القواعد أدناه تكمّل ما سبق ولا تستبدله؛ كلها مفروضة باختبارات في `backend/tests/test_dev2_quant_data.py`.
+
+### 11.1 دليل الحكم لا يُفترض (B1)
+
+الحكم `accepted` يستلزم **وجوداً وصلاحية** كل دليل إلزامي، لا مجرد غياب الرفض:
+
+- `beats_buy_hold` يجب أن تكون boolean حقيقية؛ غيابها/None/نص ⇒ `inconclusive` بقاعدة `buy_hold_unavailable`.
+- `sharpe_per_bar` (كامل العينة وOOS) يجب أن تكون رقماً finite؛ NaN/Inf ⇒ `oos_invalid` / `full_metrics_invalid`.
+- `monte_carlo.total_return_pct.p5` إلزامية؛ غيابها ⇒ `mc_unavailable`، وNaN/Inf ⇒ `mc_invalid`.
+- فشل حساب OOS أو Monte Carlo ليس نجاحاً ضمنياً — الحكم `inconclusive`.
+
+### 11.2 العينة = صفقات مكتملة لا أحداث تنفيذ (B2)
+
+- قاعدة `min_closed_trades` تستهلك `n_closed_round_trips` (من سجلات دورة الحياة `trade_closed` في دفتر المحفظة) — **أبداً** `n_trades` (عدد أحداث التنفيذ، والذي يضاعف العينة بتحسب أرجل القلب والمركز المفتوح).
+- النتيجة تفصل الأسماء: `n_fill_events` / `n_closed_round_trips` / `n_open_positions` / `n_pending_at_end`.
+- غياب عدّ الصفقات المكتملة ⇒ `closed_round_trips_unavailable` — لا رجوع إلى عدّ الأحداث.
+
+### 11.3 التشديد فقط في overrides (B3)
+
+أي `rules` ممررة إلى `experiment_verdict` يجب أن تساوي القيمة المجمدة أو تشدّدها؛ التخفيف ⇒ `ValueError` فوري. القواعد الفعلية تُسجَّل في كل نتيجة.
+
+### 11.4 مسار البيانات التاريخية (B4)
+
+الطبقة `historical_research` تُكتسب حصراً عبر `engine/data/dataset.load_historical_dataset`: mapping صريح {رمز: ملف} → تحميل وتحقق بنيوي (أعمدة OHLC، ترتيب صاعد صارم، بلا تكرار، أسعار finite موجبة، علاقات OHLC سليمة) → **التحقق من Manifest محفوظ** ضد بايتات البيانات الفعلية (digest كامل + بصمة كل رمز + لا رموز ناقصة/زائدة). أي فشل ⇒ `DatasetError` والتجربة `inconclusive`. هوية البيانات (tier/source/digest/تغطية) تسافر مع كل نتيجة suite.
+
+### 11.5 تدقيق البيانات (B5)
+
+- الـ cadence **محلي لكل رمز** (scalar أو dict أو استدلال من رموز نفسه) — لا تسريب بين الرموز.
+- الفحوص: NaN، Inf، أسعار غير موجبة، علاقات OHLC مستحيلة (high ≥ max(open,close)، low ≤ min(open,close)، low ≤ high)، ترتيب، تكرار، فجوات.
+- الفجوات تُصنّف Session-aware فقط عند إعلان تقويم (`crypto_24_7` / `weekday_sessions`)؛ بدون تقويم يبقى العدد خاماً والتصنيف غير معلن — **لا تخمين** لعطلات أو جلسات.
+- بصمة الـ Manifest وكل رمز: SHA-256 كاملة 64 خانة.
+- `verify_manifest` يفشل عند: تغيير محتوى أي رمز، نقص رمز من الإطارات، زيادة رمز غير موجود في الـ Manifest، تغيير البيانات الوصفية (digest mismatch)، أو Manifest قديم/مقتطع.
+
+### 11.6 نموذج تكلفة واحد لـ Backtest وPaper (B6)
+
+كلا الطبقتين تقرآن `cost_detail_for` نفسها (class_costs / commission_bps / spread_bps / slippage_bps مضروبة بـ cost_multiplier)، وتطبقان الصيغة نفسها: **نصف السبريد لكل اتجاه + Slippage فوقه + Commission مرة واحدة على notional الملء**. كل ملء Paper يحمل `ref_price, exec_price, spread_bps, slippage_bps, commission_bps, cost_multiplier, cost_basis=assumed` — والسعر يُعاد اشتقاقه من مدخلاته المسجلة.
