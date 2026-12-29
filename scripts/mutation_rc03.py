@@ -318,10 +318,20 @@ def _build_mutations():
         [node("test_v152_rc032.py", "test_T12_run_cycle_persists_the_ledger_without_manual_save")],
         "test_T12_run_cycle_persists_the_ledger_without_manual_save"))
     # M07: make a missing attempt_conflict equal clear
+    # v1.6-closure (A1): re-anchored to the CENTRAL validator
+    # (backend/engine/contracts.py, PR #11 / PMRR spec 4.2) - the DQ-side
+    # ac_state anchor no longer exists after the refactor that moved the
+    # acceptance policy into one shared definition.
+    contracts = os.path.join(_repo_root, "backend", "engine", "contracts.py")
     ms.append(Mutation(
         "M07", "absent conflict evidence becomes clear",
-        TARGETS["dq"], 'ac_state = "unknown"\n        conflict_reasons = []',
-        'ac_state = "clear"\n        conflict_reasons = []',
+        contracts,
+        'if decl is None:\n'
+        '        return ("unknown", ["attempt_conflict_missing_declaration"], [],\n'
+        '                {"source": None})',
+        'if decl is None:\n'
+        '        return ("clear", ["attempt_conflict_missing_declaration"], [],\n'
+        '                {"source": None})',
         [node("test_v152_rc032.py", "test_T21_missing_attempt_conflict_is_unknown_never_clear")],
         "test_T21_missing_attempt_conflict_is_unknown_never_clear"))
     # M08: remove the independent stop-eligibility verdict
