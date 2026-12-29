@@ -295,6 +295,12 @@ class BacktestAgent(BaseAgent):
 
         # Force-close whatever is still open, WITH costs: end-of-test
         # metrics must not hide unrealized risk behind an open position.
+        # v1.6-closure (B2): capture the OPEN POSITION count BEFORE the
+        # forced liquidation - the liquidation exists to settle the test,
+        # not to reclassify open risk as closed round trips.
+        n_open_positions = sum(
+            1 for p in pf.positions.values()
+            if abs(p.get("qty", 0.0)) >= 1e-12)
         forced = 0
         for s in symbols:
             pos = pf.positions.get(s)
@@ -353,6 +359,20 @@ class BacktestAgent(BaseAgent):
                "event_clock": dict(step_stats),
                "regime_log": regime_log,
                "n_trades": len(pf.trades),
+               # v1.6-closure (B2): explicit, separately named counts so no
+               # reader can mistake one for another. n_trades (above) is
+               # retained as the legacy name for the fill-event ledger
+               # length; the VERDICT consumes n_closed_round_trips only.
+               #   n_fill_events        - ledger records (fills, incl. legs)
+               #   n_closed_round_trips - trades whose LIFECYCLE closed
+               #                          (position reached zero)
+               #   n_open_positions     - symbols still holding exposure
+               #                          before the forced liquidation
+               #   n_pending_at_end     - orders never executed by the end
+               "n_fill_events": len(pf.trades),
+               "n_closed_round_trips": int(sum(
+                   1 for t in pf.trades if t.get("trade_closed"))),
+               "n_open_positions": int(n_open_positions),
                "trades_full": pf.trades[-1000:],
                "forced_liquidations": forced,
                "n_pending_at_end": len(ex.pending),
