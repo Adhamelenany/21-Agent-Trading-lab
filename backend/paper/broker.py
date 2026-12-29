@@ -97,7 +97,7 @@ class PaperBroker:
         self._lock = threading.RLock()
         self.symbols = [str(s) for s in (symbols or [])]
         cost_default = {"commission_bps": 5.0, "spread_bps": 2.0,
-                        "slippage_bps": 2.0}
+                        "slippage_bps": 2.0, "cost_multiplier": 1.0}
         self.costs = {}
         for s in self.symbols:
             self.costs[s] = {**cost_default, **(costs or {}).get(s, {})}
@@ -230,7 +230,7 @@ class PaperBroker:
                 and not order["reduce_only"]:
             return False, "kill_switch_active"
         # 5. fresh FINAL price required for entry orders (stale/missing
-        # data must never produce an entry fill)
+        #    data must never produce an entry fill)
         px = self._valid_price(sym)
         if px is None and not order["reduce_only"]:
             return False, "no_valid_price_data"
@@ -338,22 +338,35 @@ class PaperBroker:
                     symbol=order["symbol"], reason_code=reason)
 
     def _fill(self, order, ref_price: float) -> dict:
-        """Virtual fill at ref_price adjusted by the ASSUMED cost models."""
+        """Virtual fill at ref_price under the SAME cost contract as the
+        backtest engine (v1.6-closure B6): the fill crosses HALF the
+        assumed spread each way (bars are LAST/mid, never bid/ask), pays
+        slippage on top, and the commission is bps of the fill notional
+        exactly once. The engine's ExecutionAgent._execute_fill uses the
+        identical formula and the identical cost table, so paper and
+        backtest can never disagree about what a fill costs."""
         sym = order["symbol"]
         c = self.costs[sym]
         side = order["side"]
         qty = float(order["qty"])
-        # buy pays spread+slippage UP, sell receives price reduced DOWN
-        adj = (c["spread_bps"] + c["slippage_bps"]) / 1e4
-        exec_price = ref_price * (1 + adj) if side == "buy" \
-            else ref_price * (1 - adj)
+        # half spread per side + slippage - one formula with the engine
+        half_spread = ref_price * float(c["spread_bps"]) / 2.0 / 1e4
+        slip = ref_price * float(c["slippage_bps"]) / 1e4
+        exec_price = ref_price + half_spread + slip if side == "buy" \
+            else ref_price - half_spread - slip
         notional = exec_price * qty
-        commission = notional * c["commission_bps"] / 1e4
+        commission = notional * float(c["commission_bps"]) / 1e4
         fill = {
             "fill_id": _uid("PF"), "order_id": order["order_id"],
             "symbol": sym, "side": side, "qty": qty,
             "ref_price": round(ref_price, 8), "exec_price": round(exec_price, 8),
             "notional": round(notional, 8), "commission": round(commission, 8),
+            # v1.6-closure (B6.4): the fill carries the FULL cost-model
+            # inputs so any reader can recompute the price from them
+            "spread_bps": round(float(c["spread_bps"]), 6),
+            "slippage_bps": round(float(c["slippage_bps"]), 6),
+            "commission_bps": round(float(c["commission_bps"]), 6),
+            "cost_multiplier": float(c.get("cost_multiplier", 1.0)),
             "cost_basis": "assumed",       # never a real market execution
             "filled_at": _utcnow(),
         }

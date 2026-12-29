@@ -68,17 +68,21 @@ def build_paper_broker(engine, settings=None, config_path="config/config.json"):
     if not settings.get("enabled", True):
         return None
     cfg = engine.config
-    # costs: engine's per-class cost table, falling back to the global bps
+    # v1.6-closure (B6): ONE cost table for Backtest AND Paper - the
+    # engine's cost_detail_for() (class_costs / commission_bps /
+    # spread_bps / slippage_bps, scaled by cost_multiplier). The old
+    # flat spread_bps=1.0 for every symbol disagreed with the backtest
+    # engine's per-class costs - paper and backtest now charge the same
+    # channels from the same source. A declared class without a cost
+    # model raises here exactly as it does in the engine (loud, never
+    # generic fallback).
     costs = {}
     for sym in cfg.symbols:
-        cls = getattr(cfg, "symbol_class", {}).get(sym, "")
-        cc = (getattr(cfg, "class_costs", {}) or {}).get(cls, {})
+        cd = cfg.cost_detail_for(sym)
         costs[sym] = {
-            "commission_bps": float(
-                cc.get("commission_bps", getattr(cfg, "commission_bps", 5.0))),
-            "slippage_bps": float(
-                cc.get("slippage_bps", getattr(cfg, "slippage_bps", 2.0))),
-            "spread_bps": 1.0,   # assumed - no real spread feed exists
+            "commission_bps": float(cd["commission_bps"]),
+            "spread_bps": float(cd["spread_bps"]),
+            "slippage_bps": float(cd["slippage_bps"]),
         }
     from .broker import PaperBroker
     state_path = settings.get("state_path", DEFAULTS["state_path"])
