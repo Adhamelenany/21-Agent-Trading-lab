@@ -30,6 +30,7 @@ noise?
 """
 import hashlib
 import json
+import math
 import time
 
 import numpy as np
@@ -97,15 +98,28 @@ def _run_backtest(agents, frames, enabled_families=None, warmup=None,
     return agents["backtest"].process(ctx)
 
 
-def _summary(metrics, n_trades):
-    return {"sharpe_per_bar": metrics.get("sharpe_per_bar"),
-            "sharpe": metrics.get("sharpe"),
-            "total_return_pct": metrics.get("total_return_pct"),
-            "max_drawdown_pct": metrics.get("max_drawdown_pct"),
-            "profit_factor": metrics.get("profit_factor"),
-            "win_rate_pct": metrics.get("win_rate_pct"),
-            "total_commission": metrics.get("total_commission"),
-            "n_trades": n_trades}
+def _summary(metrics, n_trades, n_closed_round_trips=None):
+    d = {"sharpe_per_bar": metrics.get("sharpe_per_bar"),
+         "sharpe": metrics.get("sharpe"),
+         "total_return_pct": metrics.get("total_return_pct"),
+         "max_drawdown_pct": metrics.get("max_drawdown_pct"),
+         "profit_factor": metrics.get("profit_factor"),
+         "win_rate_pct": metrics.get("win_rate_pct"),
+         "total_commission": metrics.get("total_commission"),
+         "n_trades": n_trades}
+    # v1.6-closure (B2): the verdict counts CLOSED ROUND TRIPS, never
+    # fill events. n_trades is retained for legacy readers of the summary
+    # but experiment_verdict() ignores it for the sample-size rule.
+    if n_closed_round_trips is not None:
+        d["n_closed_round_trips"] = n_closed_round_trips
+    return d
+
+
+def _finite_number(x):
+    """True only for a real finite number (bool excluded - True is an
+    int subclass and must never masquerade as a metric)."""
+    return (isinstance(x, (int, float)) and not isinstance(x, bool)
+            and math.isfinite(x))
 
 
 def _embargo_for(config, key, explicit):
@@ -512,24 +526,53 @@ def _tier_for_source(source):
                                                   "synthetic_experiment")
 
 
+def _stricten_rules(rules):
+    """v1.6-closure (B3): caller overrides may only STRICTEN the frozen
+    verdict rules, never weaken them. A lower bar than the frozen default
+    is an explicit configuration error - the verdict framework must not
+    be quietly loosened from a call site."""
+    R = dict(VERDICT_RULES)
+    for k, v in (rules or {}).items():
+        if k not in R:
+            raise ValueError(
+                f"unknown verdict rule {k!r}; known: {sorted(R)}")
+        if not _finite_number(v):
+            raise ValueError(
+                f"verdict rule {k}={v!r} is not a finite number")
+        default = R[k]
+        if v < default:
+            raise ValueError(
+                f"verdict rule {k}={v} weakens the frozen default "
+                f"{default} - only strictening overrides are allowed")
+        R[k] = v
+    return R
+
+
 def experiment_verdict(full=None, oos=None, mc=None,
                        tier="synthetic_experiment", rules=None):
     """accepted / rejected / inconclusive - with the deciding rule named.
 
     Order of evaluation (first match decides):
     1. data tier cannot support edge claims -> inconclusive;
-    2. closed-trade sample too small        -> inconclusive;
-    3. does not beat costed buy-and-hold    -> rejected;
-    4. OOS collapse (sharpe <= 0 or < 50% of full-sample retention)
-                                            -> rejected / inconclusive;
-    5. bootstrap p5 total return <= 0       -> inconclusive;
-    6. otherwise                            -> accepted (conditionally -
-       see the multiple-testing note; acceptance is always provisional
-       on the declared sample and frozen settings)."""
-    R = dict(VERDICT_RULES)
-    if rules:
-        R.update(rules)
-    full = full or {}
+    2. closed-trade sample too small, or the closed count is MISSING
+       (fill events are NOT closed trades - v1.6-closure B2)
+                                            -> inconclusive;
+    3. buy-and-hold comparison MISSING or not a boolean, or any
+       required metric is missing / non-finite / NaN / Inf
+                                            -> inconclusive (B1: no
+       missing evidence may silently count as passing);
+    3b. does not beat costed buy-and-hold    -> rejected;
+    4. OOS missing/invalid -> inconclusive; OOS collapse (sharpe <= 0 or
+       < 50% of full-sample retention)       -> rejected / inconclusive;
+    5. bootstrap p5 missing/invalid -> inconclusive; p5 <= 0 -> inconclusive;
+    6. otherwise -> accepted (conditionally - see the multiple-testing
+       note; acceptance is always provisional on the declared sample and
+       frozen settings).
+
+    v1.6-closure B3: `rules` may only STRICTEN the frozen defaults; a
+    weakening override raises ValueError instead of being applied."""
+    R = _stricten_rules(rules)
+    full = full if isinstance(full, dict) else {}
     oos = oos if isinstance(oos, dict) else {}
     mc = mc if isinstance(mc, dict) else {}
     reasons = []
@@ -543,17 +586,48 @@ def experiment_verdict(full=None, oos=None, mc=None,
                 "rules": R,
                 "multiple_testing_note": MULTIPLE_TESTING_NOTE}
 
-    n_trades = int(full.get("n_trades") or 0)
-    if n_trades < R["min_closed_trades"]:
+    # B2: the sample-size rule counts CLOSED ROUND TRIPS from the
+    # portfolio ledger's trade-closed lifecycle records - never fill
+    # events (a fill list doubles the sample and counts open legs).
+    n_closed = full.get("n_closed_round_trips")
+    if n_closed is None:
+        return {"decision": "inconclusive",
+                "deciding_rule": "closed_round_trips_unavailable",
+                "reasons": ["closed round-trip count missing - the "
+                            "sample-size rule cannot be evaluated on fill "
+                            "events; the verdict refuses to treat a "
+                            "missing closed-trade count as sufficient"],
+                "rules": R,
+                "multiple_testing_note": MULTIPLE_TESTING_NOTE}
+    if not _finite_number(n_closed) or int(n_closed) < 0:
+        return {"decision": "inconclusive",
+                "deciding_rule": "closed_round_trips_invalid",
+                "reasons": [f"closed round-trip count {n_closed!r} is not "
+                            "a valid non-negative integer"],
+                "rules": R,
+                "multiple_testing_note": MULTIPLE_TESTING_NOTE}
+    n_closed = int(n_closed)
+    if n_closed < R["min_closed_trades"]:
         return {"decision": "inconclusive",
                 "deciding_rule": "min_closed_trades",
-                "reasons": [f"{n_trades} closed trades < "
+                "reasons": [f"{n_closed} closed round trips < "
                             f"{R['min_closed_trades']} - the sample "
                             "cannot distinguish edge from noise"],
                 "rules": R,
                 "multiple_testing_note": MULTIPLE_TESTING_NOTE}
 
-    if full.get("beats_buy_hold") is False:
+    # B1: the buy-and-hold comparison is MANDATORY - missing/None/non-
+    # boolean evidence is inconclusive, never an implicit pass.
+    bbh = (full or {}).get("beats_buy_hold")
+    if not isinstance(bbh, bool):
+        return {"decision": "inconclusive",
+                "deciding_rule": "buy_hold_unavailable",
+                "reasons": ["beats_buy_hold is missing or not a boolean - "
+                            "an unevaluated baseline cannot support "
+                            "acceptance"],
+                "rules": R,
+                "multiple_testing_note": MULTIPLE_TESTING_NOTE}
+    if bbh is False:
         return {"decision": "rejected",
                 "deciding_rule": "beats_buy_hold",
                 "reasons": ["does not beat the costed buy-and-hold "
@@ -561,25 +635,42 @@ def experiment_verdict(full=None, oos=None, mc=None,
                 "rules": R,
                 "multiple_testing_note": MULTIPLE_TESTING_NOTE}
 
-    if "error" in oos or not oos or oos.get("sharpe_per_bar") is None:
+    # B1: full-sample sharpe must be a finite number before any
+    # retention comparison can mean anything.
+    full_spb = full.get("sharpe_per_bar")
+    if not _finite_number(full_spb):
+        return {"decision": "inconclusive",
+                "deciding_rule": "full_metrics_invalid",
+                "reasons": [f"full-sample sharpe_per_bar {full_spb!r} is "
+                            "missing or not a finite number"],
+                "rules": R,
+                "multiple_testing_note": MULTIPLE_TESTING_NOTE}
+
+    # B1: OOS evidence is mandatory and must be finite.
+    oos_spb = oos.get("sharpe_per_bar")
+    if "error" in oos or not oos or oos_spb is None:
         return {"decision": "inconclusive",
                 "deciding_rule": "oos_unavailable",
                 "reasons": ["out-of-sample result unavailable "
                             f"({oos.get('error', 'not enough data')})"],
                 "rules": R,
                 "multiple_testing_note": MULTIPLE_TESTING_NOTE}
-
-    full_spb = full.get("sharpe_per_bar")
-    oos_spb = oos.get("sharpe_per_bar")
-    if oos_spb is not None and oos_spb <= 0:
+    if not _finite_number(oos_spb):
+        return {"decision": "inconclusive",
+                "deciding_rule": "oos_invalid",
+                "reasons": [f"out-of-sample sharpe_per_bar {oos_spb!r} is "
+                            "not a finite number - a failed OOS computation "
+                            "is not an implicit pass"],
+                "rules": R,
+                "multiple_testing_note": MULTIPLE_TESTING_NOTE}
+    if oos_spb <= 0:
         return {"decision": "rejected",
                 "deciding_rule": "oos_collapse",
                 "reasons": [f"out-of-sample sharpe_per_bar {oos_spb} <= 0 "
                             "- in-sample performance did not survive"],
                 "rules": R,
                 "multiple_testing_note": MULTIPLE_TESTING_NOTE}
-    if full_spb and oos_spb is not None and \
-            oos_spb < R["oos_sharpe_retention_min"] * full_spb:
+    if oos_spb < R["oos_sharpe_retention_min"] * full_spb:
         return {"decision": "inconclusive",
                 "deciding_rule": "oos_retention",
                 "reasons": [f"out-of-sample sharpe_per_bar {oos_spb} < "
@@ -589,8 +680,26 @@ def experiment_verdict(full=None, oos=None, mc=None,
                 "rules": R,
                 "multiple_testing_note": MULTIPLE_TESTING_NOTE}
 
-    mc_p5 = (mc.get("total_return_pct") or {}).get("p5")
-    if mc_p5 is not None and mc_p5 <= R["mc_p5_total_return_min"]:
+    # B1: the Monte Carlo p5 is MANDATORY - a missing/NaN bootstrap is
+    # inconclusive, never an implicit pass.
+    mc_p5 = ((mc.get("total_return_pct") or {}) if isinstance(
+        mc.get("total_return_pct"), dict) else {}).get("p5")
+    if mc_p5 is None:
+        return {"decision": "inconclusive",
+                "deciding_rule": "mc_unavailable",
+                "reasons": ["monte carlo p5 total return missing - the "
+                            "robustness of the result was not established; "
+                            "a failed bootstrap is not an implicit pass"],
+                "rules": R,
+                "multiple_testing_note": MULTIPLE_TESTING_NOTE}
+    if not _finite_number(mc_p5):
+        return {"decision": "inconclusive",
+                "deciding_rule": "mc_invalid",
+                "reasons": [f"monte carlo p5 total return {mc_p5!r} is not "
+                            "a finite number"],
+                "rules": R,
+                "multiple_testing_note": MULTIPLE_TESTING_NOTE}
+    if mc_p5 <= R["mc_p5_total_return_min"]:
         return {"decision": "inconclusive",
                 "deciding_rule": "mc_not_robust",
                 "reasons": [f"bootstrap p5 total return {mc_p5}% <= "
@@ -601,16 +710,16 @@ def experiment_verdict(full=None, oos=None, mc=None,
 
     return {"decision": "accepted",
             "deciding_rule": "all_rules_passed",
-            "reasons": [f"beats costed buy-and-hold with {n_trades} "
-                        "closed trades, OOS retention above threshold, "
-                        "bootstrap p5 above zero - ACCEPTANCE IS "
-                        "PROVISIONAL on the frozen settings and the "
+            "reasons": [f"beats costed buy-and-hold with {n_closed} "
+                        "closed round trips, OOS retention above "
+                        "threshold, bootstrap p5 above zero - ACCEPTANCE "
+                        "IS PROVISIONAL on the frozen settings and the "
                         "single declared hypothesis"],
             "rules": R,
             "multiple_testing_note": MULTIPLE_TESTING_NOTE}
 
 
-def run_research_suite(config, agents, frames):
+def run_research_suite(config, agents, frames, dataset=None):
     """Full suite on an isolated agent copy: baseline backtest + ablation
     + walk-forward + Monte Carlo + cost stress + regime breakdown +
     signal independence + data audit + an explicit verdict.
@@ -622,9 +731,20 @@ def run_research_suite(config, agents, frames):
     v1.6-dev2: the suite ends in a DECISION (spec P1-3) - accepted /
     rejected / inconclusive under frozen rules - and carries the data
     audit + manifest of the exact frames it ran on (spec P0-2/P0-3), so
-    the result is reproducible against the data it claims to have used."""
+    the result is reproducible against the data it claims to have used.
+
+    v1.6-closure (B4): `dataset` is an optional VERIFIED historical
+    dataset (engine.data.dataset.load_historical_dataset) - when
+    present the suite runs at the dataset's verified tier with its
+    SAVED manifest (not a freshly built one) and stamps the result
+    with the dataset identity, so nobody can present a simulator run
+    as historical research (or vice versa)."""
+    from .data.dataset import fresh_dataset_identity
     full = _run_backtest(agents, frames)
     tier = _tier_for_source(getattr(config, "source", "simulator"))
+    if dataset and dataset.get("verified") and dataset.get("frames") \
+            is frames:
+        tier = dataset.get("tier", tier)
     wf = walk_forward(agents, frames,
                       n_folds=int(getattr(config, "wf_folds", 4)))
     mc = monte_carlo(full.get("equity_full") or [],
@@ -633,21 +753,27 @@ def run_research_suite(config, agents, frames):
     full_summary = {"beats_buy_hold": (full.get("comparison") or {})
                     .get("beats_buy_hold"),
                     **_summary(full.get("strategy", {}),
-                               full.get("n_trades", 0))}
-    return {
+                               full.get("n_trades", 0),
+                               full.get("n_closed_round_trips"))}
+    result = {
         "mode": "research_suite",
         "manifest": experiment_manifest(config, "research_suite"),
+        "dataset": fresh_dataset_identity(dataset),
         "data_audit": {"tier": tier,
                        "tier_policy": DATA_TIERS[tier],
-                       "dataset_manifest": dataset_manifest(
-                           frames=frames, tier=tier,
-                           source=str(getattr(config, "source", ""))),
+                       "dataset_manifest": (
+                           (dataset or {}).get("manifest")
+                           if (dataset or {}).get("verified")
+                           else dataset_manifest(
+                               frames=frames, tier=tier,
+                               source=str(getattr(config, "source", "")))),
                        },
         "full_backtest": {"strategy": full.get("strategy", {}),
                           "buy_hold": full.get("buy_hold", {}),
                           "comparison": full.get("comparison", {}),
                           **_summary(full.get("strategy", {}),
-                                     full.get("n_trades", 0))},
+                                     full.get("n_trades", 0),
+                                     full.get("n_closed_round_trips"))},
         "ablation": ablation(agents, frames),
         "walk_forward": wf,
         "monte_carlo": mc,
@@ -659,6 +785,7 @@ def run_research_suite(config, agents, frames):
                                       wf.get("out_of_sample") or {},
                                       mc, tier=tier),
     }
+    return result
 
 
 # ---------------- explicit mode contract (spec 5.8) ----------------
@@ -705,14 +832,16 @@ def out_of_sample(agents, frames, split=0.7, embargo_bars=None):
             "embargo_bars": emb,
             "oos_eval_starts_at": str(common[oos_start]) if oos_start < n else None,
             "in_sample": _summary(r_is.get("strategy", {}),
-                                  r_is.get("n_trades", 0)),
+                                  r_is.get("n_trades", 0),
+                                  r_is.get("n_closed_round_trips")),
             "out_of_sample": _summary(r_oos.get("strategy", {}),
-                                      r_oos.get("n_trades", 0)),
+                                      r_oos.get("n_trades", 0),
+                                      r_oos.get("n_closed_round_trips")),
             "note": "thresholds frozen before the run; never tuned on OOS; "
                     "embargo bars evaluated by neither side"}
 
 
-def run_mode(mode, config, agents, frames):
+def run_mode(mode, config, agents, frames, dataset=None):
     """Dispatch ONE named mode (spec 5.8). Unknown modes raise with the
     list of known modes and their descriptions."""
     if mode == "out_of_sample":
@@ -753,6 +882,6 @@ def run_mode(mode, config, agents, frames):
                                source=str(getattr(config, "source", ""))),
                            "audit": audit_frames(frames)}}
     if mode == "research_suite":
-        return run_research_suite(config, agents, frames)
+        return run_research_suite(config, agents, frames, dataset=dataset)
     raise ValueError("unknown research mode '%s'; known modes: %s"
                      % (mode, ", ".join(sorted(MODE_DESCRIPTIONS))))
