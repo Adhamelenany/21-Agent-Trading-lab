@@ -53,6 +53,10 @@ TARGETS = {
                        "agent_05_data_quality.py"),
     "feed": os.path.join(_repo_root, "backend", "engine", "agents",
                          "agent_04_data_feed.py"),
+    # PR #11 moved the attempt-conflict classification into the CENTRAL
+    # validator (PMRR spec 4.2/4.3) - M07 must target the decision there
+    "contracts": os.path.join(_repo_root, "backend", "engine",
+                              "contracts.py"),
 }
 TESTS = os.path.join(_repo_root, "backend", "tests")
 
@@ -320,8 +324,9 @@ def _build_mutations():
     # M07: make a missing attempt_conflict equal clear
     ms.append(Mutation(
         "M07", "absent conflict evidence becomes clear",
-        TARGETS["dq"], 'ac_state = "unknown"\n        conflict_reasons = []',
-        'ac_state = "clear"\n        conflict_reasons = []',
+        TARGETS["contracts"],
+        'if decl is None:\n        return ("unknown", ["attempt_conflict_missing_declaration"], [],\n                {"source": None})',
+        'if decl is None:\n        return ("clear", ["attempt_conflict_missing_declaration"], [],\n                {"source": None})',
         [node("test_v152_rc032.py", "test_T21_missing_attempt_conflict_is_unknown_never_clear")],
         "test_T21_missing_attempt_conflict_is_unknown_never_clear"))
     # M08: remove the independent stop-eligibility verdict
@@ -405,7 +410,7 @@ def run_all(out_json=None, out_md=None):
         lines = ["# Mutation Report (RC-03.2 harness v2)", "",
                  f"Generated: {stamp}", "",
                  "| Mutation | Classification | Expected test | Note |",
-                 "|---|---|---|---|"]
+                 "|---|---|---|---|" ]
         for r in results:
             lines.append(
                 f"| {r['id']} | {r['classification']} | "
