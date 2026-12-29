@@ -1,7 +1,7 @@
 """Developer 2 - Quantitative Research, Market Data & Validation tests.
 
 v1.6-dev2 batch (spec sections P0-1..P1-3). Every methodology claim the
-research lab makes is backed here by a test, and every ANTI-METHODOLOGY
+research lab makes is backed here by a test, and every ANTI-mETHODOLOGY
 behavior (lookahead, boundary leak, cost skipping, post-hoc data edits,
 correlated-evidence inflation) has a NEGATIVE test proving the lab
 catches or refuses it.
@@ -881,3 +881,4 @@ def test_b6_build_paper_broker_uses_engine_cost_table(tmp_path):
     assert broker.costs["X"]["spread_bps"] == pytest.approx(3.0)
     assert broker.costs["X"]["commission_bps"] == pytest.approx(12.0)
     assert broker.costs["X"]["slippage_bps"] == pytest.approx(1.5)
+
