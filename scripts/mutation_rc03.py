@@ -410,7 +410,7 @@ def run_all(out_json=None, out_md=None):
         lines = ["# Mutation Report (RC-03.2 harness v2)", "",
                  f"Generated: {stamp}", "",
                  "| Mutation | Classification | Expected test | Note |",
-                 "|---|---|---|---|" ]
+                 "|---|---|---|---|"]
         for r in results:
             lines.append(
                 f"| {r['id']} | {r['classification']} | "
