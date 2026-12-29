@@ -70,6 +70,9 @@ class PaperOrderBody(BaseModel):
     qty: float
     reduce_only: bool = False
     client_order_id: Optional[str] = None
+    # D6: manual orders are the explicit test/admin option; the
+    # strategy bridge labels its own intents 'strategy'
+    origin: str = "manual"
 
 
 class KillSwitchBody(BaseModel):
@@ -82,7 +85,8 @@ class KillSwitchBody(BaseModel):
 # "research_suite" mode. Unknown modes get 400 with the descriptions.
 VALID_MODES = {"replay", "out_of_sample", "walk_forward", "monte_carlo",
                "ablation", "cost_stress", "regime_breakdown",
-               "asset_attribution", "research_suite"}
+               "asset_attribution", "signal_independence", "data_audit",
+               "research_suite"}
 
 CYCLES_MIN, CYCLES_MAX = 1, 500
 BARS_MIN, BARS_MAX = 100, 5000
@@ -244,6 +248,24 @@ def create_app(engine):
                     detail=f"cannot switch source with {len(open_pos)} open "
                            "position(s) - close them first (mixing simulated "
                            "fills with real prices corrupts the portfolio)")
+            # v1.6-closure C9: the PAPER account is a separate book - a
+            # source switch under open paper exposure (positions or
+            # pending orders) would mix two price sources inside one
+            # account. Refused until the paper account is flat.
+            if paper is not None:
+                paper_pos = {s: p for s, p in paper.positions.items()
+                             if abs(p.get("qty", 0.0)) > 1e-12}
+                paper_open = [o for o in paper.orders.values()
+                              if o.get("status") == "queued"]
+                if paper_pos or paper_open:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=("cannot switch source with an open PAPER "
+                                f"account ({len(paper_pos)} position(s), "
+                                f"{len(paper_open)} pending order(s)) - "
+                                "close/settle the paper account first or "
+                                "re-initialise it deliberately (C9: one "
+                                "price source per paper account)"))
         engine.config.source = body.source
         return {"ok": True, "source": engine.config.source}
 
@@ -345,23 +367,106 @@ def create_app(engine):
 
     @app.get("/api/paper/state")
     def paper_state():
+        # v1.6-closure C1: a GET is READ-ONLY. It returns the snapshot
+        # and changes NOTHING - no price feeding, no fill evaluation,
+        # no cash/positions/orders/audit mutation. The paper processing
+        # cycle runs on the explicit POST /api/paper/tick (and after
+        # order submission), never as a side effect of reading.
         b = _paper_or_404()
-        # fill evaluation happens on every state read: the queued order
-        # is filled/rejected at the CURRENT committed price (spec P1-1
-        # order cycle), never at the submit-time price
-        paper_settings.feed_prices_from_engine(b, engine)
-        b.tick()
         return b.state()
+
+    @app.post("/api/paper/tick")
+    def paper_tick():
+        """v1.6-closure C1/C2: the EXPLICIT paper processing worker.
+
+        Feeds the engine's committed candles into the broker, runs the
+        event-clock fill evaluation (orders fill only on a candle
+        STRICTLY newer than their decision watermark, at the new
+        candle's open) and persists. Every mutation of the paper
+        account happens on this documented path (or on order
+        submission), never inside a GET."""
+        b = _paper_or_404()
+        try:
+            paper_settings.feed_prices_from_engine(b, engine)
+        except PaperOrderError as exc:
+            return api_error(400, "invalid_market_data",
+                             "paper_feed_refused", str(exc))
+        fills = b.tick()
+        return {"ok": True, "fills": fills, "state": b.state()}
+
+    @app.post("/api/paper/strategy/cycle")
+    def paper_strategy_cycle():
+        """v1.6-closure D: the automatic strategy path, end to end.
+
+        1. run ONE engine cycle (new final candle -> 21 agents -> risk
+           decision -> the engine queues its own order - the engine's
+           semantics are untouched);
+        2. mirror the risk-approved queued order into the paper account
+           with a DETERMINISTIC client_order_id (strategy|<event_id>),
+           so restarts/re-mirrors replay into idempotency instead of
+           duplicating;
+        3. feed the new candle + run the paper event-clock fill cycle
+           (the mirrored order fills on the NEXT candle's open).
+
+        The path ends at the PaperBroker - no live transport exists
+        (D7). Manual orders remain available via /api/paper/order,
+        labelled origin='manual' in the audit trail (D6)."""
+        b = _paper_or_404()
+        engine.run_cycle()
+        # feed the engine's committed candles FIRST so the mirrored
+        # order's risk check has the current price and its watermark is
+        # the CURRENT bar (the fill then happens on the NEXT candle)
+        try:
+            paper_settings.feed_prices_from_engine(b, engine)
+        except PaperOrderError as exc:
+            return api_error(400, "invalid_market_data",
+                             "paper_feed_refused", str(exc))
+        mirror = paper_settings.mirror_engine_orders_to_paper(engine, b)
+        fills = b.tick()
+        return {"ok": True, "engine_cycle": engine.cycle,
+                "mirror": mirror, "fills": fills, "state": b.state()}
 
     @app.post("/api/paper/order")
     def paper_order(body: PaperOrderBody):
         b = _paper_or_404()
+        # v1.6-closure D5: a MANUAL order must not exceed the same Risk
+        # Manager / Data Quality limits the strategy runs under. Risk
+        #-reducing orders always stay possible (current policy). The
+        # gate applies ONLY to well-formed intents - malformed ones keep
+        # the broker's own 400 contract (never shadowed by a 409).
+        well_formed = (
+            body.symbol in b.symbols and body.side in ("buy", "sell")
+            and isinstance(body.qty, (int, float))
+            and not isinstance(body.qty, bool) and body.qty > 0)
+        if well_formed:
+            pos_qty = b.positions.get(body.symbol, {}).get("qty", 0.0)
+            new_qty = pos_qty + (body.qty if body.side == "buy"
+                                 else -body.qty)
+            increases = (pos_qty == 0 and new_qty != 0) or \
+                (pos_qty * new_qty < 0) or (abs(new_qty) > abs(pos_qty))
+            if increases:
+                refusal = paper_settings.manual_paper_gate(
+                    engine, b, body.symbol, body.side, body.qty,
+                    body.reduce_only)
+                if refusal:
+                    return api_error(
+                        409, "strategy_limit", refusal,
+                        "manual paper orders may not exceed the "
+                        "strategy's Risk Manager / Data Quality limits "
+                        "(reduce/close orders remain possible)")
         try:
             order = b.submit_intent(body.model_dump())
         except PaperOrderError as exc:
             return api_error(400, "invalid_intent", "paper_intent_refused",
                              str(exc))
-        paper_settings.feed_prices_from_engine(b, engine)
+        # the explicit processing path: feed the committed candles and
+        # run the event-clock fill evaluation (C2 - fills happen only on
+        # a candle strictly newer than the order's decision watermark)
+        try:
+            paper_settings.feed_prices_from_engine(b, engine)
+        except PaperOrderError as exc:
+            return api_error(400, "invalid_market_data",
+                             "paper_feed_refused", str(exc))
         b.tick()
         # the response carries the order's state AFTER the fill
         # evaluation (the submit-time copy can be a stale 'queued')

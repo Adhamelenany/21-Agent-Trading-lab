@@ -156,3 +156,43 @@ audited against main@c43dc8d. 19 fixes, all P0 items closed:
 الخلل المثبت (P0-01): `_cycle_body` كان يعلّم المحفظة من آخر صف خام لكل إطار **قبل** تصنيف الحدث — شمعة سترفض لاحقاً (late/duplicate/revision/invalid/provisional) تكون قد حرّكت last_price/equity/peak/مدخلات breaker. الإصلاح: إزالة العلامة المبكرة، بوابة سلامة سعرية للمحرك قبل أي mutation، عقد أهلية DQ صريح (mark_eligible افتراضه **False**)، حاجز علام موحد للرموز المؤهلة فقط، و`held_last_valid` مع عمر العلام عند غياب شمعة مؤهلة. ثم P1: attempt/committed metadata مع snapshot/rollback، سياسة الجلسات (منع OPEN/INCREASE/REVERSE في جلسة مغلقة live/paper، تأجيل REDUCE/CLOSE بـ TTL بلا أسعار قديمة)، execution_mode صريح من config بلا live مثبت، حرس Bus مفروض قبل أي mutation، عقد تعريف أداة + بوابة رفض XAUUSD (RC16) وتصميم المرحلة F بفجوات معلنة.
 
 **الأدلة:** 374/374 في venv نظيف بشجرة نظيفة (`docs/test-report-v1.5.2-rc02.md`، منها 40 اختبار RC جديد؛ raw log بـ sha256)؛ عدوي 8/8 مكتشفة (`docs/evidence/mutation-log-v152-rc02.json`)؛ ثنائي smoke 300×2 متطابق (`SR-20261224-015652` + `SR-20261224-015707`)؛ **سلبي** `NR-20261224-015854`: 7 حقن مرفوضة بأسعار متطرفة → الحالة المالية بلا أي تغيير وصفر أحداث في الـ ledger. البوابات RC01–RC16 كلها PASS — التفاصيل في `docs/v1.5.2-rc02-closure-report.md`. SEMANTICS_VERSION ارتقى (ترحيل 5→6 صريح journaled؛ أوامر الدلالات السابقة تُلغى معلنة). لا إعلان ربحية ولا Paper/Live readiness.
+## E21 — دفعة Developer 2: البيانات السوقية والتحقق الكمي (v1.6-dev2) | Quant Data & Research Validation
+
+**التاريخ:** 2026-12-28 | **المرجع:** وثيقة مطوّر 2 على baseline `main@f8a51fd` | **الفرع:** `work/dev2-quant-data-research`
+**التصنيف:** منهجية بحث وبيانات — **لا تغيير في عتبات الإشارات أو الأوزان أو حدود المخاطر أو عدد الوكلاء.**
+
+| # | الفرضية / الإصلاح | الاختبار | النتيجة | القرار |
+|---|---|---|---|---|
+| E21-1 | حدود IS/OOS وطيات WF بلا حاجز تقييم تتقاطع فيها آفاق الصفقات | Embargo صريح (`oos_embargo_bars=20`, `wf_embargo_bars=10` في الإعداد؛ الافتراض البرمجي 0 يحفظ إعادة إنتاج النتائج القديمة) + اختبارات سلبيات | شموع الحاجز لا يقيّمها أي طرف؛ الـ lookback قبل الطية للمؤشرات فقط | accepted (as methodology) |
+| E21-2 | تسرب مستقبلي محتمل في التقسيم | سلبي: تحوير الشموع بعد القطع لا يغيّر مقاييس IS | لا أثر — التقسيم محكم زمنياً | accepted (as guard) |
+| E21-3 | التكلفة قناة واحدة (commission+slippage) والسبريد غير ممثل | فصل spread_bps عن commission عن slippage؛ الملء يعبر نصف السبريد كل اتجاه؛ السبريد افتراض معلن (COST_BASIS) وليس اقتباس مزود | القنوات الثلاث مفصولة ومطبقة مرة واحدة؛ سجل الملء يحمل spread_bps والسعر يُشتق من مدخلاته | accepted (as methodology) |
+| E21-4 | مقارنة buy-and-hold قد تكون على أساس غير متكافئ | الدخول والخروج يدفعان نفس القنوات الثلاث | الأساس المعياري يدفع 30bps ذهاباً وإياباً في اختبار التكاليف الثقيلة | accepted (as methodology) |
+| E21-5 | الأخبار بلا بصمة/رابط/معرّف — والخبر المكرر يضاعف وزنه | كل عنصر يحمل link/guid/fingerprint (sha256)؛ dedup بالبصمة؛ المعدَّل لاحقاً بصمة جديدة | التكرار يُسقط، والتعديل يبقي النسختين قابلتين للتدقيق | accepted (as methodology) |
+| E21-6 | عدّ الوكلاء يُقرأ كعدّ مصادر أدلة | تقرير `signal_independence`: مصدر معلومات كل محلل + مصفوفات ترابط الأصوات والعائلات + العدد الفعّال المستقل `n_eff = k/(1+(k-1)ρ̄)` | تسع خوارزميات على OHLCV واحد ≈ مصادر مترابطة — العدد الفعّال يكمّم الفجوة | accepted (as measurement) |
+| E21-7 | لا إطار قرار صريح للتجارب | `experiment_verdict` بقواعد مجمّدة (طبقة البيانات → حجم العينة → التفوق على buy-and-hold المكلف → انهيار/احتفاظ OOS → متانة bootstrap) مع ملاحظة multiple-testing إلزامية | كل نتيجة suite تنتهي بقرار معلّل؛ المحاكي لا يستطيع إنتاج "accepted" بنيوياً | accepted (as policy) |
+| E21-8 | البيانات بلا سجل مصادر ولا بصمات | Data Source Register (`docs/DATA_SOURCES.md`) + طبقات بيانات (`DATA_TIERS`) + manifest ببصمات sha256 لكل رمز + سكربت بناء/تحقق | أي تعديل للبيانات بعد النتيجة يُكشف بـ `verify_manifest` (اختبار سلبي) | accepted (as policy) |
+
+**نطاق الدفعة:** منهجية وقياس وتوثيق فقط. عتبات الإشارات، أوزان العائلات، `risk_per_trade`، `max_drawdown_pct`، وتوزيع الوكلاء — كلها بلا تغيير.
+
+**قرارات الفرضيات القائمة تحت الدفعة:** كل نتائج المحاكي/النوافذ القصيرة تبقى **inconclusive بنيوياً** (طبقة البيانات) — لا ادعاء ربحية جديد، ولا تراجع عن أي قرار سابق.
+
+**ملاحظات تنسيق:** تعديل سطر واحد في `agent_18_portfolio.py` (إضافة `spread_bps` إلى قائمة provenance البيضاء) مطلوب ليدخل السبريد دفتر الحسابات — تنسيق مع Developer 1 عند الدمج.
+
+## E22 — دفعة إغلاق dev2 (v1.6-closure): تصحيح False Acceptance والصفقات المكتملة وتوحيد نموذج التكلفة | Closure Batch B
+
+**التاريخ:** 2026-12-29 | **المرجع:** التكليف التنفيذي الموحّد (Unified Final Developer Brief) أقسام B1–B6 | **الفرع:** `work/dev2-quant-data-research` محدّث على `main@6e74807`
+**التصنيف:** تصحيح منهجية وتصلب تحقق — **لا تغيير في العتبات أو الأوزان أو حدود المخاطر أو عدد الوكلاء.**
+
+| # | الخلل المُصلَح | الإصلاح | الاختبار |
+|---|---|---|---|
+| E22-1 (B1) | `experiment_verdict` يقبل ضمنياً عند غياب أدلة إلزامية: `beats_buy_hold=None` يمر، وغياب `mc.p5` يمر، وNaN/Inf تعبر المقارنات | كل دليل مفقود/غير صالح ⇒ `inconclusive` بقاعدة قرار مسماة (`buy_hold_unavailable`, `mc_unavailable`, `mc_invalid`, `oos_invalid`, `full_metrics_invalid`) + تحقق finite إلزامي لكل مقياس | `test_verdict_b1_*` (4 اختبارات) |
+| E22-2 (B2) | قاعدة `min_closed_trades` كانت تستقبل `n_trades` = عدد أحداث التنفيذ في الدفتر، لا الصفقات المكتملة | عدّ صريح `n_closed_round_trips` من سجلات `trade_closed` + فصل مسميات `n_fill_events`/`n_orders`/`n_open_positions`؛ الحكم لا يقبل عدّاً مفقوداً ولا يعود للأحداث | `test_b2_*` (3 اختبارات: قلب/إغلاق جزئي/تسميات المحرك) |
+| E22-3 (B3) | `rules` override كان يسمح بتخفيف القواعد المجمدة (R.update) | `_stricten_rules`: تخفيف أي قاعدة ⇒ `ValueError` صريح؛ التشديد فقط مسموح ومسجل في النتيجة | `test_verdict_b3_weakening_overrides_are_rejected` |
+| E22-4 (B4) | لا مسار متكامل لتحميل Dataset تاريخي مُتحقق منه قبل البحث | `engine/data/dataset.py`: mapping صريح → تحميل → تحقق بنيوي (أعمدة/ترتيب/Inf/OHLC) → `verify_manifest` للـ Manifest المحفوظ → هوية بيانات تسافر مع النتيجة؛ الطبقة `historical_research` تُكتسب بتحقق فعل لا بنص من المستخدم | `test_b4_*` (2 اختباران: roundtrip + رفض كل فشل) |
+| E22-5 (B5) | `audit_frames`: تسريب cadence بين الرموز، فحص NaN فقط، manifest_sha256 مقتطع 16 خانة، verify لا يفحص الملخص الكامل | cadence محلي لكل رمز (scalar/dict/استدلال ذاتي)، فحص Inf/سالب/OHLC مستحيل، تصنيف فجوات Session-aware بتقويم معلن (بلا تخمين)، بصمة 64 خانة، verify يشمل digest كامل + رموز ناقصة/زائدة | `test_b5_*` (4 اختبارات) |
+| E22-6 (B6) | Paper كان يطبق spread كاملاً + سبريد ثابت 1.0 لكل رمز بعيداً عن جدول المحرك | Paper وBacktest يقرآن `cost_detail_for` نفسها؛ نصف السبريد لكل اتجاه + Slippage + Commission مرة واحدة؛ سجل الملء يحمل `spread_bps/slippage_bps/commission_bps/cost_multiplier` | `test_b6_*` (2 اختباران) |
+| E22-7 (A1) | M07 mutation anchor اختفى بعد إعادة هيكلة PR #11 (المُصادق المركزي) | إعادة تأصيل M07 إلى `contracts.py::validate_attempt_conflict_evidence` — غياب التصريح يصبح "clear" ويجب أن يُكتشف | mutation 10/10 بلا plant_failed |
+
+**الأدلة:** 47/47 في `test_dev2_quant_data.py`؛ المجموعة الكاملة 491 passed / 15 failed (الفشل الخمسة عشر مطابقة حرفياً لـ main@6e74807 — مُسجّلة كخط الأساس، لا شيء منها من هذه الدفعة)؛ lint نظيف؛ Negative Smoke RC-032 **18/18**؛ Mutation **10/10** (`not_caught 0, invalid_run 0, plant_failed 0`).
+
+**قرارات الفرضيات:** لا قرار قبول جديد — التصحيح يزيل مسارات قبول زائفة فقط. كل نتيجة سابقة بقيت على قرارها؛ أي نتيجة كانت ستُقبل بنقص أدلة ستصبح الآن `inconclusive` بقرار مسمى.

@@ -69,7 +69,12 @@ class SentimentAgent(BaseAgent):
                         "evidence": [{"metric": "n_headlines", "value": sc["n"]},
                                      {"metric": "avg_sentiment", "value": sc["avg"]},
                                      {"metric": "headline_mix",
-                                      "value": f"+{sc['positive']}/-{sc['negative']}"}]}
+                                      "value": f"+{sc['positive']}/-{sc['negative']}"},
+                                     # v1.6-dev2 (P1-1): auditable
+                                     # provenance - the exact story
+                                     # fingerprints behind the vote
+                                     {"metric": "headline_fingerprints",
+                                      "value": [h.get("fingerprint") for h in heads]}]}
             return self._abstain(f"news too thin to score ({sc['n']} headlines)")
         return self._abstain("no fresh news available")
 

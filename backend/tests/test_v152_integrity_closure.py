@@ -799,7 +799,12 @@ def test_fic09_fill_records_carry_the_price_model_inputs():
               "cost_multiplier", "fill_evidence"):
         assert t0.get(k) is not None, f"fill record lacks {k}"
     sign = 1.0 if t0["side"] == "buy" else -1.0
-    expected = float(t0["ref_price"]) + sign * float(t0["slippage_bps"]) \
+    # v1.6-dev2 (P0-04): the price model now includes the ASSUMED
+    # half-spread (spread_bps/2); records predating dev2 carry no field
+    # and default to 0 - the recomputation stays valid for both.
+    expected = float(t0["ref_price"]) + sign * (
+        float(t0["slippage_bps"])
+        + float(t0.get("spread_bps") or 0.0) / 2.0) \
         / 1e4 * float(t0["ref_price"])
     # the ledger rounds the fill price to 6 decimals (portfolio contract)
     assert abs(expected - float(t0["price"])) <= abs(t0["ref_price"]) * 1e-8

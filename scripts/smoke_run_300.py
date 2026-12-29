@@ -396,7 +396,12 @@ def check_invariants(engine, res):
                              "why": "missing price-model inputs"})
             continue
         sign = 1.0 if t.get("side") == "buy" else -1.0
-        expected_price = float(ref) + sign * float(sbps) / 1e4 * float(ref)
+        # v1.6-dev2 (P0-04): the fill price model crosses the ASSUMED
+        # half-spread (spread_bps/2) plus slippage; older records without
+        # the field default to 0 and still recompute exactly.
+        expected_price = float(ref) + sign * (
+            float(sbps) + float(t.get("spread_bps") or 0.0) / 2.0) \
+            / 1e4 * float(ref)
         got_price = float(t.get("price") or 0.0)
         # tolerance: the LEDGER rounds every fill price to 6 decimals
         # (portfolio contract) - |round(x,6) - x| <= 5e-7 - so the
@@ -514,7 +519,7 @@ def main():
                           "same-bar stop (stop level / gap-through open); "
                           "future-signal fills refused (v1.5.2)",
             "slippage_note": "slippage is embedded in fill prices "
-                             "(fill = price +/- slippage_bps); it is not "
+                             "(fill = price +/- slippage_bps +/- spread_bps/2); it is not "
                              "separately accounted in the ledger",
         },
         "input_fingerprints": data_fp,

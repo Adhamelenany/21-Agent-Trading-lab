@@ -94,15 +94,32 @@ class EngineConfig:
     initial_capital: float = 100000.0
     commission_bps: float = 5.0        # fallback cost when no class cost is defined
     slippage_bps: float = 2.0          # fallback cost when no class cost is defined
+    spread_bps: float = 0.0            # fallback half-spread cost (bid/ask crossing)
     symbol_class: dict = field(default_factory=lambda: {
         "BTC/USD": "crypto", "AAPL": "equity", "EUR/USD": "fx"})
+    # v1.6-dev2 (spec P0-04): the three cost channels are SEPARATE inputs:
+    #   commission_bps - explicit broker fee, bps of notional per fill;
+    #   spread_bps     - FULL quoted spread in bps; a fill crosses HALF of
+    #                    it each way (bars carry LAST/mid, not bid/ask, so
+    #                    the spread is an explicit ASSUMED input, never a
+    #                    provider quote - see docs/DATA_SOURCES.md);
+    #   slippage_bps   - execution impact beyond the spread.
+    # Defaults below keep the pre-dev2 numeric behavior (spread 0) so old
+    # runs remain reproducible; config/config.json declares the assumed
+    # research values with their basis documented.
     class_costs: dict = field(default_factory=lambda: {
         # retail BTC taker fees are an order of magnitude above equity costs;
         # fx has no commission but a small spread. One global number lied.
-        "crypto": {"commission_bps": 10.0, "slippage_bps": 4.0},
-        "equity": {"commission_bps": 1.0, "slippage_bps": 2.0},
-        "fx":     {"commission_bps": 0.0, "slippage_bps": 0.5},
+        "crypto": {"commission_bps": 10.0, "slippage_bps": 4.0, "spread_bps": 0.0},
+        "equity": {"commission_bps": 1.0, "slippage_bps": 2.0, "spread_bps": 0.0},
+        "fx":     {"commission_bps": 0.0, "slippage_bps": 0.5, "spread_bps": 0.0},
     })
+    # v1.6-dev2 (spec P0-04): every class cost is an ASSUMPTION, not a
+    # provider quote - this note travels with the manifest so no default
+    # is ever presented as the market's real cost. (Class constant, not a
+    # dataclass field.)
+    COST_BASIS = ("assumed research defaults - NOT provider quotes; "
+                  "documented per source in docs/DATA_SOURCES.md")
     bar_minutes: float = 1.0           # bar frequency (metrics annualization)
     real_period: str = "5d"            # real-data window (was 1d = ~6.7h: no statistical value)
     real_interval: str = "1m"
@@ -180,6 +197,15 @@ class EngineConfig:
     wf_folds: int = 4
     mc_paths: int = 1000
     mc_block: int = 20
+    # v1.6-dev2 (spec P0-1): PURGE/EMBARGO bars at split/fold boundaries.
+    # A trade signalled near the end of one segment would still be live in
+    # the next in production; the embargo removes those overlapping bars
+    # from EVALUATION (indicator lookback into the past stays legal - it
+    # is exactly what a live deployment would see). Defaults keep the
+    # pre-dev2 behavior for reproducibility; config/config.json sets the
+    # research values.
+    oos_embargo_bars: int = 0
+    wf_embargo_bars: int = 0
     # v1.5.2-RC-02 (spec P1-03): the EXPLICIT operational execution mode -
     # a closed enum (EXECUTION_MODES), validated AT LOAD. The engine cycle
     # derives ctx["execution_mode"] from THIS value; there is no hard-
@@ -214,7 +240,7 @@ class EngineConfig:
             "contract_multiplier": 1.0, "tick_size": 0.01, "price_precision": 2,
             "quantity_min": 1e-6, "quantity_step": 1e-6, "quantity_precision": 6,
             "commission_model": "class_costs.crypto (bps on notional)",
-            "spread_model": "simulator slippage bps (no real spread feed)",
+            "spread_model": "class_costs spread_bps/2 per side (ASSUMED - no real bid/ask feed; see docs/DATA_SOURCES.md)",
             "slippage_model": "bps of ref price (stop fills x stop_slippage_mult)",
             "trading_timezone": "UTC", "session_template": "crypto_24_7",
             "daily_break": "not_applicable (24/7 continuous trading)",
@@ -230,7 +256,7 @@ class EngineConfig:
             "contract_multiplier": 1.0, "tick_size": 0.01, "price_precision": 2,
             "quantity_min": 1.0, "quantity_step": 1.0, "quantity_precision": 0,
             "commission_model": "class_costs.equity (bps on notional)",
-            "spread_model": "simulator slippage bps (no real spread feed)",
+            "spread_model": "class_costs spread_bps/2 per side (ASSUMED - no real bid/ask feed; see docs/DATA_SOURCES.md)",
             "slippage_model": "bps of ref price (stop fills x stop_slippage_mult)",
             "trading_timezone": "America/New_York", "session_template": "equity_nyse_2024_2027",
             "daily_break": "not_applicable (continuous cash session)",
@@ -246,7 +272,7 @@ class EngineConfig:
             "contract_multiplier": 1.0, "tick_size": 0.00001, "price_precision": 5,
             "quantity_min": 1.0, "quantity_step": 1.0, "quantity_precision": 0,
             "commission_model": "class_costs.fx (0 bps commission, spread-based)",
-            "spread_model": "simulator slippage bps (no real spread feed)",
+            "spread_model": "class_costs spread_bps/2 per side (ASSUMED - no real bid/ask feed; see docs/DATA_SOURCES.md)",
             "slippage_model": "bps of ref price (stop fills x stop_slippage_mult)",
             "trading_timezone": "UTC", "session_template": "fx_24_5_utc",
             "daily_break": "not_applicable (24/5 continuous)",
@@ -432,6 +458,16 @@ class EngineConfig:
         a hidden assumption). The global commission_bps/slippage_bps
         fallback applies ONLY to symbols with NO declared class (the
         documented research/undeclared path)."""
+        d = self.cost_detail_for(symbol)
+        return (d["commission_bps"], d["slippage_bps"])
+
+    def cost_detail_for(self, symbol):
+        """v1.6-dev2 (spec P0-04): the FULL cost contract as one dict -
+        commission, spread and slippage kept SEPARATE (a fill crosses half
+        the spread each way; slippage is impact on top of it), all scaled
+        by cost_multiplier, plus the declared BASIS so no assumed number
+        can masquerade as a provider quote. cost_for() is retained as the
+        (commission, slippage) 2-tuple for existing callers."""
         cls = self.symbol_class.get(symbol, "")
         costs = self.class_costs.get(cls) or {}
         if cls and not costs:
@@ -440,8 +476,15 @@ class EngineConfig:
                 "class_costs - refusing generic fallback costs for a "
                 "declared class (spec P1-07: no implicit cost assumptions)")
         m = max(float(getattr(self, "cost_multiplier", 1.0)), 0.0)
-        return (float(costs.get("commission_bps", self.commission_bps)) * m,
-                float(costs.get("slippage_bps", self.slippage_bps)) * m)
+        return {
+            "commission_bps": float(costs.get("commission_bps",
+                                              self.commission_bps)) * m,
+            "spread_bps": float(costs.get("spread_bps",
+                                          self.spread_bps)) * m,
+            "slippage_bps": float(costs.get("slippage_bps",
+                                            self.slippage_bps)) * m,
+            "basis": self.COST_BASIS,
+        }
 
     def contract_multiplier_for(self, symbol):
         """v1.5.2-RC-03 (spec P1-07 9.3): the CONTRACT MULTIPLIER is a

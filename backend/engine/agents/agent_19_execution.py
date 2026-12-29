@@ -320,12 +320,22 @@ class ExecutionAgent(BaseAgent):
                       is_stop=False, note=None, ctx=None, order=None):
         ctx = ctx or {}
         order = order or {}
-        commission_bps, slippage_bps = self.config.cost_for(sym)
+        # v1.6-dev2 (spec P0-04): the three cost channels are applied
+        # SEPARATELY and exactly once each - the fill crosses HALF the
+        # quoted spread (bars are LAST/mid, never bid/ask), pays slippage
+        # on top (stops multiply the slippage component only), and the
+        # commission is bps of the fill notional.
+        cd = self.config.cost_detail_for(sym)
+        commission_bps = cd["commission_bps"]
+        spread_bps = cd["spread_bps"]
+        slippage_bps = cd["slippage_bps"]
         if is_stop:
             slippage_bps = slippage_bps * float(
                 getattr(self.config, "stop_slippage_mult", 2.0))
+        half_spread = price * spread_bps / 2.0 / 10000.0
         slip = price * slippage_bps / 10000.0
-        fill = price + slip if side == "buy" else price - slip
+        fill = price + half_spread + slip if side == "buy" \
+            else price - half_spread - slip
         commission = fill * qty * commission_bps / 10000.0
         # v1.5.1 hardening (item 6): unique fill id, monotonic across
         # restarts (persisted via the engine state's fill_seq)
@@ -356,6 +366,7 @@ class ExecutionAgent(BaseAgent):
                # inputs instead of trusting the declared evidence string.
                "ref_price": price,
                "slippage_bps": round(slippage_bps, 4),
+               "spread_bps": round(spread_bps, 4),
                "commission_bps": round(commission_bps, 4),
                "cost_multiplier": float(getattr(self.config,
                                                 "cost_multiplier", 1.0)),
@@ -375,6 +386,7 @@ class ExecutionAgent(BaseAgent):
                 "fill_kind": fill_kind,
                 "commission": round(commission, 4),
                 "commission_bps": round(commission_bps, 3),
+                "spread_bps": round(spread_bps, 3),
                 "slippage_bps": round(slippage_bps, 3),
                 "stop_order": is_stop,
                 "fill_evidence": "OHLC conservative proxy" if is_stop else "bar_open",

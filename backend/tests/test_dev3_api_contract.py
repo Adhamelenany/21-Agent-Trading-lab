@@ -16,6 +16,7 @@ that what the frontend sends matches the actual FastAPI contract:
 
 Run (from repo root):  python -m pytest backend/tests/test_dev3_api_contract.py -v
 """
+import json
 import os
 import sys
 import time
@@ -138,24 +139,38 @@ def test_paper_state_contract(client):
         assert key in p
 
 
-def test_paper_order_reject_then_fill_via_api(client):
-    client.post("/api/cycles/3")
+def test_paper_order_reject_then_fill_via_api(tmp_path, monkeypatch):
+    # v1.6-closure: an ISOLATED paper account (tmp state file) - the
+    # shared module client persists to the repo state dir and a replayed
+    # client id from an earlier run would shadow this test's outcome.
+    eng = build_engine(EngineConfig(persist_path="",
+                                    execution_mode="paper"))
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.json").write_text(json.dumps(
+        {"paper": {"state_path": str(tmp_path / "paper_state.json"),
+                   "enabled": True, "order_ttl_sec": 600.0,
+                   "max_price_age_sec": 600.0}}))
+    monkeypatch.chdir(tmp_path)
+    client = TestClient(create_app(eng))
+    client.post("/api/cycles/1")
+    client.post("/api/paper/tick")            # feed committed candles
     sym = "BTC/USD"
     # an oversized entry is refused with a reason code, not a 500
-    # (which guard fires first depends on whether a final candle is
-    # already committed - either reason is a valid honest refusal)
     r = client.post("/api/paper/order",
                     json={"symbol": sym, "side": "buy", "qty": 999})
     assert r.status_code == 200
     assert r.json()["order"]["reason_code"] in (
         "position_cap_exceeded", "no_valid_price_data",
-        "gross_exposure_cap_exceeded")
-    # a valid order is queued and filled at the latest on the next state
-    # read (the response carries the post-evaluation state)
+        "gross_exposure_cap_exceeded", "session_order_budget_exhausted")
+    # a valid order queues; the fill happens on a NEWER candle via the
+    # explicit processing path (C2 event clock - C1 read-only GET)
     r2 = client.post("/api/paper/order",
                      json={"symbol": sym, "side": "buy", "qty": 0.001,
                            "client_order_id": "api-1"})
-    assert r2.json()["order"]["status"] in ("queued", "filled")
+    assert r2.json()["order"]["status"] == "queued"
+    client.post("/api/cycles/1")             # a newer candle is committed
+    client.post("/api/paper/tick")            # the explicit fill path
     p = client.get("/api/paper/state").json()
     assert "BTC/USD" in p["positions"]
     # replaying the same client_order_id returns the ORIGINAL outcome

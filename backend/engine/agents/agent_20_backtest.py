@@ -295,6 +295,12 @@ class BacktestAgent(BaseAgent):
 
         # Force-close whatever is still open, WITH costs: end-of-test
         # metrics must not hide unrealized risk behind an open position.
+        # v1.6-closure (B2): capture the OPEN POSITION count BEFORE the
+        # forced liquidation - the liquidation exists to settle the test,
+        # not to reclassify open risk as closed round trips.
+        n_open_positions = sum(
+            1 for p in pf.positions.values()
+            if abs(p.get("qty", 0.0)) >= 1e-12)
         forced = 0
         for s in symbols:
             pos = pf.positions.get(s)
@@ -353,6 +359,20 @@ class BacktestAgent(BaseAgent):
                "event_clock": dict(step_stats),
                "regime_log": regime_log,
                "n_trades": len(pf.trades),
+               # v1.6-closure (B2): explicit, separately named counts so no
+               # reader can mistake one for another. n_trades (above) is
+               # retained as the legacy name for the fill-event ledger
+               # length; the VERDICT consumes n_closed_round_trips only.
+               #   n_fill_events        - ledger records (fills, incl. legs)
+               #   n_closed_round_trips - trades whose LIFECYCLE closed
+               #                          (position reached zero)
+               #   n_open_positions     - symbols still holding exposure
+               #                          before the forced liquidation
+               #   n_pending_at_end     - orders never executed by the end
+               "n_fill_events": len(pf.trades),
+               "n_closed_round_trips": int(sum(
+                   1 for t in pf.trades if t.get("trade_closed"))),
+               "n_open_positions": int(n_open_positions),
                "trades_full": pf.trades[-1000:],
                "forced_liquidations": forced,
                "n_pending_at_end": len(ex.pending),
@@ -362,9 +382,12 @@ class BacktestAgent(BaseAgent):
         return out
 
     def _buy_hold(self, aligned, warmup, bpy, common=None):
-        """Equal-weight buy & hold WITH entry+exit costs (commission and
-        slippage both ways). The old baseline was frictionless, flattering
-        the comparison against a strategy that pays full costs.
+        """Equal-weight buy & hold WITH entry+exit costs (commission,
+        slippage AND the assumed half-spread, both ways - v1.6-dev2 P0-04:
+        the baseline pays EXACTLY the same cost channels as the strategy,
+        so the comparison is never unequal by construction). The old
+        baseline was frictionless, flattering the comparison against a
+        strategy that pays full costs.
         v1.5.1 (event-clock mode): each symbol is marked at its own last
         available bar per timeline step (as-of), never past its own data."""
         symbols = list(aligned.keys())
@@ -374,11 +397,12 @@ class BacktestAgent(BaseAgent):
         cash = cap
         qty = {}
         for s in symbols:
-            cbps, sbps = self.config.cost_for(s)
+            cd = self.config.cost_detail_for(s)
+            entry_bps = cd["slippage_bps"] + cd["spread_bps"] / 2.0
             alloc = cap / n
-            p0 = float(aligned[s]["close"].iloc[start_i]) * (1 + sbps / 1e4)
+            p0 = float(aligned[s]["close"].iloc[start_i]) * (1 + entry_bps / 1e4)
             q = alloc / p0
-            cash -= q * p0 * (1 + cbps / 1e4)
+            cash -= q * p0 * (1 + cd["commission_bps"] / 1e4)
             qty[s] = q
         # mark-to-market along the window (mid prices), liquidate with costs
         timeline = common if common is not None \
@@ -395,8 +419,9 @@ class BacktestAgent(BaseAgent):
             curve.append(v)
         final = cash
         for s in symbols:
-            cbps, sbps = self.config.cost_for(s)
-            plast = float(aligned[s]["close"].iloc[-1]) * (1 - sbps / 1e4)
-            final += qty[s] * plast * (1 - cbps / 1e4)
+            cd = self.config.cost_detail_for(s)
+            exit_bps = cd["slippage_bps"] + cd["spread_bps"] / 2.0
+            plast = float(aligned[s]["close"].iloc[-1]) * (1 - exit_bps / 1e4)
+            final += qty[s] * plast * (1 - cd["commission_bps"] / 1e4)
         return {"metrics": compute_metrics(curve, [], bpy),
                 "equity_final": float(final), "n_symbols": n}
