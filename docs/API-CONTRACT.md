@@ -106,10 +106,29 @@ See [PAPER-TRADING-REPORT.md](PAPER-TRADING-REPORT.md) for the full
 order-cycle semantics.
 
 ### GET /api/paper/state
-Feed prices from the engine's committed candles, evaluate queued
-orders, return the account: `cash, equity, positions, orders,
-open_orders, kill_switch, reconciliation, last_price, restored_from`
-and `paper_only: true`.
+READ-ONLY: returns the account snapshot WITHOUT any side effect - no
+price feeding, no fill evaluation, no cash/positions/orders/audit
+mutation. Fields: `cash, equity, positions, orders, open_orders,
+kill_switch, reconciliation, last_price, restored_from` and
+`paper_only: true`. Processing runs only on the explicit POST paths
+below.
+
+### POST /api/paper/tick
+The EXPLICIT paper processing worker: feed the engine's committed
+candles, evaluate queued orders on the event clock (a fill happens
+only on a FINAL candle STRICTLY newer than the order's decision
+watermark, at that candle's OPEN) and persist. Repeated ticks never
+duplicate a fill or a ledger event.
+
+### POST /api/paper/strategy/cycle
+The automatic strategy path, end to end: run ONE engine cycle (21
+agents -> risk decision -> the engine queues its order), mirror the
+risk-approved queued order into the paper account with the
+DETERMINISTIC idempotency identity `strategy|<event_id>` (a restart or
+re-request replays into idempotency instead of duplicating), then
+feed + tick. Manual orders stay on `POST /api/paper/order`
+(`origin='manual'` in the audit trail) and may not exceed the
+strategy's Risk/DQ gates (reduce/close always possible).
 
 ### POST /api/paper/order
 Body: `{"symbol", "side": "buy"|"sell", "qty", "reduce_only"?,
