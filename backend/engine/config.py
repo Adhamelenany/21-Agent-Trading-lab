@@ -129,6 +129,30 @@ class EngineConfig:
     risk_per_trade: float = 0.01       # equity fraction lost at a 2-sigma stop
     gross_exposure_cap: float = 0.75   # max sum(|notional|) across all symbols / equity
     max_drawdown_pct: float = 0.10     # circuit breaker: trip at -10% from peak
+    # ------------------------------------------------------------------
+    # v1.6 (Handoff P1-02 / R4): the horizon-aware STOP MODEL.
+    # All stop distances are PRICE RATIOS (a stop_dist of 0.01 = 1% of
+    # the entry price). The previous behaviour tied the stop to ONE
+    # bar's sigma (2*vol) even when the holding horizon spanned many
+    # bars; the model is now explicit:
+    # - stop_horizon_bars: the intended holding horizon H. The stop
+    #   distance scales with H (independence-scaled sigma AND realized
+    #   H-bar volatility are both measured; the CONSERVATIVE max wins).
+    #   Default 1 = the exact v1.5 behaviour (final calibration values
+    #   are a separate owner-approved hypothesis, not smuggled in).
+    # - stop_vol_mult: the sigma multiplier (the old hardcoded 2.0).
+    # - atr_stop_mult: ATR multiplier in ATR% of price (0 disables the
+    #   ATR term - v1.5 default; ATR price units are converted to a
+    #   ratio by dividing by the close before comparison).
+    # - min_holding_bars: blocks ONLY the discretionary strategy-consensus
+    #   exit/reversal while the position is younger than this many bars.
+    #   It can NEVER block a stop-loss, circuit breaker, kill switch,
+    #   manual close, forced liquidation or any risk-reducing path.
+    #   Default 0 = disabled (v1.5 behaviour).
+    stop_horizon_bars: int = 1
+    stop_vol_mult: float = 2.0
+    atr_stop_mult: float = 0.0
+    min_holding_bars: int = 0
     # v1.5 (spec 4.4) safety gates on NEW entries:
     min_families_agree: int = 2        # family quorum before any new entry
     conflict_block_level: str = "high"      # conflict level that blocks new entries
@@ -306,6 +330,36 @@ class EngineConfig:
         if self.source not in ("simulator", "real"):
             raise ValueError(
                 f"source must be 'simulator' or 'real', got {self.source!r}")
+        # v1.6 (Handoff P1-02 / R4): the stop-model settings are load-time
+        # validated - homogeneous units (price ratios), no negative or
+        # unintentionally-zero horizons, no non-positive multipliers.
+        import math as _m
+        if isinstance(self.stop_horizon_bars, bool) or \
+                not isinstance(self.stop_horizon_bars, int) or \
+                self.stop_horizon_bars < 1:
+            raise ValueError(
+                f"stop_horizon_bars must be an integer >= 1 (bars), got "
+                f"{self.stop_horizon_bars!r}")
+        if isinstance(self.stop_vol_mult, bool) or \
+                not isinstance(self.stop_vol_mult, (int, float)) or \
+                not _m.isfinite(float(self.stop_vol_mult)) or \
+                float(self.stop_vol_mult) <= 0:
+            raise ValueError(
+                f"stop_vol_mult must be a finite number > 0, got "
+                f"{self.stop_vol_mult!r}")
+        if isinstance(self.atr_stop_mult, bool) or \
+                not isinstance(self.atr_stop_mult, (int, float)) or \
+                not _m.isfinite(float(self.atr_stop_mult)) or \
+                float(self.atr_stop_mult) < 0:
+            raise ValueError(
+                f"atr_stop_mult must be a finite number >= 0 "
+                f"(0 = ATR term disabled), got {self.atr_stop_mult!r}")
+        if isinstance(self.min_holding_bars, bool) or \
+                not isinstance(self.min_holding_bars, int) or \
+                self.min_holding_bars < 0:
+            raise ValueError(
+                f"min_holding_bars must be an integer >= 0 "
+                f"(0 = disabled), got {self.min_holding_bars!r}")
         # v1.5.2-RC-02 (spec P1-03 8.3): the execution mode is a closed
         # enum validated AT LOAD - an unknown value refuses to start
         # (fail-closed), it is never mapped onto a permissive default.
