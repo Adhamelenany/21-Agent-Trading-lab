@@ -26,7 +26,7 @@ intent -> risk decision -> queued -> paper fill/reject ->
 | intent | `POST /api/paper/order` | strict validation: real numbers only, bool refused as qty, NaN/Inf refused, known symbol + side |
 | risk decision | `PaperBroker._risk_decision` | ordered guards: reconciliation breach -> reduce_only_violation -> kill_switch_active -> no_valid_price_data -> position_cap_exceeded -> gross_exposure_cap_exceeded -> session_order_budget_exhausted |
 | queued | `submit_intent` | unique `order_id` (PO-…), optional `client_order_id`, audited |
-| fill/reject | `tick()` on every state read | fills only against a FRESH, FINAL, committed candle price; an entry without valid data is REJECTED (never filled at a stale price); a reduce-only order waits (TTL 900 s default) then expires with an audit record |
+| fill/reject | `POST /api/paper/tick` (the EXPLICIT processing path) | fills only against a FRESH, FINAL, committed candle STRICTLY newer than the order's decision watermark, at that candle's OPEN (`GET /api/paper/state` is READ-ONLY - it never runs the fill evaluation); an entry without valid data is REJECTED (never filled at a stale price); a reduce-only order waits (TTL 900 s default) then expires with an audit record |
 | position update | `_fill` | average-price accounting, realized PnL on reductions, cash debit/credit |
 | trade/ledger | `trades` | the single source of truth used by reconciliation |
 | audit event | `audit` | every decision, refusal, fill, cost and state transition |
