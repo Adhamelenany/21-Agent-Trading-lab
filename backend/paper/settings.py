@@ -208,12 +208,20 @@ def mirror_engine_orders_to_paper(engine, broker):
         return {"mirrored": 0, "skipped": 0, "reason": "paper_disabled"}
     ex = engine.agents["execution"]
     pending = getattr(ex, "pending", {}) or {}
-    mirrored = skipped = 0
+    mirrored = skipped = replayed = 0
     for sym, queued in pending.items():
         if not queued or not queued.get("event_id"):
             continue
         if sym not in broker.symbols:
             skipped += 1
+            continue
+        client_order_id = f"strategy|{queued['event_id']}"
+        if client_order_id in (broker.processed_client_ids or {}):
+            # D3: an IDEMPOTENT REPLAY of an event the broker already
+            # accepted (restart / re-request) - submit_intent would
+            # return the ORIGINAL order; counting it as 'mirrored'
+            # would overstate the number of orders created.
+            replayed += 1
             continue
         intent = {
             "symbol": sym,
@@ -229,9 +237,11 @@ def mirror_engine_orders_to_paper(engine, broker):
         except Exception:  # noqa: BLE001 - a refused mirror is recorded,
             # never a crash of the paper tick (the broker audited it)
             skipped += 1
-    if mirrored or skipped:
-        broker._audit("strategy_mirror", mirrored=mirrored, skipped=skipped)
-    return {"mirrored": mirrored, "skipped": skipped}
+    if mirrored or skipped or replayed:
+        broker._audit("strategy_mirror", mirrored=mirrored,
+                      skipped=skipped, replayed=replayed)
+    return {"mirrored": mirrored, "skipped": skipped,
+            "replayed": replayed}
 
 
 def manual_paper_gate(engine, broker, symbol, side, qty, reduce_only):
