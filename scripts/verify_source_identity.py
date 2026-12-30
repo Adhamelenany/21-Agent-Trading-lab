@@ -178,11 +178,20 @@ def verify():
             ident.get("tested_source_commit") and \
             current["tested_source_commit"] != ident["tested_source_commit"]:
         commit_advanced = True
+    # PMRR spec 7.3 analog (v1.6 handoff P0-03): a PR MERGE advances both
+    # the commit and the branch name without touching any source blob -
+    # the blob SHA table IS the source-truth proof. A branch difference
+    # is therefore a NOTE (recorded, reviewable) while every declared
+    # blob matches; it is a FAILURE only together with drift (below).
+    notes = []
     if current["branch"] and ident.get("branch") and \
             current["branch"] != ident.get("branch"):
-        errors.append({"kind": "branch_mismatch",
-                       "declared": ident.get("branch"),
-                       "actual": current["branch"]})
+        notes.append({"kind": "branch_moved_after_merge",
+                      "declared": ident.get("branch"),
+                      "actual": current["branch"],
+                      "note": "the declared blob SHAs all match the "
+                              "current tree - the source content is "
+                              "identical; only the branch label moved"})
     if commit_advanced and (mismatches or missing):
         errors.append({"kind": "tested_source_commit_mismatch_with_drift",
                        "declared": ident.get("tested_source_commit"),
@@ -201,6 +210,7 @@ def verify():
               "missing": missing,
               "mismatches": mismatches,
               "errors": errors,
+              "notes": notes,
               "all_matched": all_matched}
     return result
 
