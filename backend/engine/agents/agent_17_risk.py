@@ -52,6 +52,8 @@ v1.5.1 (spec P0-02/P0-03/P0-06) - STAGED DECISION REDESIGN:
 """
 from datetime import datetime, timedelta, timezone
 
+import pandas as pd
+
 from ..base_agent import BaseAgent
 from ..contracts import CONFLICT_ORDER
 
@@ -62,6 +64,83 @@ class RiskManagerAgent(BaseAgent):
     role = "executive"
     description = ("Staged risk decision: gates classify entry/increase vs "
                    "reduce/close; close and trim always pass; breaker flattens.")
+
+    # ------------------------------------------------------------
+    # v1.6 (Handoff P1-02 / R4): THE horizon-aware stop distance.
+    # ------------------------------------------------------------
+    def _horizon_stop_ratio(self, ctx, bars, price, vol):
+        """The single stop distance used by BOTH position sizing AND the
+        order handed to Execution - one mechanism, one unit.
+
+        Every term is a PRICE RATIO (a fraction of the entry price). The
+        CONSERVATIVE maximum of the available measures wins:
+        - indep_scaled_vol: stop_vol_mult * sigma_1 * sqrt(H). The
+          independence assumption is DECLARED in stop_basis, never silent -
+          GARCH-clustering makes the realized measure the honest one
+          whenever history allows it.
+        - realized_horizon_vol: stop_vol_mult * std of H-bar returns over
+          the served history - NO independence assumption.
+        - atr_pct: atr_stop_mult * ATR(price units) / price - the ATR is
+          converted to a ratio before comparison (0 disables the term).
+
+        A stop is NEVER a promise that the loss is bounded: gaps,
+          slippage and liquidity can make the realized loss larger (the
+        execution side fills a gap-through at the OPEN - the worst
+        executable price - and applies the stop slippage multiplier).
+        Returns (stop_ratio, basis, facts)."""
+        import math
+        cfg = self.config
+        h = int(getattr(cfg, "stop_horizon_bars", 1) or 1)
+        mult = float(getattr(cfg, "stop_vol_mult", 2.0))
+        atr_mult = float(getattr(cfg, "atr_stop_mult", 0.0))
+        facts = {"stop_horizon_bars": h, "stop_vol_mult": mult,
+                 "atr_stop_mult": atr_mult, "terms": {}}
+        terms = []
+        sigma = float(vol)
+        if math.isfinite(sigma) and sigma > 0:
+            terms.append(("indep_scaled_vol", mult * sigma * math.sqrt(h)))
+        if h > 1 and bars is not None and len(bars) > h + 1:
+            try:
+                hret = bars["close"].pct_change(h).dropna()
+                if len(hret) >= 2:
+                    realized = float(hret.std())
+                    if math.isfinite(realized) and realized > 0:
+                        terms.append(("realized_horizon_vol",
+                                       mult * realized))
+            except Exception:
+                pass
+        if atr_mult > 0 and bars is not None and len(bars) >= 2 \
+                and price is not None and math.isfinite(float(price)) \
+                and float(price) > 0:
+            try:
+                from ..indicators import atr as _atr
+                a = float(_atr(bars, n=14).iloc[-1])
+                if math.isfinite(a) and a > 0:
+                    terms.append(("atr_pct", atr_mult * a / float(price)))
+            except Exception:
+                pass
+        for name, val in terms:
+            facts["terms"][name] = float(val)
+        if not terms:
+            # every measure unavailable -> degenerate floor (the order is
+            # still sized honestly: notional ~ 0 at this stop)
+            return 1e-9, "unavailable_floor", facts
+        basis, ratio = max(terms, key=lambda t: t[1])
+        return float(ratio), basis, facts
+
+    def _bars_held(self, ctx, pf, sym):
+        """v1.6 R4: the position's age in bars (None when unknown)."""
+        try:
+            pos = pf.positions.get(sym) or {}
+            entry_ts = pos.get("entry_time")
+            cur_ts = ctx.get("bar_ts") or ctx.get("time")
+            if not entry_ts or not cur_ts:
+                return None
+            delta = (pd.Timestamp(cur_ts) - pd.Timestamp(entry_ts))
+            return float(delta / pd.Timedelta(
+                minutes=float(self.config.bar_minutes)))
+        except Exception:
+            return None
 
     def process(self, ctx):
         sig = ctx.get("signal") or {}
@@ -75,6 +154,12 @@ class RiskManagerAgent(BaseAgent):
         conf = float(sig.get("signal_strength", sig.get("confidence", 0.0)))
         direction = sig.get("direction", "neutral")
         vol = float(ctx["features"]["vol20"])
+        # v1.6 R4: the horizon-aware stop distance - ONE value for sizing
+        # AND for the order's stop_dist (Execution anchors stop_price at
+        # the fill with the SAME ratio).
+        stop_dist, stop_basis, stop_facts = self._horizon_stop_ratio(
+            ctx, ctx.get("bars"), price, vol)
+        stop_dist = max(float(stop_dist), 1e-9)
         # spec 6.5: honest name - this is a ONE-BAR parametric loss proxy,
         # not a daily VaR (vol20 is per-bar sigma). ES/CVaR at ~97.5% for
         # a normal tail sits at 2.33 sigma of the same horizon.
@@ -294,7 +379,6 @@ class RiskManagerAgent(BaseAgent):
         desired = current                          # default: no change
         requested = None
         if direction in ("long", "short") and conf >= 0.2:
-            stop_dist = max(2.0 * vol, 1e-9)
             notional = min(pf.equity * self.config.risk_per_trade / stop_dist,
                            pf.equity * self.config.max_position_pct) \
                 * conf * conf_factor * size_factor
@@ -329,6 +413,55 @@ class RiskManagerAgent(BaseAgent):
             action = "CLOSE"
             desired = 0.0
             requested = 0.0
+
+        # ------------------------------------------------ v1.6 R4:
+        # MINIMUM HOLDING - applies ONLY to the discretionary
+        # strategy-consensus exit/reversal: a REVERSE, or a REDUCE all
+        # the way to ZERO (the consensus saying "get out"), born under
+        # CLEAN entry gates. It NEVER blocks a stop-loss (execution
+        # side, not routed through this gate), the circuit breaker /
+        # kill switch (portfolio/engine level), a manual close, a forced
+        # liquidation, the de-risking REDUCE path, the
+        # reverse-clamped-to-flat de-risk conversion, or an exit while
+        # entry gates are blocked (a blocked-gate exit is de-risking).
+        min_hold = int(getattr(self.config, "min_holding_bars", 0) or 0)
+        full_discretionary_exit = (
+            action == "REVERSE"
+            or (action == "REDUCE" and abs(desired) < 1e-12))
+        if min_hold > 0 and full_discretionary_exit \
+                and not manual_close and allow_new_entry:
+            held = self._bars_held(ctx, pf, sym)
+            if held is not None and held < float(min_hold):
+                trace.append(
+                    f"min_holding_bars:{held:.0f}<{min_hold}")
+                out = {"agent": "risk_manager", "order": None,
+                       "reason": ("strategy-consensus exit deferred by "
+                                  f"min_holding_bars ({held:.0f} < "
+                                  f"{min_hold}) - safety exits are "
+                                  "NEVER blocked by this policy"),
+                       "var_1d": round(one_bar_loss, 2),
+                       "one_bar_parametric_loss_proxy": round(one_bar_loss, 2),
+                       "one_bar_expected_shortfall": round(one_bar_es, 2),
+                       "breaker": False, "calendar_trust": cal_trust,
+                       "session_state": session_state,
+                       "calendar_coverage": calendar_coverage,
+                       "decision_mode": mode,
+                       "session_checked_at": session_checked_at,
+                       "entry_block_reason": None,
+                       **_exec_facts(False, False),
+                       "action": "HOLD",
+                       "allow_new_entry": allow_new_entry,
+                       "allow_increase": allow_increase,
+                       "allow_reduce": True, "allow_close": True,
+                       "allow_reverse": allow_reverse,
+                       "requested_target": requested,
+                       "approved_target": current,
+                       "block_reasons": ["min_holding_bars"],
+                       "trace": trace,
+                       "stop_dist": round(stop_dist, 8),
+                       "stop_basis": stop_basis}
+                ctx["order_result"] = out
+                return out
 
         # ------------------------------------------------ v1.5.1 STAGE 3:
         # apply the gates to OPEN / INCREASE / REVERSE only.
@@ -373,7 +506,7 @@ class RiskManagerAgent(BaseAgent):
                 order = {"kind": "target", "symbol": sym,
                          "side": "buy" if target > 0 else "sell",
                          "qty": round(target, 6), "ref_price": price,
-                         "stop_dist": 2.0 * vol}
+                         "stop_dist": stop_dist, "stop_basis": stop_basis}
             out = {"agent": "risk_manager",
                    "order": order,
                    "reason": (f"manual close under active gates"
@@ -435,7 +568,7 @@ class RiskManagerAgent(BaseAgent):
                    "order": {"kind": "target", "symbol": sym,
                              "side": "buy" if desired > 0 else "sell",
                              "qty": round(desired, 6), "ref_price": price,
-                             "stop_dist": 2.0 * vol},
+                             "stop_dist": stop_dist, "stop_basis": stop_basis},
                    "reason": f"{direction} strength={conf:.2f} risk={self.config.risk_per_trade:.1%}",
                    "var_1d": round(one_bar_loss, 2),
                    "one_bar_parametric_loss_proxy": round(one_bar_loss, 2),
@@ -492,7 +625,7 @@ class RiskManagerAgent(BaseAgent):
                    "order": {"kind": "target", "symbol": sym,
                              "side": "buy" if desired > 0 else "sell",
                              "qty": round(desired, 6), "ref_price": price,
-                             "stop_dist": 2.0 * vol},
+                             "stop_dist": stop_dist, "stop_basis": stop_basis},
                    "reason": f"{direction} strength={conf:.2f} risk={self.config.risk_per_trade:.1%}",
                    "var_1d": round(one_bar_loss, 2),
                    "one_bar_parametric_loss_proxy": round(one_bar_loss, 2),
