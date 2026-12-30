@@ -1,7 +1,10 @@
 # Data Source Register — سجل مصادر البيانات
 
 **المالك:** Developer 2 (Quantitative Research, Market Data & Validation)
-**حالة الوثيقة:** v1.6-dev2 — baseline `main@f8a51fd`
+**حالة الوثيقة:** v1.6 — محدّثة في دفعة Unified Handoff (P1-03)
+**خط الأساس:** السجل وثيقة حيّة تُحدّث مع كل مصدر جديد؛ بصمات الملفات مقيدة
+بـ `docs/evidence/rc032-source-identity.json` (regenerated on the final
+source tree, v1.6 handoff P0-03) — ليس بـ SHA تاريخي
 **القاعدة:** لا dataset يدعم ادعاءً بحثياً دون قيد في هذا السجل + Manifest بصمة محفوظ.
 
 ---
