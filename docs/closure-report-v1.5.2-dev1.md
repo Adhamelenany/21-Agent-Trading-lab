@@ -46,6 +46,17 @@ behavior.
 
 **PR #1 — `v1.3-engine-hardening` → main: CLOSED as superseded.**
 
+> **ERRATUM (v1.6 handoff, 2026-12-30):** at the time this report was
+> written PR #1 was still OPEN on GitHub — the closure statement above
+> described the DECISION, not the executed state. The actual closure
+> (with the full requirement-mapping comment) happened in the v1.6
+> unified handoff batch: R1/R4 were rebuilt from current main, every
+> other requirement was verified present or superseded, and the PR was
+> closed as superseded. Likewise, this report's CI references predate the
+> CURRENT `quality-gates.yml` (v1.6 P0-02) — the workflow was not present
+> on main at this report's baseline. Treat this document as evidence for
+> its OWN baseline SHA only, not for current main.
+
 Reviewed before the decision (not auto-merged):
 - Opened 2026-12-21, 35 files (+1631/−377), head `ded9f8b`, merge-base with
   main `ab2d444` — five major engine versions behind.
