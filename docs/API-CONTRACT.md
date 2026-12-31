@@ -164,6 +164,38 @@ costs, reason of every fill/reject).
 
 ---
 
+## Live Demo (v1.9, Gate B) — `/api/live/demo/*`
+
+OFF by default (`live_demo.enabled` in config). When enabled the
+demo execution path runs over a REAL wire: a demo-scoped adapter
+(`demo://in-memory` or a `demo-http://host:port` sandbox broker — the
+stdlib `SandboxBrokerServer` speaks the broker contract on loopback).
+Real trading stays gated off (`LIVE_TRADING_ALLOWED=false`).
+
+- `GET /api/live/demo/state` — adapter state (demo_only, endpoint,
+  orders, kill switch, persistence health).
+- `POST /api/live/demo/order` — idempotent submit. Body:
+  `{client_order_id, symbol, side, qty, order_type?, limit_price?,
+  stop_dist?, stop_basis?}`. The stop contract is bound in the
+  idempotency fingerprint (a changed stop under the same id is a
+  400 `idempotency_key_conflict`), carried in the transport payload
+  and stored on the order record.
+- `POST /api/live/demo/cancel` `{order_id}` /
+  `POST /api/live/demo/replace` `{order_id, qty?, limit_price?}` —
+  `POST /api/live/demo/sync` — poll broker states, apply fills.
+- `POST /api/live/demo/recover` — resolve `Unknown` orders
+  (timeout / lost response) against the broker.
+- `POST /api/live/demo/reconcile` — compare local vs broker snapshot;
+  a breach that could not be saved returns `durable: false` + warning.
+- `POST /api/live/demo/kill` / `POST /api/live/demo/kill/clear` —
+  the same honest `durable` contract as the paper kill switch.
+
+Every mutating response carries `durable` — `false` means the local
+record could not be written to disk (the in-memory account stays
+safe; new orders are refused until the write heals).
+
+---
+
 ## Network exposure guard
 
 `create_app` (and `run.py` at startup) REFUSE to start when
