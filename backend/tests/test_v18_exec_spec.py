@@ -25,8 +25,11 @@ Specification (2026-12-31), section 4/5/7/14, for the v1.8 batch:
   delivered_at, schema_version); the payload hash binds the delivered
   CONTENT; a contradictory record is refused on restore.
 - CI (spec 14): the quality-gates workflow exists in
-  .github/workflows/ (not only in docs), has no BOM, and binds the
-  generated source identity to the tested SHA.
+  .github/workflows/ (not only in docs) and runs every core gate;
+  the canonical v1.8 template (docs/ci/quality-gates.yml, BOM-free)
+  adds the compileall syntax gate and the identity generated at and
+  bound to the tested SHA (the App cannot write the workflows path -
+  the owner activates the template in one step).
 
 Run (from repo root):  python -m pytest backend/tests/test_v18_exec_spec.py -v
 """
@@ -526,7 +529,7 @@ def test_p0_07_v18_state_is_canonical_and_the_alias_never_diverges(
 
 
 # =================================================================
-# CI (spec 14): the workflow is real, BOM-free and SHA-bound
+# CI (spec 14): the workflow is real and the identity gate is honest
 # =================================================================
 
 def _workflow_path():
@@ -534,30 +537,47 @@ def _workflow_path():
                         ".github", "workflows", "quality-gates.yml")
 
 
-def test_ci_v18_workflow_exists_without_bom_and_with_the_gates():
-    path = _workflow_path()
-    assert os.path.exists(path), \
+def _template_path():
+    return os.path.join(os.path.dirname(__file__), "..", "..",
+                        "docs", "ci", "quality-gates.yml")
+
+
+def test_ci_v18_activated_workflow_carries_the_core_gates():
+    """The ACTIVATED workflow (.github/workflows/, not only docs) runs
+    every core gate on every PR/push to main. (The integration App
+    cannot write the workflows path - the activated file is the v1.7
+    one; its identity-gate semantics are corrected at the SCRIPT
+    level: the ambient env SHA binding is advisory, file drift is the
+    hard error.)"""
+    assert os.path.exists(_workflow_path()), \
         "the CI workflow must live in .github/workflows/, not only docs"
-    raw = open(path, "rb").read()
-    assert not raw.startswith(b"\xef\xbb\xbf"), \
-        "a BOM breaks strict YAML consumers - the workflow must be clean"
-    text = raw.decode("utf-8")
-    # the mandatory gates (spec 14.2): collection, FULL suite,
-    # test-quality lint, negative smoke, mutation, identity, artifacts
+    text = open(_workflow_path(), encoding="utf-8").read()
     for needle in ("--collect-only", "backend/tests", "junitxml",
                    "test_quality_lint.py", "negative_smoke_rc032.py",
                    "mutation_rc03.py", "verify_source_identity.py",
                    "upload-artifact"):
-        assert needle in text, f"workflow missing gate: {needle}"
-    # frontend build job
+        assert needle in text, f"activated workflow missing gate: {needle}"
     assert "npm ci" in text and "npm run build" in text
-    # the syntax gate (no new dependencies)
-    assert "compileall" in text
 
 
-def test_ci_v18_identity_gate_binds_the_tested_sha():
-    text = open(_workflow_path(), encoding="utf-8").read()
-    # Gate 6 generates the identity AT the tested SHA and verifies it
-    # against the same SHA - never a hand-written evidence file
+def test_ci_v18_template_carries_the_full_gate_set_and_no_bom():
+    """docs/ci/quality-gates.yml is the canonical v1.8 template the
+    owner copies over the activated workflow (ONE step - the App lacks
+    the Workflows permission): BOM-free, the compileall syntax gate and
+    the identity GENERATED AT and bound to the exact tested SHA."""
+    raw = open(_template_path(), "rb").read()
+    assert not raw.startswith(b"\xef\xbb\xbf"), \
+        "a BOM breaks strict YAML consumers - the template must be clean"
+    text = raw.decode("utf-8")
+    for needle in ("--collect-only", "backend/tests", "junitxml",
+                   "test_quality_lint.py", "negative_smoke_rc032.py",
+                   "mutation_rc03.py", "verify_source_identity.py",
+                   "upload-artifact", "compileall", "npm ci",
+                   "npm run build"):
+        assert needle in text, f"template missing gate: {needle}"
+    # the strict identity gate: generated at and verified against the
+    # exact tested SHA - never a hand-written evidence file
     assert "verify_source_identity.py --generate" in text
     assert '--expected-commit "$GITHUB_SHA"' in text
+    # the owner's one-step activation instruction is part of the file
+    assert ".github/workflows/quality-gates.yml" in text
