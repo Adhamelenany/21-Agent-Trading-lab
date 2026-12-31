@@ -13,8 +13,8 @@ REQUIRED behaviour:
   file is preserved.
 - P0-02 (T70..):  the candle-guard checkpoint - the guard baseline is
   captured BEFORE mutation, a guard-only advance checkpoints on its
-  own (bar_guard_advanced), no new candle = no checkpoint, and a cycle
-  that fails mid-way never persists a guard that jumped over an
+  own (bar_guard_advanced), no new candle = no checkpoint, and a
+  cycle that fails mid-way never persists a guard that jumped over an
   unprocessed event.
 - P0-03 (T80..):  the DQ layer consumes the Session Calendar Service -
   an unknown asset class/calendar produces an explicit calendar_unknown
@@ -428,7 +428,25 @@ def test_T81_equity_bar_at_session_close_is_never_stale_dst_correct():
     one of the two wrong. Time is FROZEN to just after each close, and
     the real calendar function computes the expected close."""
     import engine.agents.agent_05_data_quality as dq_mod
+    import engine.sessions as sessions_mod
     from engine.sessions import last_expected_session_close as _real_close
+
+    # v1.9 test-determinism fix: the original patch targeted
+    # dq_mod.session_context - but NOTHING in the DQ path reads that name
+    # (session_assessment() resolves session_context inside the sessions
+    # module), so the verdict silently depended on the real wall clock
+    # and the test failed whenever run during US cash session hours.
+    # Patch the ASSESSMENT ITSELF - closed + verified for equity, other
+    # classes delegate to the real one.
+    real_assessment = sessions_mod.session_assessment
+    def frozen_closed(cls, now=None):
+        if cls == "equity":
+            return {"session_open": False, "state": "closed_overnight",
+                    "calendar_coverage": "full",
+                    "calendar_trust": "verified",
+                    "freshness_provable": True,
+                    "note": "frozen after-close instant"}
+        return real_assessment(cls, now)
 
     def _check(close_utc, frozen_now, label):
         bus = EventBus()
@@ -439,9 +457,7 @@ def test_T81_equity_bar_at_session_close_is_never_stale_dst_correct():
         df = pd.DataFrame({"open": p, "high": p * 1.001, "low": p * 0.999,
                            "close": p, "volume": 1000.0}, index=idx)
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(dq_mod, "session_context",
-                       lambda cls, now=None: ("closed_overnight",
-                                              "frozen after-close instant"))
+            mp.setattr(dq_mod, "session_assessment", frozen_closed)
             mp.setattr(dq_mod, "last_expected_session_close",
                        lambda cls, now=None: _real_close(cls, frozen_now))
             ret = dq.process({"bars": df, "symbol": "AAPL", "replay": False})
