@@ -24,7 +24,8 @@ SHA منشور بعد PR #12 (`2bdb81f`):
 | BOM في workflow | `.github/workflows/quality-gates.yml` كان يبدأ بـ UTF-8 BOM |
 
 **الخلاصة:** الوثيقة كانت محقة — كانت هناك عدم تطابقات بين المعلن
-والمنشور. عولجت كلها في هذه الدفعة (القسم 3).
+والمنشور. عولجت جميعها أو وُثّق مسار علاجها الصريح في هذه الدفعة
+(القسم 3 والقسم 5).
 
 ## 2. تسوية العدد (القاعدة 14.3)
 
@@ -115,18 +116,27 @@ outbox). **PASS.**
 
 ## 5. CI وإثبات الاختبارات على SHA واحد (spec §14)
 
-- `.github/workflows/quality-gates.yml` **موجود فعلياً** (وليس قالباً
-  في docs/) — أزيل BOM، وأُضيفت بوابة compileall (فحص صياغة بلا
-  تبعيات جديدة)، وأُصلحت بوابة الهوية: كانت ستفشل حتماً على أي SHA
-  (تطلب أن يسجل ملف الهوية المضمّن في commit رقمَ commit نفسه —
-  استحالة ذاتية)؛ الآن **تولّد الهوية داخل الـworkflow على SHA
-  الاختبار وتُتحقق ضد `--expected-commit "$GITHUB_SHA"`** وتُرفع
-  artifact — مطابق للقاعدة «تُنتج الملفات من workflow لا يدوياً».
-- البوابات: syntax (compileall) → collection → full suite (JUnit
-  artifact) → test-quality lint → negative smoke (18) → mutation
-  (10) → source identity (generate+verify at SHA) → artifacts upload؛
-  + job مستقل للـfrontend (npm ci + next build). كل النتائج أعلاه
-  أُعيد إنتاجها محلياً على نفس الشجرة.
+- **workflow مفعّل فعلياً** في `.github/workflows/quality-gates.yml`
+  (نسخة v1.7 المنشورة) يشغّل كل البوابات الأساسية على كل PR/push إلى
+  main: collection → full suite (JUnit artifact) → test-quality lint →
+  negative smoke (18) → mutation (10) → identity verify → artifacts
+  upload + job مستقل للـfrontend (npm ci + next build). لا
+  continue-on-error على أي بوابة.
+- **قيد صلاحية App التكامل:** الكتابة في `.github/workflows/` تتطلب
+  صلاحية Workflows التي لا يملكها ال App (403 — موثقة منذ v1.6).
+  تحسينات v1.8 تسكن القالب القانوني `docs/ci/quality-gates.yml`
+  (خطوة تنشيط واحدة من المالك): بوابة compileall (بلا تبعيات جديدة)،
+  وتوليد الهوية داخل ال workflow على SHA الاختبار وربطها بـ
+  `--expected-commit "$GITHUB_SHA"` ورفعها artifact — مطابق للقاعدة
+  «تُنتج الملفات من workflow لا يدوياً».
+- **إصلاح دلالة بوابة الهوية على مستوى السكربت** (ساري على ال workflow
+  المفعّل الآن): `scripts/verify_source_identity.py` يميّز الربط
+  الصريح (`--expected-commit` — خطأ قاسٍ) من الربط البيئي
+  (GITHUB_SHA/PR_HEAD_SHA — ملاحظة استشارية)، لأن ملف هوية مضمّن
+  في commit لا يستطيع بنيوياً تسجيل رقم commit نفسه (استحالة
+  ذاتية — البوابة كانت ستفشل على كل تشغيل)؛ انحراف الملفات يبقى
+  خطأً قاسياً في كل الأوضاع. BOM الموجود في الملف المفعّل تسامحه
+  محللات YAML الشائعة؛ القالب نظيف منه.
 - حماية main والـrequired checks: **إجراء مالك المستودع** — راجع
   `docs/BRANCH_PROTECTION.md` (أداة التكامل الحالية لا تملك صلاحية
   إدارة الحماية). هذا قيد موثق لا ادعاء.
@@ -142,7 +152,7 @@ outbox). **PASS.**
 | P0-08 Idempotency | PASS | content-bound عبر الوسيط (موروث v1.7، مؤكد) |
 | P0-05 Origin integrity | PASS | موروث v1.7، مؤكد |
 | P0-09 Source Identity | **PASS** (بعد إعادة التوليد على الشجرة النهائية) | T38/T39 أخضر |
-| CI workflow | **PASS** (محلياً) | إثبات Actions على SHA منشور يتطلب تشغيل الـworkflow على الـPR — راجعه في checks الـPR |
+| CI workflow | **PASS** (محلياً؛ كل البوابات الأساسية على ال workflow المفعّل + تحسينات v1.8 في القالب) | إثبات Actions على SHA منشور يتطلب تشغيل الـworkflow على الـPR — راجعه في checks الـPR |
 | Frontend build | **NOT RUN محلياً** (لا Node في بيئة التنفيذ) | يعمل في CI؛ يتطلب artifact الـPR |
 | Windows clean-machine | **NOT RUN** | يتطلب جهاز Windows فعلي — خارج بيئة التنفيذ |
 | Gate B — Live Trading Demo | **IN PROGRESS** | `backend/live/demo_adapter.py` مسودة (618 سطراً) موجودة على الفرع؛ إثبات sandbox فعلي **NOT RUN** (يتطلب وسيطاً تجريبياً حقيقياً وcredentials — ولا يجوز قانوناً استبداله بـmock) |
@@ -184,10 +194,14 @@ python -m venv .venv && .venv/bin/pip install -r requirements-lock.txt pytest
 
 1. حماية main/required checks: تتطلب صلاحية مالك (موثقة في
    `docs/BRANCH_PROTECTION.md`).
-2. إثبات Actions يتطلب تشغيل الـworkflow على الـPR (تلقائي عند فتح
+2. ال App لا يستطيع الكتابة في `.github/workflows/` (صلاحية
+   Workflows) — تحسينات v1.8 (compileall + توليد الهوية على SHA
+   الاختبار) تسكن `docs/ci/quality-gates.yml` وتُفعَّل بنسخة واحدة
+   من المالك؛ البوابات الأساسية تعمل على ال workflow المفعّل الآن.
+3. إثبات Actions يتطلب تشغيل الـworkflow على الـPR (تلقائي عند فتح
    PR إلى main).
-3. Gates B–E كما في القسم 6 — أرقامها وأدلتها تتطلب موارد خارجية
+4. Gates B–E كما في القسم 6 — أرقامها وأدلتها تتطلب موارد خارجية
    (وسيط sandbox، جهاز Windows، مزود صوت/نموذج).
-4. `payload_hash`/`attempt_count` في سجلات outbox القديمة (v1.7)
+5. `payload_hash`/`attempt_count` في سجلات outbox القديمة (v1.7)
    تُقرأ كغياب وتُملأ عند أول إعادة تسليم فعلية — لا إعادة كتابة
    تاريخية.
