@@ -144,10 +144,19 @@ executes twice (also across a restart).
 Activate / clear the kill switch. Body: `{"operator", "reason"}`.
 While active, new exposure is refused (`kill_switch_active`);
 risk-reducing orders stay possible.
+v1.9 (P0-06): both responses carry `durable` — the activation/clear is
+always applied in memory first (the safe direction), but `durable`
+states whether the disk write succeeded. A failed write additionally
+returns `persistence_ok: false` and a `warning`: an unpersisted
+activation may be lost after a restart, while an unpersisted CLEAR
+leaves the durable switch ACTIVE (a restart comes back safe).
 
 ### POST /api/paper/reconcile
 Recompute balances from the trade ledger and compare. A mismatch
 opens a breach: new entries blocked, alert surfaced in state.
+v1.9 (P0-06): the response carries `durable` — `false` means the breach
+itself could NOT be saved (a restart would lose the block); the in-memory
+account still blocks new exposure either way.
 
 ### GET /api/paper/audit
 `{count, audit: [...]}` — the exportable audit trail (decision, data,
