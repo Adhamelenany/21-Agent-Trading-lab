@@ -530,20 +530,57 @@ def create_app(engine):
     @app.post("/api/paper/kill")
     def paper_kill(body: KillSwitchBody):
         b = _paper_or_404()
-        b.activate_kill_switch(operator=body.operator, reason=body.reason)
-        return {"ok": True, "kill_switch": b.state()["kill_switch"]}
+        # v1.9 (P0-06 close-out): the activation is ALWAYS applied in
+        # memory (the safe direction), but `durable` states honestly
+        # whether it survived the disk write - a failed save must
+        # never be reported as durable success.
+        out = b.activate_kill_switch(operator=body.operator,
+                                     reason=body.reason)
+        durable = bool(out.get("persisted"))
+        resp = {"ok": True, "durable": durable,
+                "kill_switch": b.state()["kill_switch"]}
+        if not durable:
+            resp["persistence_ok"] = bool(
+                b.state().get("persistence_ok"))
+            resp["warning"] = ("kill switch is ACTIVE in memory but NOT "
+                               "durably saved - it may be inactive again "
+                               "after a restart")
+        return resp
 
     @app.post("/api/paper/kill/clear")
     def paper_kill_clear(body: KillSwitchBody):
         b = _paper_or_404()
-        b.deactivate_kill_switch(operator=body.operator, reason=body.reason)
-        return {"ok": True, "kill_switch": b.state()["kill_switch"]}
+        # v1.9 (P0-06 close-out): the same honest contract for the
+        # clear - a failed save leaves the DURABLE switch active, so a
+        # restart returns SAFE (active), which the caller must know.
+        out = b.deactivate_kill_switch(operator=body.operator,
+                                       reason=body.reason)
+        durable = bool(out.get("persisted"))
+        resp = {"ok": True, "durable": durable,
+                "kill_switch": b.state()["kill_switch"]}
+        if not durable:
+            resp["persistence_ok"] = bool(
+                b.state().get("persistence_ok"))
+            resp["warning"] = ("kill switch is INACTIVE in memory but "
+                               "NOT durably saved - it will be ACTIVE "
+                               "again after a restart")
+        return resp
 
     @app.post("/api/paper/reconcile")
     def paper_reconcile():
         b = _paper_or_404()
+        # v1.9 (P0-06 close-out): a breach that could not be saved is
+        # surfaced as durable=False instead of a misleading ok-only
+        # success (a restart would lose the breach block).
         result = b.reconcile()
-        return {"ok": result["ok"], "reconciliation": result}
+        durable = result.get("ok") is True or \
+            bool(result.get("breach_persisted", True))
+        resp = {"ok": result["ok"], "durable": durable,
+                "reconciliation": result}
+        if not durable:
+            resp["warning"] = ("reconciliation breach NOT durably saved - "
+                               "it may be lost after a restart")
+        return resp
 
     @app.get("/api/paper/audit")
     def paper_audit():
