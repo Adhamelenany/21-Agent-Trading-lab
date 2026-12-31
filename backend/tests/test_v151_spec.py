@@ -697,9 +697,25 @@ def test_T54_closed_market_is_not_stale():
     dq = DataQualityAgent(bus, config)
     # force a CLOSED session context (deterministic regardless of wall clock)
     import engine.agents.agent_05_data_quality as dq_mod
-    closed_ctx = lambda cls, now=None: ("closed_weekend", "US cash session: weekend")
+    import engine.sessions as sessions_mod
     def expected_close(cls, now=None):
         return pd.Timestamp("2026-12-18 20:00", tz="UTC")
+    # v1.9 test-determinism fix: the original patch targeted
+    # dq_mod.session_context - but NOTHING in the DQ path reads that name
+    # (session_assessment() resolves session_context inside the sessions
+    # module), so the verdict silently depended on the real wall clock
+    # and the test failed whenever run during US cash session hours.
+    # Patch the ASSESSMENT ITSELF - closed + verified for equity, other
+    # classes delegate to the real one.
+    real_assessment = sessions_mod.session_assessment
+    def closed_assessment(cls, now=None):
+        if cls == "equity":
+            return {"session_open": False, "state": "closed_weekend",
+                    "calendar_coverage": "full",
+                    "calendar_trust": "verified",
+                    "freshness_provable": True,
+                    "note": "US cash session: weekend"}
+        return real_assessment(cls, now)
     # equity bars ending exactly at the expected session close
     idx = pd.date_range("2026-12-18 19:56", periods=5, freq="1min", tz="UTC")
     p = np.linspace(100, 101, 5)
@@ -707,7 +723,7 @@ def test_T54_closed_market_is_not_stale():
                        "close": p, "volume": 1000.0}, index=idx)
     ctx = {"bars": df, "symbol": "AAPL", "replay": False}
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(dq_mod, "session_context", closed_ctx)
+        mp.setattr(dq_mod, "session_assessment", closed_assessment)
         mp.setattr(dq_mod, "last_expected_session_close", expected_close)
         ret = dq.process(ctx)
     st = dq.states["AAPL"]
@@ -722,7 +738,7 @@ def test_T54_closed_market_is_not_stale():
                         "close": p2, "volume": 1000.0}, index=old_idx)
     dq2 = DataQualityAgent(EventBus(), make_config())
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(dq_mod, "session_context", closed_ctx)
+        mp.setattr(dq_mod, "session_assessment", closed_assessment)
         mp.setattr(dq_mod, "last_expected_session_close", expected_close)
         dq2.process({"bars": df2, "symbol": "AAPL", "replay": False})
     assert dq2.states["AAPL"].severity == "blocked", \
@@ -744,7 +760,23 @@ def test_T54b_engine_health_separates_market_closed_from_stale():
     # 17:00 America/New_York, DST-correct per v1.5.2 spec P0-03) for AAPL
     engine.agents["data_feed"].last_final_ts["AAPL"] = \
         pd.Timestamp("2026-12-18 22:00", tz="UTC")
-    h = engine.health_status()
+    # v1.9 test-determinism fix: health_status resolves
+    # session_assessment from engine.sessions AT CALL time - patch it
+    # there (closed + verified for equity; other classes delegate to the
+    # real one) so the verdict never depends on the real wall clock
+    # (the old test failed whenever run during US cash session hours).
+    import engine.sessions as sessions_mod
+    real_assessment = sessions_mod.session_assessment
+    def closed_equity(cls, now=None):
+        if cls == "equity":
+            return {"session_open": False, "state": "closed_weekend",
+                    "calendar_coverage": "full",
+                    "calendar_trust": "verified",
+                    "freshness_provable": True, "note": "frozen close"}
+        return real_assessment(cls, now)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sessions_mod, "session_assessment", closed_equity)
+        h = engine.health_status()
     assert not any(r.startswith("stale_data:AAPL") for r in h["reason_codes"])
     assert any(c.startswith("AAPL:closed") for c in h["checks"].get("market_closed", []))
 
