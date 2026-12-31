@@ -167,6 +167,6 @@ costs, reason of every fill/reject).
 ## Network exposure guard
 
 `create_app` (and `run.py` at startup) REFUSE to start when
-`api_host` is non-loopback and `api_key` is null. CORS is restricted to
-the configured dashboard origins (default
+`api_host` is non-loopback and `api_key` is null. CORS is restricted
+to the configured dashboard origins (default
 `http://localhost:3000`) — no wildcard.
