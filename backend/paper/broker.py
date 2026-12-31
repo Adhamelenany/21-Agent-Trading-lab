@@ -165,6 +165,22 @@ def intent_fingerprint(intent: dict) -> str:
     return hashlib.sha256(blob.encode()).hexdigest()[:32]
 
 
+def _position_id(symbol, generation) -> str:
+    """v1.8 exec-spec P0-03: the deterministic identity of one position
+    generation (``P|<symbol>|<generation>``) - every stop/audit record
+    binds to the exact position generation it protects."""
+    return f"P|{symbol}|{int(generation)}"
+
+
+def _stop_id(symbol, generation, order) -> str:
+    """v1.8 exec-spec P0-03: the deterministic identity of one stop
+    anchoring (``ST|<symbol>|<generation>|<order_id>``) - a re-anchor
+    under a new order mints a NEW stop id, so the audit chain can show
+    exactly which protection replaced which."""
+    oid = (order or {}).get("order_id") or "manual"
+    return f"ST|{symbol}|{int(generation)}|{oid}"
+
+
 def parse_ts_instant(ts) -> datetime:
     """PAPER-05: canonical UTC-aware instant parser. Accepts ISO-8601
     with Z / explicit offsets / naive (treated as UTC); refuses
@@ -1037,33 +1053,102 @@ class PaperBroker:
             live["realized_pnl"] = round(p["realized"], 8)
 
         # ---- P0-03: protection stop anchoring ------------------------
+        # v1.8 exec-spec: every anchor/re-anchor/cancel carries the FULL
+        # audit identity - stop_id, position_id, position_generation,
+        # source_event_id - and emits its own audit event.
         live = self.positions.setdefault(
             sym, {"qty": 0.0, "avg_price": 0.0, "realized_pnl": 0.0})
         new_qty = float(live.get("qty", 0.0))
         stop_dist = order.get("stop_dist")
         stop_basis = order.get("stop_basis")
         exec_px = round(exec_price, 8)
+        _co_id = order.get("client_order_id")
+        _src_evt = (_co_id[len("strategy|"):]
+                    if isinstance(_co_id, str)
+                    and _co_id.startswith("strategy|")
+                    else None)
         if abs(new_qty) < 1e-12:
             # full close / flat: the protection is DELETED (never left
             # behind as a phantom stop on a flat position)
+            if live.get("stop_price") is not None:
+                self._audit(
+                    "stop_cancelled", symbol=sym,
+                    stop_id=live.get("stop_id"),
+                    position_id=_position_id(
+                        sym, live.get("position_generation", 0)),
+                    position_generation=live.get("position_generation", 0),
+                    qty=0.0, reason="position_closed",
+                    source_event_id=_src_evt or
+                    live.get("source_event_id"),
+                    stop_price=round(float(live["stop_price"]), 8),
+                    stop_dist=live.get("stop_dist"),
+                    stop_basis=live.get("stop_basis"))
             for k in ("stop_price", "stop_dist", "stop_basis",
-                      "entry_bar_ts"):
+                      "entry_bar_ts", "stop_id", "source_event_id"):
                 live.pop(k, None)
         else:
             flipped = old_qty != 0.0 and (old_qty > 0) != (new_qty > 0)
             fresh = old_qty == 0.0 or flipped
+            if flipped and live.get("stop_price") is not None:
+                # a REVERSE closes the OLD generation in the same
+                # order that opens the new one: the old protection is
+                # cancelled WITH an audit record before the new
+                # generation anchors (spec: reverse = close old
+                # generation + new stop, both visible in the audit)
+                self._audit(
+                    "stop_cancelled", symbol=sym,
+                    stop_id=live.get("stop_id"),
+                    position_id=_position_id(
+                        sym, live.get("position_generation", 0) or 0),
+                    position_generation=(
+                        live.get("position_generation", 0) or 0),
+                    qty=round(abs(old_qty), 8),
+                    reason="position_reversed",
+                    source_event_id=_src_evt or
+                    live.get("source_event_id"),
+                    stop_price=round(float(live["stop_price"]), 8),
+                    stop_dist=live.get("stop_dist"),
+                    stop_basis=live.get("stop_basis"))
+            if fresh:
+                # a NEW position generation opens (fresh entry or a
+                # reverse closed the old generation and opened a new one)
+                gen = int(live.get("position_generation", 0) or 0) + 1
+                live["position_generation"] = gen
+                live["source_event_id"] = _src_evt or \
+                    live.get("source_event_id")
+            else:
+                gen = int(live.get("position_generation", 0) or 0)
             if fresh or abs(new_qty) > abs(old_qty) + 1e-12:
                 # new position, reverse, or same-direction ADD: anchor
                 # (or re-anchor) at THIS fill's paper exec price
+                reanchor = not fresh
                 if stop_dist is not None:
                     direction = 1.0 if new_qty > 0 else -1.0
                     live["stop_price"] = round(
                         exec_px * (1.0 - direction * float(stop_dist)), 8)
                     live["stop_dist"] = float(stop_dist)
                     live["stop_basis"] = stop_basis
+                    live["stop_id"] = _stop_id(sym, gen, order)
+                    live["source_event_id"] = live.get("source_event_id") \
+                        or _src_evt
+                    self._audit(
+                        "stop_reanchored" if reanchor else "stop_anchored",
+                        symbol=sym,
+                        stop_id=live["stop_id"],
+                        position_id=_position_id(sym, gen),
+                        position_generation=gen,
+                        side="long" if new_qty > 0 else "short",
+                        qty=round(abs(new_qty), 8), fill_price=exec_px,
+                        stop_price=live["stop_price"],
+                        stop_dist=live["stop_dist"],
+                        stop_ratio=live["stop_dist"],
+                        stop_basis=stop_basis,
+                        source_event_id=live.get("source_event_id"),
+                        order_id=order.get("order_id"))
                 elif fresh:
                     # a fresh/reversed position without a stop contract
-                    for k in ("stop_price", "stop_dist", "stop_basis"):
+                    for k in ("stop_price", "stop_dist", "stop_basis",
+                              "stop_id"):
                         live.pop(k, None)
             # partial reduce: the existing stop is KEPT untouched
             if fresh:
@@ -1141,6 +1226,11 @@ class PaperBroker:
             (exec_price - avg_price) * qty
             * (1.0 if old_qty > 0 else -1.0), 8)
         fill_id = _uid("PF")
+        # v1.8 exec-spec P0-03: the FULL stop audit identity travels on
+        # the trade record AND the audit event - stop_id, position_id,
+        # position_generation, source_event_id, trigger_bar_ts,
+        # trigger_reason, stop_ratio, execution_price, slippage, status.
+        gen = int(pos.get("position_generation", 0) or 0)
         rec = {
             "fill_id": fill_id, "order_id": None,
             "client_order_id": pos.get("client_order_id"),
@@ -1164,10 +1254,22 @@ class PaperBroker:
             "bar_close": round(float(bar["close"]), 8),
             "bar_source": bar.get("source"),
             "bar_final": True,
+            "stop_id": pos.get("stop_id"),
+            "position_id": _position_id(sym, gen),
+            "position_generation": gen,
+            "source_event_id": pos.get("source_event_id"),
             "stop_price": round(stop_price, 8),
             "stop_dist": pos.get("stop_dist"),
+            "stop_ratio": pos.get("stop_dist"),
             "stop_basis": pos.get("stop_basis"),
             "stop_trigger": trigger,
+            "trigger_bar_ts": bar["bar_ts"],
+            "trigger_reason": trigger,
+            "execution_price": round(exec_price, 8),
+            "slippage": round(
+                (half_spread + slip) if side == "buy"
+                else -(half_spread + slip), 8),
+            "status": "triggered",
             "fill_kind": "intrabar_stop",
             "fill_evidence": "OHLC conservative proxy",
             "filled_at": _utcnow(),
@@ -1189,15 +1291,35 @@ class PaperBroker:
             live["realized_pnl"] = round(p["realized"], 8)
         live = self.positions.get(sym)
         if live is not None and abs(float(live.get("qty", 0.0))) < 1e-12:
+            # the stop CLOSED the position: cancel the protection WITH a
+            # terminal audit record (reason=stop_triggered)
+            self._audit(
+                "stop_cancelled", symbol=sym, stop_id=pos.get("stop_id"),
+                position_id=_position_id(sym, gen),
+                position_generation=gen,
+                qty=0.0, reason="stop_triggered",
+                source_event_id=pos.get("source_event_id"),
+                stop_price=round(stop_price, 8),
+                stop_dist=pos.get("stop_dist"),
+                stop_basis=pos.get("stop_basis"))
             for k in ("stop_price", "stop_dist", "stop_basis",
-                      "entry_bar_ts"):
+                      "entry_bar_ts", "stop_id", "source_event_id"):
                 live.pop(k, None)
         self._update_peak_equity()
-        self._audit("stop_filled", symbol=sym, side=side, qty=round(qty, 8),
-                    fill_id=fill_id, stop_price=round(stop_price, 8),
-                    stop_trigger=trigger, exec_price=round(exec_price, 8),
-                    commission=round(commission, 8),
-                    bar_ts=bar["bar_ts"])
+        self._audit(
+            "stop_filled", symbol=sym, side=side, qty=round(qty, 8),
+            fill_id=fill_id, stop_id=pos.get("stop_id"),
+            position_id=_position_id(sym, gen),
+            position_generation=gen,
+            source_event_id=pos.get("source_event_id"),
+            stop_price=round(stop_price, 8), stop_trigger=trigger,
+            trigger_bar_ts=bar["bar_ts"], trigger_reason=trigger,
+            stop_ratio=pos.get("stop_dist"),
+            exec_price=round(exec_price, 8),
+            execution_price=round(exec_price, 8),
+            slippage=rec["slippage"],
+            commission=round(commission, 8),
+            status="triggered", bar_ts=bar["bar_ts"])
         self.reconcile()
         if not self._persist():
             self._rollback(snap)
@@ -1210,9 +1332,9 @@ class PaperBroker:
     def _evaluate_stops(self) -> list:
         """P0-03: evaluate every open protected position against the
         newest FINAL candle - at most ONCE per (symbol, final-bar
-        instant). A newer PROVISIONAL candle never triggers a stop; it
-        leaves the stop intact and records an honest audited
-        ``stop_monitoring_unavailable`` (reason=no_final_candle)."""
+        instant, position generation). A newer PROVISIONAL candle never
+        triggers a stop; it leaves the stop intact and records an honest
+        audited ``stop_monitoring_unavailable`` (reason=no_final_candle)."""
         fills = []
         protected = [s for s, p in self.positions.items()
                      if p.get("qty") and p.get("stop_price") is not None]
@@ -1240,12 +1362,21 @@ class PaperBroker:
             if final is None or not final.get("final"):
                 continue
             instant = parse_ts_instant(final["bar_ts"])
-            key = f"{sym}|{instant.isoformat()}"
-            if key in self.stop_eval_done:
+            # v1.8 exec-spec P0-03: one evaluation per (symbol, final
+            # bar instant, position GENERATION). The legacy v1.7 key
+            # (symbol|instant) is still honoured on read so a state
+            # persisted before the generation field was added keeps its
+            # at-most-once guarantee after the upgrade.
+            gen = int(pos.get("position_generation", 0) or 0)
+            legacy_key = f"{sym}|{instant.isoformat()}"
+            key = f"{legacy_key}|{gen}"
+            if key in self.stop_eval_done or \
+                    legacy_key in self.stop_eval_done:
                 continue
             snap = self._snapshot()
             hit = self._stop_hit(pos, final)
             self.stop_eval_done[key] = True
+            self.stop_eval_done[legacy_key] = True
             if hit is None:
                 if not self._persist():
                     self._rollback(snap)
