@@ -153,6 +153,13 @@ class EngineConfig:
     stop_vol_mult: float = 2.0
     atr_stop_mult: float = 0.0
     min_holding_bars: int = 0
+    # v1.7 (Gap Analysis v2 R4-04): the UPPER BOUND on the stop ratio -
+    # a stop distance above this fraction of the entry price is a
+    # REFUSED decision (stop_ratio_out_of_range), never a silently
+    # clamped one. 0.5 is a deliberately generous financial bound: a
+    # normal risk model produces single-digit-percent stops; anything
+    # at half the entry price means the volatility inputs are broken.
+    stop_ratio_max: float = 0.5
     # v1.5 (spec 4.4) safety gates on NEW entries:
     min_families_agree: int = 2        # family quorum before any new entry
     conflict_block_level: str = "high"      # conflict level that blocks new entries
@@ -354,6 +361,14 @@ class EngineConfig:
             raise ValueError(
                 f"atr_stop_mult must be a finite number >= 0 "
                 f"(0 = ATR term disabled), got {self.atr_stop_mult!r}")
+        if isinstance(self.stop_ratio_max, bool) or \
+                not isinstance(self.stop_ratio_max, (int, float)) or \
+                not _m.isfinite(float(self.stop_ratio_max)) or \
+                not (0.0 < float(self.stop_ratio_max) <= 1.0):
+            raise ValueError(
+                f"stop_ratio_max must be a finite ratio in (0, 1], got "
+                f"{self.stop_ratio_max!r} (an upper bound outside this "
+                "range cannot produce a valid stop price)")
         if isinstance(self.min_holding_bars, bool) or \
                 not isinstance(self.min_holding_bars, int) or \
                 self.min_holding_bars < 0:
