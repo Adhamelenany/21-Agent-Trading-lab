@@ -70,9 +70,10 @@ class PaperOrderBody(BaseModel):
     qty: float
     reduce_only: bool = False
     client_order_id: Optional[str] = None
-    # D6: manual orders are the explicit test/admin option; the
-    # strategy bridge labels its own intents 'strategy'
-    origin: str = "manual"
+    # P0-05: the manual API path can NOT declare an origin. The server
+    # fixes origin='manual' itself (a client-sent 'origin' field is
+    # ignored by this model and never reaches the broker) -
+    # 'strategy' provenance exists ONLY inside the trusted bridge.
 
 
 class KillSwitchBody(BaseModel):
@@ -396,22 +397,36 @@ def create_app(engine):
 
     @app.post("/api/paper/strategy/cycle")
     def paper_strategy_cycle():
-        """v1.6-closure D: the automatic strategy path, end to end.
+        """v1.7-closure (P0-02 + P0-07): the automatic strategy path.
 
-        1. run ONE engine cycle (new final candle -> 21 agents -> risk
+        1. RESUME undelivered strategy events (P0-07) - a crash between
+           the engine commit and the mirror can never lose an order:
+           the engine state's delivery outbox re-delivers the newest
+           undelivered event per symbol with the SAME deterministic
+           client_order_id (the broker replays instead of duplicating);
+        2. SYNC the decision portfolio from the committed PAPER state
+           (P0-02) - the paper account is the account of record in
+           paper mode; the sync is atomic and its divergence report is
+           declared in the response;
+        3. run ONE engine cycle (new final candle -> 21 agents -> risk
            decision -> the engine queues its own order - the engine's
            semantics are untouched);
-        2. mirror the risk-approved queued order into the paper account
-           with a DETERMINISTIC client_order_id (strategy|<event_id>),
-           so restarts/re-mirrors replay into idempotency instead of
-           duplicating;
-        3. feed the new candle + run the paper event-clock fill cycle
-           (the mirrored order fills on the NEXT candle's open).
+        4. mirror the risk-approved queued order into the paper account
+           as a POSITION DELTA (P0-01) - delta = target - paper position,
+           through the broker's content-bound idempotency ledger (P0-08);
+        5. feed the new candle + run the paper event-clock fill cycle
+           (the mirrored order fills on the NEXT candle's open) and the
+           paper stop evaluation (P0-03).
 
         The path ends at the PaperBroker - no live transport exists
         (D7). Manual orders remain available via /api/paper/order,
-        labelled origin='manual' in the audit trail (D6)."""
+        labelled origin='manual' in the audit trail (D6/P0-05)."""
         b = _paper_or_404()
+        # P0-07: deliver outstanding strategy events BEFORE the engine
+        # can consume its pending queue for a new cycle.
+        resumed = paper_settings.resume_strategy_deliveries(engine, b)
+        # P0-02: the paper account is the account of record.
+        sync = paper_settings.sync_engine_portfolio_from_paper(engine, b)
         engine.run_cycle()
         # feed the engine's committed candles FIRST so the mirrored
         # order's risk check has the current price and its watermark is
@@ -424,16 +439,20 @@ def create_app(engine):
         mirror = paper_settings.mirror_engine_orders_to_paper(engine, b)
         fills = b.tick()
         return {"ok": True, "engine_cycle": engine.cycle,
+                "resumed_deliveries": resumed,
+                "account_of_record": sync,
                 "mirror": mirror, "fills": fills, "state": b.state()}
 
     @app.post("/api/paper/order")
     def paper_order(body: PaperOrderBody):
         b = _paper_or_404()
-        # v1.6-closure D5: a MANUAL order must not exceed the same Risk
-        # Manager / Data Quality limits the strategy runs under. Risk
-        #-reducing orders always stay possible (current policy). The
-        # gate applies ONLY to well-formed intents - malformed ones keep
-        # the broker's own 400 contract (never shadowed by a 409).
+        # PAPER-01 (D5 hardened): a MANUAL order must not exceed the
+        # same Risk Manager / Data Quality entry limits the strategy
+        # runs under (breaker + session + the DQ contract's independent
+        # entry_eligible fact). Risk-reducing orders always stay
+        # possible (current policy). The gate applies ONLY to
+        # well-formed intents - malformed ones keep the broker's own
+        # 400 contract (never shadowed by a 409).
         well_formed = (
             body.symbol in b.symbols and body.side in ("buy", "sell")
             and isinstance(body.qty, (int, float))
@@ -454,8 +473,13 @@ def create_app(engine):
                         "manual paper orders may not exceed the "
                         "strategy's Risk Manager / Data Quality limits "
                         "(reduce/close orders remain possible)")
+        # P0-05: the server fixes the origin itself - a client-supplied
+        # 'origin' (any value, including 'strategy') never reaches the
+        # broker; the audit trail keeps the honest 'manual' label.
+        intent = body.model_dump(exclude={"origin"})
+        intent["origin"] = "manual"
         try:
-            order = b.submit_intent(body.model_dump())
+            order = b.submit_intent(intent)
         except PaperOrderError as exc:
             return api_error(400, "invalid_intent", "paper_intent_refused",
                              str(exc))
