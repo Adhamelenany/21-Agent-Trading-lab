@@ -28,13 +28,23 @@ import pytest
 sys.path.insert(0, os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "..", "backend")))
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
-from rc03_compat import eligible_contract  # noqa: E402
+from rc03_compat import eligible_contract, bars_frame  # noqa: E402
 
 from engine.config import EngineConfig  # noqa: E402
 from engine.pipeline import build_engine  # noqa: E402
 from engine.agents.agent_05_data_quality import DataQualityAgent  # noqa: E402
+from engine.contracts import canonical_payload_fingerprint  # noqa: E402
 from engine.validation import make_event_id  # noqa: E402
 from engine.bus import EventBus  # noqa: E402
+
+# v1.6 P0-01: the central validator (PMRR spec 4.2) only accepts PROVEN
+# declarations - a conflicted/resolved verdict requires real 64-hex
+# SHA-256 attempt fingerprints and a parseable checked_at; a deficient
+# declaration degrades to unknown (fail-closed). The fixtures below
+# therefore declare VALID evidence for the verdict under test.
+_FP_A = "a" * 64
+_FP_B = "b" * 64
+_CHECKED_AT = "2026-01-01T00:00:00Z"
 
 
 # ---------------------------------------------------------------- helpers
@@ -54,23 +64,31 @@ def _bars(ts, o=100.0, h=102.0, l=99.0, c=101.0):
 
 def freeze(engine, sym, ts, bars=None, meta=None):
     """Inject a candidate for ONE symbol (the stub IS the producer: it
-    declares finality + the attempt-conflict envelope explicitly)."""
+    declares finality + the attempt-conflict envelope explicitly).
+
+    v1.6 P0-01: the envelope is BOUND to the same symbol + timeframe the
+    engine serves - the central validator (PMRR spec 4.2) recomputes the
+    canonical fingerprint WITH that binding, so an unbound declaration is
+    fingerprint-mismatch -> unknown (fail-closed refusal). The stub must
+    declare a PROVEN clear exactly like the real adapter does."""
     feed = engine.agents["data_feed"]
     real_run = feed.run
     df = bars if bars is not None else feed.sim.get_bars(sym).copy()
+    tf = f"{engine.config.bar_minutes:g}m"
 
     def frozen_run(fctx, _df=df, _ts=ts, _meta=meta or {},
-                   _sym=sym, _real=real_run):
+                   _sym=sym, _real=real_run, _tf=tf):
         if fctx.get("symbol") != _sym:
             return _real(fctx)
         fctx["bars"] = _df
         m = dict(_meta)
         m.setdefault("symbol", _sym)
-        m.setdefault("timeframe", "1m")
+        m.setdefault("timeframe", _tf)
         m.setdefault("timestamp", _ts)
         m.setdefault("is_final", True)
         m.setdefault("attempt_conflict",
-                     feed._attempt_conflict_envelope(_df, "injected"))
+                    feed._attempt_conflict_envelope(
+                        _df, "injected", symbol=_sym, timeframe=_tf))
         return {"agent": "data_feed", "last_bar_ts": _ts,
                 "status": "success", "bar_meta": m}
     feed.run = frozen_run
@@ -482,8 +500,9 @@ def test_T22_a_conflicted_event_is_rejected_by_the_live_barrier():
     ts = (pd.Timestamp(e.last_bar_ts["BTC/USD"])
           + pd.Timedelta(minutes=5)).isoformat()
     conflict = {"state": "conflicted", "source": "provider-x",
+                "checked_at": _CHECKED_AT,
                 "attempt_ids": ["a1", "a2"],
-                "payload_fingerprints": ["fp1", "fp2"]}
+                "payload_fingerprints": [_FP_A, _FP_B]}
     freeze(e, "BTC/USD", ts, bars=_bars(ts),
            meta={"attempt_conflict": conflict})
     freeze_others(e, "BTC/USD")
@@ -512,10 +531,17 @@ def test_T23_a_declared_clear_state_passes_the_gates():
 
 
 def test_T24_resolved_requires_the_chosen_attempt_and_fingerprint():
+    # v1.6 P0-01: a PROVEN resolution - the chosen attempt's fingerprint
+    # must be the SHA-256 of the payload actually served to DQ (the
+    # validator recomputes it over the frame in ctx).
+    served_fp = canonical_payload_fingerprint(
+        bars_frame(), symbol="X", timeframe="1m")
     c_ok = _dq_contract({"attempt_conflict": {
-        "state": "resolved", "chosen_attempt_id": "a2",
-        "chosen_payload_fingerprint": "fp2", "attempt_ids": ["a1", "a2"],
-        "payload_fingerprints": ["fp1", "fp2"]}})
+        "state": "resolved", "source": "provider-x",
+        "checked_at": _CHECKED_AT,
+        "chosen_attempt_id": "a2", "chosen_payload_fingerprint": served_fp,
+        "attempt_ids": ["a1", "a2"],
+        "payload_fingerprints": [_FP_A, served_fp]}})
     assert c_ok["attempt_conflict_state"] == "resolved"
     assert c_ok["event_acceptance_eligible"] is True
     c_bad = _dq_contract({"attempt_conflict": {"state": "resolved"}})
@@ -549,7 +575,15 @@ def test_T26_no_entry_from_a_conflicted_event():
 
 
 def test_T27_the_verdicts_match_the_truth_table():
-    c = _dq_contract({"attempt_conflict": {"state": "conflicted"}})
+    # v1.6 P0-01: a VALID conflicted declaration (source + checked_at +
+    # proven SHA-256 pairs) - the truth table is asserted on the REAL
+    # conflicted verdict, not on a deficient declaration that the central
+    # validator fails-closed to unknown.
+    c = _dq_contract({"attempt_conflict": {
+        "state": "conflicted", "source": "provider-x",
+        "checked_at": _CHECKED_AT,
+        "attempt_ids": ["a1", "a2"],
+        "payload_fingerprints": [_FP_A, _FP_B]}})
     # truth table row: attempt conflict unresolved ->
     # acceptance NO, mark NO, entry NO, price execution NO,
     # stop evaluation YES (the documented RC031 5.2 exception:
@@ -563,11 +597,15 @@ def test_T27_the_verdicts_match_the_truth_table():
 
 
 def test_T28_every_conflict_refusal_is_auditable():
-    c = _dq_contract({"attempt_conflict": {"state": "conflicted",
-                                           "source": "provider-x"}})
+    # v1.6 P0-01: the auditable refusal carries the source AND the
+    # RETAINED attempt pairs of a valid conflicted declaration.
+    c = _dq_contract({"attempt_conflict": {
+        "state": "conflicted", "source": "provider-x",
+        "checked_at": _CHECKED_AT,
+        "attempt_ids": ["a1"], "payload_fingerprints": [_FP_A]}})
     assert c["attempt_conflict_source"] == "provider-x"
     assert c["attempt_conflict_state"] == "conflicted"
-    assert c["attempt_conflict_attempt_ids"] == []
+    assert c["attempt_conflict_attempt_ids"] == ["a1"]
     assert c["checked_at"]
 
 

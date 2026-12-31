@@ -557,7 +557,7 @@ def test_T24_cost_stress_changes_results(engine):
     frames = {"AAA": bars_frame(prices)}
     out = research_mod.cost_stress(engine.agents, frames)
     stages = out["stages"]
-    assert [s["cost_multiplier"] for s in stages] == [1.0, 1.5, 2.0]
+    assert [s["cost_multiplier"] for s in stages] == [1.0, 1.5, 2.0, 4.0, 8.0]
     # RC-03.2 (spec P1-06): the commission verdict is REAL - both stages
     # report a finite, non-negative computed commission and the stressed
     # stage never pays LESS than the baseline (cost escalation applies to

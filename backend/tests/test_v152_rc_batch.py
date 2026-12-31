@@ -59,19 +59,28 @@ def freeze_feed(engine, sym, ts, bars=None, meta=None):
     the stub IS the producer - it declares the attempt-conflict state
     EXPLICITLY (clear + payload fingerprint, the same contract the real
     adapter declares) instead of relying on a missing field being
-    implicitly upgraded."""
+    implicitly upgraded.
+
+    v1.6 P0-01: the envelope MUST be bound to the SAME symbol and
+    timeframe the engine serves - the central validator (PMRR spec 4.2)
+    recomputes the canonical fingerprint WITH the symbol/timeframe
+    binding, so an unbound declaration is fingerprint-mismatch -> unknown
+    -> fail-closed refusal. A stub that wants a clean candle must declare
+    a PROVEN clear exactly like the real adapter."""
     feed = engine.agents["data_feed"]
     real_run = feed.run
     df = bars if bars is not None else feed.sim.get_bars(sym).copy()
+    tf = f"{engine.config.bar_minutes:g}m"
 
     def frozen_run(fctx, _df=df, _ts=ts, _meta=meta or {},
-                   _sym=sym, _real=real_run):
+                   _sym=sym, _real=real_run, _tf=tf):
         if fctx.get("symbol") != _sym:
             return _real(fctx)
         fctx["bars"] = _df
         _meta = dict(_meta)
         _meta.setdefault("attempt_conflict",
-                         feed._attempt_conflict_envelope(_df, "injected"))
+                         feed._attempt_conflict_envelope(
+                             _df, "injected", symbol=_sym, timeframe=_tf))
         return {"agent": "data_feed", "last_bar_ts": _ts,
                 "status": "success", "bar_meta": _meta}
     feed.run = frozen_run
@@ -767,7 +776,7 @@ def test_rc12_no_hardcoded_live_in_the_engine_run_path():
                 "backend/engine/pipeline.py",
                 "backend/engine/agents/agent_17_risk.py",
                 "backend/engine/agents/agent_19_execution.py"):
-        with open(os.path.join(root, rel)) as f:
+        with open(os.path.join(root, rel), encoding="utf-8") as f:
             src = f.read()
         assert '"execution_mode": "live"' not in src, rel
         assert 'execution_mode": "live"' not in src, rel

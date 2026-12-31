@@ -268,13 +268,20 @@ def monte_carlo(equity, n=1000, block=20, seed=42):
                                  "p95": pct(finals, 95)}}
 
 
-def cost_stress(agents, frames, mults=(1.0, 1.5, 2.0)):
-    """Replay the identical backtest at escalating execution costs.
+COST_STRESS_LADDER = (1.0, 1.5, 2.0, 4.0, 8.0)
 
-    config.cost_multiplier scales every commission and slippage rate, so
-    2.0x means paying double on every fill (entries, exits, stops). The
-    agents share ONE config object, so a temporary attribute change is
-    seen by every cost_for() call - and is restored in a finally block."""
+
+def cost_stress(agents, frames, mults=COST_STRESS_LADDER):
+    """Replay the identical backtest at the DECLARED stress ladder.
+
+    DATA-03: 1x / 1.5x / 2x / 4x / 8x - the higher rungs are STRESS
+    probes, never a claim about real market execution costs.
+    config.cost_multiplier scales every cost channel through the single
+    cost contract (commission, spread and slippage are each applied
+    once; stop fills additionally pay the configured stop slippage
+    multiplier). The agents share ONE config object, so a temporary
+    attribute change is seen by every cost_for() call - and is always
+    restored in a finally block."""
     config = agents["backtest"].config
     prev = float(getattr(config, "cost_multiplier", 1.0))
     results = []
@@ -284,14 +291,102 @@ def cost_stress(agents, frames, mults=(1.0, 1.5, 2.0)):
             out = _run_backtest(agents, frames)
             results.append({"cost_multiplier": float(m),
                             **_summary(out.get("strategy", {}),
-                                       out.get("n_trades", 0))})
+                                       out.get("n_trades", 0),
+                                       out.get("n_closed_round_trips"))})
     finally:
         config.cost_multiplier = prev
     degraded = None
     if len(results) >= 2 and results[0]["sharpe_per_bar"] is not None:
         s0, sN = results[0]["sharpe_per_bar"], results[-1]["sharpe_per_bar"]
         degraded = (sN < s0) if sN is not None else None
-    return {"stages": results, "sharpe_degrades_with_costs": degraded}
+    return {"stages": results,
+            "ladder": [float(m) for m in mults],
+            "stress_only_note": ("4x/8x rungs are declared cost STRESS, "
+                                 "not a calibrated execution-cost estimate"),
+            "cost_contract": ("commission + half-spread + slippage applied "
+                              "once per fill through config.cost_multiplier; "
+                              "stop fills use stop_slippage_mult"),
+            "sharpe_degrades_with_costs": degraded}
+
+
+def data_constraints(config, frames, tier=None, dataset=None,
+                     manifest=None):
+    """DATA-01/02/04: explicit dataset identity + limitations that MUST
+    travel with every experiment result. No research path may emit a
+    number without this block: it declares the tier, whether the tier
+    can support edge claims, coverage, missing data channels and the
+    manifest hash of the exact frames used."""
+    from .data.dataset import fresh_dataset_identity
+    if tier is None:
+        tier = _tier_for_source(getattr(config, "source", "simulator"))
+    if dataset and dataset.get("verified") and dataset.get("frames") \
+            is frames:
+        tier = dataset.get("tier", tier)
+    policy = DATA_TIERS.get(tier, DATA_TIERS["synthetic_experiment"])
+    if manifest is None:
+        manifest = dataset_manifest(
+            frames=frames, tier=tier,
+            source=str(getattr(config, "source", "")))
+    start = end = None
+    try:
+        idxs = [df.index for df in (frames or {}).values()
+                if df is not None and len(df)]
+        if idxs:
+            start = str(min(ix[0] for ix in idxs))
+            end = str(max(ix[-1] for ix in idxs))
+    except Exception:
+        pass
+    src = (manifest or {}).get("source") or \
+        str(getattr(config, "source", ""))
+    return {
+        "data_tier": tier,
+        "tier_edge_eligible": bool(policy.get("may_support_oos_claims")),
+        "tier_policy": policy,
+        "source_id": src,
+        "coverage_start": start,
+        "coverage_end": end,
+        "bid_ask_history": "assumed",
+        "pit_news": "unavailable",
+        "survivorship_bias": "unmitigated_for_equities",
+        "market_calendar": "declared_per_audit_or_unavailable",
+        "volume_type": "provider_reported_tick_volume_not_centralized_fx",
+        "license_reuse": (manifest or {}).get("license_note")
+        or "unregistered_dataset_see_docs_DATA_SOURCES",
+        "agent_count_note": ("21 agents != 21 independent evidence sources; "
+                             "effective independent families are reported "
+                             "in signal_independence"),
+        "missing_data_summary": [
+            "historical_bid_ask: unavailable (spread is assumed)",
+            "historical_point_in_time_news: unavailable (sentiment abstains "
+            "in replay)",
+            "survivorship_free_equity_universe: unavailable",
+            "historical_fundamentals_macro_orderbook: unavailable",
+            "centralized_fx_volume: unavailable",
+        ],
+        "manifest_sha256": (manifest or {}).get("manifest_sha256"),
+        "dataset_identity": fresh_dataset_identity(dataset),
+    }
+
+
+def _research_identity(config, mode, frames, dataset=None):
+    """Common Dataset Identity envelope attached to EVERY research mode
+    (DATA-01..05): manifest + data constraints + dataset identity, so no
+    result can leave the engine without provenance."""
+    tier = _tier_for_source(getattr(config, "source", "simulator"))
+    if dataset and dataset.get("verified") and dataset.get("frames") \
+            is frames:
+        tier = dataset.get("tier", tier)
+    if dataset and dataset.get("verified") and dataset.get("manifest"):
+        ds_manifest = dataset["manifest"]
+    else:
+        ds_manifest = dataset_manifest(
+            frames=frames, tier=tier,
+            source=str(getattr(config, "source", "")))
+    constraints = data_constraints(config, frames, tier=tier,
+                                   dataset=dataset, manifest=ds_manifest)
+    return {"data_constraints": constraints,
+            "dataset_manifest": ds_manifest,
+            "dataset_identity": constraints["dataset_identity"]}
 
 
 def regime_breakdown(agents, frames):
@@ -755,18 +850,48 @@ def run_research_suite(config, agents, frames, dataset=None):
                     **_summary(full.get("strategy", {}),
                                full.get("n_trades", 0),
                                full.get("n_closed_round_trips"))}
+    env = _research_identity(config, "research_suite", frames,
+                             dataset=dataset)
+    ds_manifest = env["dataset_manifest"]
+    constraints = env["data_constraints"]
+    manifest = experiment_manifest(config, "research_suite")
+    verdict = experiment_verdict(full_summary,
+                                 wf.get("out_of_sample") or {},
+                                 mc, tier=tier)
+    # DATA-05: the frozen verdict record binds the decision to the
+    # exact config / dataset / code / cost model it was computed on.
+    verdict_record = {
+        "verdict": verdict,
+        "hypothesis": "one frozen hypothesis declared before evaluation",
+        "config_hash": manifest["config_hash"],
+        "dataset_manifest_sha256": ds_manifest.get("manifest_sha256"),
+        "semantics_version": SEMANTICS_VERSION,
+        "code_version": manifest["code_version"],
+        "cost_model": manifest["cost_model"],
+        "cost_stress_ladder": list(COST_STRESS_LADDER),
+        "variants_tested": 1,
+        "multiple_testing_note": MULTIPLE_TESTING_NOTE,
+        "closed_round_trips": full_summary.get("n_closed_round_trips"),
+        "oos": wf.get("out_of_sample") or {},
+        "walk_forward": {"n_folds": wf.get("n_folds"),
+                         "embargo_bars": wf.get("embargo_bars")},
+        "monte_carlo": mc,
+        "cost_stress_ladder_note": ("cost-stress stages summarised in "
+                                    "'cost_stress'; stress rungs are not "
+                                    "calibrated execution estimates"),
+        "verdict_rules": verdict.get("rules") or dict(VERDICT_RULES),
+        "reason": "; ".join(verdict.get("reasons") or []),
+    }
     result = {
         "mode": "research_suite",
-        "manifest": experiment_manifest(config, "research_suite"),
+        "manifest": manifest,
         "dataset": fresh_dataset_identity(dataset),
+        "dataset_manifest": ds_manifest,
+        "dataset_identity": env["dataset_identity"],
+        "data_constraints": constraints,
         "data_audit": {"tier": tier,
                        "tier_policy": DATA_TIERS[tier],
-                       "dataset_manifest": (
-                           (dataset or {}).get("manifest")
-                           if (dataset or {}).get("verified")
-                           else dataset_manifest(
-                               frames=frames, tier=tier,
-                               source=str(getattr(config, "source", "")))),
+                       "dataset_manifest": ds_manifest,
                        },
         "full_backtest": {"strategy": full.get("strategy", {}),
                           "buy_hold": full.get("buy_hold", {}),
@@ -781,9 +906,8 @@ def run_research_suite(config, agents, frames, dataset=None):
         "regime_breakdown": regime_breakdown(agents, frames),
         "asset_attribution": asset_attribution(agents, frames),
         "signal_independence": signal_independence(agents, frames),
-        "verdict": experiment_verdict(full_summary,
-                                      wf.get("out_of_sample") or {},
-                                      mc, tier=tier),
+        "verdict": verdict,
+        "verdict_record": verdict_record,
     }
     return result
 
@@ -843,45 +967,65 @@ def out_of_sample(agents, frames, split=0.7, embargo_bars=None):
 
 def run_mode(mode, config, agents, frames, dataset=None):
     """Dispatch ONE named mode (spec 5.8). Unknown modes raise with the
-    list of known modes and their descriptions."""
-    if mode == "out_of_sample":
-        return {"manifest": experiment_manifest(config, mode),
-                "result": out_of_sample(agents, frames)}
-    if mode == "walk_forward":
-        return {"manifest": experiment_manifest(config, mode),
-                "result": walk_forward(agents, frames,
-                                       n_folds=int(getattr(config, "wf_folds", 4)))}
-    if mode == "monte_carlo":
-        full = _run_backtest(agents, frames)
-        return {"manifest": experiment_manifest(config, mode),
-                "result": monte_carlo(full.get("equity_full") or [],
-                                      n=int(getattr(config, "mc_paths", 1000)),
-                                      block=int(getattr(config, "mc_block", 20)))}
-    if mode == "ablation":
-        return {"manifest": experiment_manifest(config, mode),
-                "result": ablation(agents, frames)}
-    if mode == "cost_stress":
-        return {"manifest": experiment_manifest(config, mode),
-                "result": cost_stress(agents, frames)}
-    if mode == "regime_breakdown":
-        return {"manifest": experiment_manifest(config, mode),
-                "result": regime_breakdown(agents, frames)}
-    if mode == "asset_attribution":
-        return {"manifest": experiment_manifest(config, mode),
-                "result": asset_attribution(agents, frames)}
-    if mode == "signal_independence":
-        return {"manifest": experiment_manifest(config, mode),
-                "result": signal_independence(agents, frames)}
-    if mode == "data_audit":
-        tier = _tier_for_source(getattr(config, "source", "simulator"))
-        return {"manifest": experiment_manifest(config, mode),
-                "result": {"tier": tier,
-                           "tier_policy": DATA_TIERS[tier],
-                           "dataset_manifest": dataset_manifest(
-                               frames=frames, tier=tier,
-                               source=str(getattr(config, "source", ""))),
-                           "audit": audit_frames(frames)}}
+    list of known modes and their descriptions.
+
+    DATA-01: EVERY mode carries the Dataset Identity envelope
+    (manifest + data_constraints + dataset_identity) - there is no code
+    path that returns a research result without provenance."""
     if mode == "research_suite":
         return run_research_suite(config, agents, frames, dataset=dataset)
+
+    def _envelope():
+        return {"manifest": experiment_manifest(config, mode),
+                **_research_identity(config, mode, frames,
+                                     dataset=dataset)}
+
+    if mode == "out_of_sample":
+        out = _envelope()
+        out["result"] = out_of_sample(agents, frames)
+        return out
+    if mode == "walk_forward":
+        out = _envelope()
+        out["result"] = walk_forward(
+            agents, frames,
+            n_folds=int(getattr(config, "wf_folds", 4)))
+        return out
+    if mode == "monte_carlo":
+        out = _envelope()
+        full = _run_backtest(agents, frames)
+        out["result"] = monte_carlo(
+            full.get("equity_full") or [],
+            n=int(getattr(config, "mc_paths", 1000)),
+            block=int(getattr(config, "mc_block", 20)))
+        return out
+    if mode == "ablation":
+        out = _envelope()
+        out["result"] = ablation(agents, frames)
+        return out
+    if mode == "cost_stress":
+        out = _envelope()
+        out["result"] = cost_stress(agents, frames)
+        return out
+    if mode == "regime_breakdown":
+        out = _envelope()
+        out["result"] = regime_breakdown(agents, frames)
+        return out
+    if mode == "asset_attribution":
+        out = _envelope()
+        out["result"] = asset_attribution(agents, frames)
+        return out
+    if mode == "signal_independence":
+        out = _envelope()
+        out["result"] = signal_independence(agents, frames)
+        return out
+    if mode == "data_audit":
+        out = _envelope()
+        tier = out["data_constraints"]["data_tier"]
+        out["result"] = {"tier": tier,
+                         "tier_policy": DATA_TIERS[tier],
+                         "dataset_manifest": out["dataset_manifest"],
+                         "data_constraints": out["data_constraints"],
+                         "audit": audit_frames(frames)}
+        return out
     raise ValueError("unknown research mode '%s'; known modes: %s"
                      % (mode, ", ".join(sorted(MODE_DESCRIPTIONS))))

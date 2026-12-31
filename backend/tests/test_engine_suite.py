@@ -840,7 +840,9 @@ def test_candle_guard_runs_pipeline_once_per_candle():
                              "is_final": True,
                              "attempt_conflict":
                                  feed._attempt_conflict_envelope(
-                                     df, "fixed")}}
+                                     df, "fixed",
+                                     symbol=ctx.get("symbol"),
+                                     timeframe="1m")}}
 
     feed.process = fixed
     runs0 = eng.agents["orchestrator"].runs
@@ -872,7 +874,9 @@ def test_engine_marks_all_positions_to_market_before_cycle():
                              "is_final": True,
                              "attempt_conflict":
                                  feed._attempt_conflict_envelope(
-                                     df, "fixed")}}
+                                     df, "fixed",
+                                     symbol=ctx.get("symbol"),
+                                     timeframe="1m")}}
 
     feed.process = fixed_stub
     pf = eng.agents["portfolio"]

@@ -1,0 +1,162 @@
+# quality-gates.yml TEMPLATE - v1.8 (exec-spec, 2026-12-31)
+#
+# >>> ACTION REQUIRED (owner): copy this file to
+#     .github/workflows/quality-gates.yml  <<<
+# (byte-for-byte, minus THIS header block) to activate the improved CI.
+#
+# WHY THIS FILE EXISTS HERE: the GitHub App integration used to push this
+# branch has Contents:write but NOT the dedicated "Workflows" permission,
+# so writing directly to .github/workflows/ returns 403. A workflow file
+# was activated once (v1.7, by the repo owner); this template carries the
+# v1.8 improvements the App still cannot write there:
+#   - Gate 0: backend syntax gate (compileall - no new dependencies)
+#   - Gate 6: the identity is GENERATED AT and verified against the exact
+#     tested SHA inside the workflow, then uploaded as evidence. A
+#     COMMITTED identity can never record its own commit SHA (the SHA
+#     depends on the identity file's own content - self-reference is
+#     impossible), so a plain `--verify` under GITHUB_SHA binds only
+#     loosely; the generate-then-verify pair is the strict form.
+# Until the owner copies this over, the activated v1.7 workflow keeps
+# running every core gate (collection / FULL suite / test-quality lint /
+# negative smoke / mutation / identity verify / artifact upload / frontend
+# build) - the identity-gate semantics on the v1.7 workflow are corrected
+# at the SCRIPT level (scripts/verify_source_identity.py treats the
+# ambient env SHA as advisory and file drift as the hard error).
+#
+# THE release gate: every PR into main, every push to main and manual
+# dispatch runs the FULL quality pipeline. There is NO continue-on-error
+# on any gate below - a red check must block the merge, and no CI-green
+# claim is allowed before a successful run on main itself.
+#
+# Gates, in order:
+#   0. backend syntax gate   (python -m compileall - no new deps)
+#   1. collection check      (pytest --collect-only; every test must be
+#                             importable/collectable - a collection
+#                             error hides tests)
+#   2. FULL backend suite    (JUnit XML + raw log kept as artifacts)
+#   3. test-quality lint     (vacuous assertions are refused)
+#   4. negative smoke RC-032 (the 18-check adversarial scenario)
+#   5. mutation tests        (all planted defects must be CAUGHT)
+#   6. source identity       (generated at and bound to the tested SHA)
+#   7. frontend build        (npm ci + next build - no lockfile drift)
+name: quality-gates
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TZ: UTC                      # the suite's session/calendar tests are
+                                # written against a UTC clock
+
+jobs:
+  backend-quality-gates:
+    name: backend (pytest / lint / smoke / mutation / identity)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout (full history for the identity commit binding)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12 (pinned)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned dependencies from the lock file
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-lock.txt
+          pip install pytest
+
+      - name: Record environment
+        run: |
+          mkdir -p artifacts
+          {
+            echo "github_sha: $GITHUB_SHA"
+            echo "github_ref: $GITHUB_REF"
+            echo "runner: $RUNNER_NAME $(uname -sr)"
+            echo "tz: $(date +%Z)"
+            python --version
+            pip list --format=freeze
+          } | tee artifacts/environment.txt
+
+      - name: Gate 0 - backend syntax gate (compileall, no new deps)
+        run: python -m compileall -q backend scripts
+
+      - name: Gate 1 - collection check (every test collectable)
+        run: |
+          python -m pytest --collect-only -q backend/tests 2>&1 | tee artifacts/collect-only.log
+          grep -E "[0-9]+ tests collected" artifacts/collect-only.log
+
+      - name: Gate 2 - FULL backend suite
+        run: |
+          python -m pytest backend/tests -q \
+            --junitxml=artifacts/junit-backend.xml 2>&1 | tee artifacts/pytest-full.log
+          tail -1 artifacts/pytest-full.log
+
+      - name: Gate 3 - test-quality lint (no vacuous assertions)
+        run: python scripts/test_quality_lint.py
+
+      - name: Gate 4 - negative smoke RC-032 (18 adversarial checks)
+        run: |
+          python scripts/negative_smoke_rc032.py \
+            --json artifacts/negative-smoke-rc032.json \
+            --md  artifacts/negative-smoke-rc032.md
+
+      - name: Gate 5 - mutation tests (every planted defect caught)
+        run: |
+          python scripts/mutation_rc03.py \
+            --json artifacts/mutation-rc03.json \
+            --md  artifacts/mutation-rc03.md
+
+      # v1.8: the identity is GENERATED AT and verified against the
+      # exact tested SHA inside the workflow (the committed identity
+      # cannot record its own commit SHA - self-reference is impossible),
+      # then uploaded as workflow evidence. The committed identity's
+      # blob coverage is separately enforced by T38/T39 in Gate 2.
+      - name: Gate 6 - source identity (generated at the tested SHA)
+        run: |
+          python scripts/verify_source_identity.py --generate
+          python scripts/verify_source_identity.py --verify \
+            --expected-commit "$GITHUB_SHA"
+          cp docs/evidence/rc032-source-identity.json \
+             artifacts/source-identity.json
+
+      - name: Upload gate artifacts (raw logs / JUnit / reports)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quality-gate-artifacts
+          path: artifacts/
+          if-no-files-found: warn
+
+  frontend-build:
+    name: frontend (npm ci + next build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node 20 (pinned)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: npm ci (lockfile is the contract)
+        working-directory: frontend
+        run: npm ci
+
+      - name: next build
+        working-directory: frontend
+        run: npm run build

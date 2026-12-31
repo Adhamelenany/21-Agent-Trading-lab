@@ -1,0 +1,305 @@
+{
+  "scenario": "NR-RC032-Quarantine-Durability-Idempotency",
+  "generated_at": "2026-12-30T06:19:13.530158+00:00",
+  "engine_event_id": "evt:v2|BTC/USD|1m|2026-12-30T06:25:00+00:00",
+  "result": "PASS",
+  "passed": 18,
+  "total": 18,
+  "before_fingerprint": {
+    "cash": 99981.333856529,
+    "positions": {
+      "BTC/USD": {
+        "qty": 10.0,
+        "avg": 59398.13298212431,
+        "trade_id": "T0001"
+      }
+    },
+    "trades_len": 2,
+    "last_ledger_record": {
+      "kind": "close",
+      "symbol": "AAPL",
+      "side": "buy",
+      "qty": 20.508549,
+      "price": 204.402298,
+      "commission": 0.419199,
+      "realized_pnl": -17.8295,
+      "time": "2026-12-30T06:19:13.200966+00:00",
+      "cycle": 2,
+      "note": "stop touched intrabar - filled at the stop level",
+      "fill_id": "F000002",
+      "event_id": "evt:v2|AAPL|1m|2026-12-30T06:20:00+00:00",
+      "order_id": null,
+      "signal_ts": null,
+      "fill_bar_ts": "2026-12-30T06:20:00+00:00",
+      "fill_kind": "intrabar_stop",
+      "fill_evidence": "OHLC conservative proxy",
+      "ref_price": 204.32056937786197,
+      "slippage_bps": 4.0,
+      "spread_bps": 0.0,
+      "commission_bps": 1.0,
+      "cost_multiplier": 1.0,
+      "entry_price": 203.532927,
+      "mae_pct": 0.0,
+      "mfe_pct": 0.0,
+      "remaining_qty": 0.0,
+      "trade_id": "T0001",
+      "entry_time": "2026-12-30T06:19:13.200966+00:00",
+      "entry_cycle": 2,
+      "exit_time": "2026-12-30T06:19:13.200966+00:00",
+      "exit_cycle": 2,
+      "duration_bars": 0,
+      "leg_closed": true,
+      "trade_closed": true,
+      "closed": true
+    },
+    "last_price": {
+      "BTC/USD": 59398.132982124,
+      "AAPL": 204.173994998,
+      "EUR/USD": 1.075976615
+    },
+    "equity": 693962.663677772,
+    "peak_equity": 100000.0,
+    "breaker_tripped": false,
+    "fill_seq": 2,
+    "order_seq": 2,
+    "pending_len": 2,
+    "stop_prices": {
+      "BTC/USD": null
+    },
+    "last_bar_ts": {
+      "BTC/USD": "2026-12-30T06:20:00+00:00",
+      "AAPL": "2026-12-30T06:20:00+00:00",
+      "EUR/USD": "2026-12-30T06:20:00+00:00"
+    },
+    "bar_watermarks": {
+      "BTC/USD|1m": "2026-12-30T06:20:00+00:00",
+      "AAPL|1m": "2026-12-30T06:20:00+00:00",
+      "EUR/USD|1m": "2026-12-30T06:20:00+00:00"
+    },
+    "last_final_ts": {
+      "BTC/USD": "2026-12-30 06:20:00+00:00",
+      "AAPL": "2026-12-30 06:20:00+00:00",
+      "EUR/USD": "2026-12-30 06:20:00+00:00"
+    },
+    "processed_events_len": 6,
+    "rejected_candidates_len": 0,
+    "quarantined_total": 0,
+    "event_counters": {
+      "new": 6,
+      "duplicate": 0,
+      "late": 0,
+      "invalid": 0,
+      "revision": 0,
+      "quarantine_redelivery": 0,
+      "quarantine_revisions": 0
+    },
+    "mark_status": "marked",
+    "last_mark_ts": "2026-12-30T06:19:13.200966+00:00",
+    "durable_commit_pending": false,
+    "last_committed_feed_meta_len": 3
+  },
+  "after_fingerprint": {
+    "cash": 99981.333856529,
+    "positions": {
+      "BTC/USD": {
+        "qty": 10.0,
+        "avg": 59398.13298212431,
+        "trade_id": "T0001"
+      }
+    },
+    "trades_len": 2,
+    "last_ledger_record": {
+      "kind": "close",
+      "symbol": "AAPL",
+      "side": "buy",
+      "qty": 20.508549,
+      "price": 204.402298,
+      "commission": 0.419199,
+      "realized_pnl": -17.8295,
+      "time": "2026-12-30T06:19:13.200966+00:00",
+      "cycle": 2,
+      "note": "stop touched intrabar - filled at the stop level",
+      "fill_id": "F000002",
+      "event_id": "evt:v2|AAPL|1m|2026-12-30T06:20:00+00:00",
+      "order_id": null,
+      "signal_ts": null,
+      "fill_bar_ts": "2026-12-30T06:20:00+00:00",
+      "fill_kind": "intrabar_stop",
+      "fill_evidence": "OHLC conservative proxy",
+      "ref_price": 204.32056937786197,
+      "slippage_bps": 4.0,
+      "spread_bps": 0.0,
+      "commission_bps": 1.0,
+      "cost_multiplier": 1.0,
+      "entry_price": 203.532927,
+      "mae_pct": 0.0,
+      "mfe_pct": 0.0,
+      "remaining_qty": 0.0,
+      "trade_id": "T0001",
+      "entry_time": "2026-12-30T06:19:13.200966+00:00",
+      "entry_cycle": 2,
+      "exit_time": "2026-12-30T06:19:13.200966+00:00",
+      "exit_cycle": 2,
+      "duration_bars": 0,
+      "leg_closed": true,
+      "trade_closed": true,
+      "closed": true
+    },
+    "last_price": {
+      "BTC/USD": 59398.132982124,
+      "AAPL": 204.173994998,
+      "EUR/USD": 1.075976615
+    },
+    "equity": 693962.663677772,
+    "peak_equity": 100000.0,
+    "breaker_tripped": false,
+    "fill_seq": 2,
+    "order_seq": 2,
+    "pending_len": 2,
+    "stop_prices": {
+      "BTC/USD": null
+    },
+    "last_bar_ts": {
+      "BTC/USD": "2026-12-30T06:20:00+00:00",
+      "AAPL": "2026-12-30T06:20:00+00:00",
+      "EUR/USD": "2026-12-30T06:20:00+00:00"
+    },
+    "bar_watermarks": {
+      "BTC/USD|1m": "2026-12-30T06:20:00+00:00",
+      "AAPL|1m": "2026-12-30T06:20:00+00:00",
+      "EUR/USD|1m": "2026-12-30T06:20:00+00:00"
+    },
+    "last_final_ts": {
+      "BTC/USD": "2026-12-30 06:20:00+00:00",
+      "AAPL": "2026-12-30 06:20:00+00:00",
+      "EUR/USD": "2026-12-30 06:20:00+00:00"
+    },
+    "processed_events_len": 6,
+    "rejected_candidates_len": 1,
+    "quarantined_total": 1,
+    "event_counters": {
+      "new": 6,
+      "duplicate": 2,
+      "late": 0,
+      "invalid": 0,
+      "revision": 0,
+      "quarantine_redelivery": 0,
+      "quarantine_revisions": 0
+    },
+    "mark_status": "held_last_valid",
+    "last_mark_ts": "2026-12-30T06:19:13.200966+00:00",
+    "durable_commit_pending": false,
+    "last_committed_feed_meta_len": 3
+  },
+  "engine_sha256": "0a567cd15612661b55f90d04b52fedea05f1edfdd4d1cfcda0cb611ce62c9812",
+  "checks": [
+    {
+      "n": 1,
+      "name": "no fill from the stale candle",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "n": 2,
+      "name": "no new fill id",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "n": 3,
+      "name": "no cash/position/stop change",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "n": 4,
+      "name": "no unjustified ledger growth",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "n": 5,
+      "name": "no last_price / peak_equity move from the refused candle",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "n": 6,
+      "name": "guard/watermark/last-final restored exactly",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "n": 7,
+      "name": "the event is absent from processed_events",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "n": 8,
+      "name": "the event is present in the quarantine ledger",
+      "result": "PASS",
+      "detail": "['attempt_conflict_unknown', 'dq_blocked']"
+    },
+    {
+      "n": 9,
+      "name": "the immediate-save trigger is visible",
+      "result": "PASS",
+      "detail": "reason=quarantine_ledger_changed"
+    },
+    {
+      "n": 10,
+      "name": "the persistence file holds the record right after run_cycle()",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "n": 11,
+      "name": "restart restores the ledger, counters and financial state",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "n": 12,
+      "name": "same-event redelivery: no DQ run, no quarantine growth",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "n": 13,
+      "name": "same revision id refused",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "n": 14,
+      "name": "new revision id: documented revalidation path ONCE",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "n": 15,
+      "name": "pending risk-reducing order is not silently dropped",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "n": 16,
+      "name": "refusals explainable from health/audit",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "n": 17,
+      "name": "a save failure latches durable_commit_pending",
+      "result": "PASS",
+      "detail": ""
+    },
+    {
+      "n": 18,
+      "name": "no mutated source files or backups left behind",
+      "result": "PASS",
+      "detail": "engine.py sha256=0a567cd15612661b..."
+    }
+  ]
+}
