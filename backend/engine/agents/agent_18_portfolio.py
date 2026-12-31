@@ -39,6 +39,11 @@ records), so cash movement vs ledger reconciles 1:1.
 v1.5.2-RC-03.1 (spec RC031-P0-04): PATH A accounting - _mult() is LOUD
 (never a silent 1.0 fallback) and unrealized PnL consumes the same
 qty * price * multiplier model as the valuation.
+
+v1.7 R4-01: the entry is bound to the MARKET EVENT it filled on
+(entry_bar_ts), so the holding age is counted in processed BARS, never
+wall-clock minutes. v1.7 R4-03: the stop evidence (stop_facts,
+stop_dist, stop_basis) travels into the ledger with the fill.
 """
 from ..base_agent import BaseAgent
 
@@ -149,6 +154,9 @@ class PortfolioAgent(BaseAgent):
         provenance = {k: fill.get(k) for k in
                       ("event_id", "order_id", "signal_ts", "fill_bar_ts",
                        "fill_kind", "fill_evidence", "side",
+                       # v1.7 R4-03: the stop evidence travels into the
+                       # ledger with the fill.
+                       "stop_facts", "stop_dist", "stop_basis",
                        # FIC-09 11.2: the price-model inputs travel into
                        # the ledger so the smoke run recomputes the fill
                        # price and the commission from INDEPENDENT inputs.
@@ -217,6 +225,7 @@ class PortfolioAgent(BaseAgent):
                 pos["trade_id"] = tid2
                 pos["entry_time"] = fill_ts
                 pos["entry_cycle"] = fill_cycle
+                pos["entry_bar_ts"] = fill.get("fill_bar_ts") or fill_ts
                 pos["mae"] = 0.0
                 pos["mfe"] = 0.0
                 self.trades.append({
@@ -250,6 +259,10 @@ class PortfolioAgent(BaseAgent):
                 pos["trade_id"] = tid
                 pos["entry_time"] = fill_ts
                 pos["entry_cycle"] = fill_cycle
+                # v1.7 R4-01: the entry is bound to the MARKET EVENT it
+                # filled on (the bar timestamp), so the holding age is
+                # counted in processed BARS, never wall-clock minutes.
+                pos["entry_bar_ts"] = fill.get("fill_bar_ts") or fill_ts
                 pos["mae"] = 0.0
                 pos["mfe"] = 0.0
                 kind = "open"
