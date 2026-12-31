@@ -392,7 +392,7 @@ def test_cost_stress_sweep_restores_config(engine):
     config multiplier is restored afterwards."""
     frames = {"AAA": bars_frame(random_walk(260, seed=5))}
     res = cost_stress(engine.agents, frames)
-    assert [s["cost_multiplier"] for s in res["stages"]] == [1.0, 1.5, 2.0]
+    assert [s["cost_multiplier"] for s in res["stages"]] == [1.0, 1.5, 2.0, 4.0, 8.0]
     assert engine.agents["backtest"].config.cost_multiplier == 1.0
     # doubled costs can never IMPROVE the total return: every fill pays more
     r0 = res["stages"][0]["total_return_pct"]

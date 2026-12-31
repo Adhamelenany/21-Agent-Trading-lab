@@ -352,6 +352,10 @@ class ExecutionAgent(BaseAgent):
                "commission": commission, "time": ts,
                "cycle": ctx.get("cycle"), "bar_ts": bar_ts,
                "stop_dist": stop_dist,
+               # v1.7 R4-03: the stop model evidence travels with the
+               # fill into the ledger (order -> fill -> trade provenance)
+               "stop_basis": order.get("stop_basis"),
+               "stop_facts": order.get("stop_facts"),
                "fill_id": fill_id,
                "event_id": order.get("event_id") or ctx.get("event_id"),
                "order_id": order.get("order_id"),

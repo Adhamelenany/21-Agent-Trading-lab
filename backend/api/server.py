@@ -30,6 +30,7 @@ v1.6 (Developer 3, spec P0-2 / P1-1 / P1-2):
   the configured API host is non-loopback and no api_key is set - the
   old default allowed unauthenticated remote control.
 """
+import hmac
 import time
 from typing import List, Optional
 
@@ -193,12 +194,29 @@ def create_app(engine):
                          "request refused - see detail",
                          legacy_detail=exc.detail)
 
+    def _key_ok(request):
+        key = getattr(engine.config, "api_key", None)
+        if not key:
+            return True
+        supplied = request.headers.get("X-API-Key")
+        if not supplied:
+            return False
+        return hmac.compare_digest(str(supplied), str(key))
+
     @app.middleware("http")
     async def require_api_key(request: Request, call_next):
+        # SEC-01: when API authentication is enabled, EVERY /api/*
+        # endpoint is protected - GET reads of the engine snapshot,
+        # paper account/audit, research/backtest status included. The
+        # ONLY public endpoint is the minimal GET /api/health (status +
+        # reason codes + entry flag); its full detail requires the key.
+        # Secrets are never logged.
         key = getattr(engine.config, "api_key", None)
-        if key and request.method == "POST" \
-                and request.url.path.startswith("/api/"):
-            if request.headers.get("X-API-Key") != key:
+        path = request.url.path
+        public_health = (request.method in ("GET", "HEAD")
+                         and path == "/api/health")
+        if key and path.startswith("/api/") and not public_health:
+            if not _key_ok(request):
                 return JSONResponse(
                     status_code=401,
                     content={"detail": "invalid or missing X-API-Key",
@@ -337,11 +355,21 @@ def create_app(engine):
         return runs.attach("research", engine.research_status)
 
     @app.get("/api/health")
-    def health():
+    def health(request: Request):
         # v1.5 (spec 5.6): DERIVED status - healthy / degraded / critical
-        # with reason codes, from agent errors, data freshness, DQ
-        # severity, persistence state and the breaker.
-        return engine.health_status()
+        # with reason codes. SEC-01: unauthenticated callers receive the
+        # MINIMAL public health (status, reason codes, entry flag) when
+        # auth is enabled; authenticated callers (or local no-key mode)
+        # receive the full engine health details.
+        full = engine.health_status()
+        key = getattr(engine.config, "api_key", None)
+        if key and not _key_ok(request):
+            return {"status": full.get("status"),
+                    "reason_codes": list(full.get("reason_codes") or []),
+                    "entries_allowed": bool(full.get("entries_allowed")),
+                    "semantics_version": SEMANTICS_VERSION,
+                    "public": True}
+        return full
 
     @app.post("/api/safe_mode/clear")
     def clear_safe_mode(body: SafeModeBody):

@@ -205,24 +205,30 @@ def _preserve_corrupt_state(path, note):
 # full identity and refusal reasons, survives restarts (evidence is
 # restoreable), and is NEVER written into processed_events (a refused
 # candidate is not a processed commercial event).
-STATE_SCHEMA_VERSION = 8
+STATE_SCHEMA_VERSION = 9
 MIGRATIONS = {
-    2: "v2->v8: add last_bar_ts/dq_states/regime_state/latches/processed_events (defaults)",
-    3: "v3->v8: add processed_events idempotency ledger (defaults)",
-    4: "v4->v8: event ids re-encoded to evt:v2 (lossless, explicit) + "
+    2: "v2->v9: add last_bar_ts/dq_states/regime_state/latches/processed_events (defaults)",
+    3: "v3->v9: add processed_events idempotency ledger (defaults)",
+    4: "v4->v9: event ids re-encoded to evt:v2 (lossless, explicit) + "
        "bar_watermarks/event counters/order_seq added (defaults)",
-    5: "v5->v8: add last_committed_feed_meta + last_mark_ts (defaults) "
+    5: "v5->v9: add last_committed_feed_meta + last_mark_ts (defaults) "
        "[v1.5.2-RC-02: mark barrier + attempt/committed metadata]",
-    6: "v6->v8: add rejected_candidates quarantine ledger (defaults) "
+    6: "v6->v9: add rejected_candidates quarantine ledger (defaults) "
        "[RC-03.1 P0-02: post-DQ refusal evidence is persistent]",
     # v1.5.2-RC-03.2 (spec RC032-P0-01 4.3/4.6): schema 8 extends the
     # quarantine ledger with the REVISION HISTORY (seen_revision_ids,
     # attempt/revalidation counters, first/last attempt timestamps) and
     # adds the PERMANENT quarantine tombstones + redelivery counters -
     # the bounded detail ledger may rotate, the tombstones never forget.
-    7: "v7->v8: quarantine ledger revision history (defaults for legacy "
+    7: "v7->v9: quarantine ledger revision history (defaults for legacy "
        "records) + permanent quarantine tombstones + redelivery "
        "counters (defaults)",
+    # v1.7-closure P0-07: schema 9 adds the versioned durable
+    # strategy_delivery_outbox (strategy event id -> delivery state +
+    # the full engine order content) so a crash between the engine
+    # commit and the paper mirror never loses or duplicates an order.
+    8: "v8->v9: add versioned strategy_delivery_outbox (defaults empty) "
+       "[v1.7 P0-07: durable cross-store strategy delivery]",
 }
 # v1.5.2 (spec P0-13): semantics strings of PREVIOUS engines whose state
 # is migrated EXPLICITLY (positions/ledger preserved, pending orders
@@ -366,6 +372,10 @@ class Engine:
         # operator identity + reason + audit record (rule: no implicit
         # exception is ever created).
         self.manual_revalidations = {}
+        # v1.7 P0-07: durable strategy delivery outbox (event_id ->
+        # delivery record). Versioned in the persisted state; pending
+        # records are never evicted by the bound.
+        self.strategy_delivery_outbox = {}
         self._txn_committed = False
         self._load_state()
 
@@ -904,6 +914,54 @@ class Engine:
                                       f"manual_revalidations[{aid}].{k}")
                 norm_auth[str(aid)] = dict(auth)
             staged["manual_revalidations"] = norm_auth
+            # v1.7 P0-07: the durable strategy delivery outbox. The
+            # persisted form is {"version": 1, "entries": {...}}; a
+            # legacy/plain mapping is accepted on read, validated entry
+            # by entry and re-emitted in the versioned shape.
+            box_raw = st.get("strategy_delivery_outbox",
+                             {"version": 1, "entries": {}})
+            if isinstance(box_raw, dict) and "entries" in box_raw \
+                    and "version" in box_raw:
+                if box_raw.get("version") != 1:
+                    raise ValueError(
+                        "strategy_delivery_outbox.version must be 1")
+                box_entries = box_raw.get("entries")
+            else:
+                box_entries = box_raw
+            if box_entries is None:
+                box_entries = {}
+            if not isinstance(box_entries, dict):
+                raise ValueError(
+                    "strategy_delivery_outbox must be an object")
+            norm_box = {}
+            for eid, rec in box_entries.items():
+                if not isinstance(rec, dict):
+                    raise ValueError(
+                        f"strategy_delivery_outbox[{eid}] must be a dict")
+                ostate = rec.get("state")
+                if ostate not in ("delivery_pending", "delivered",
+                                  "rejected", "superseded"):
+                    raise ValueError(
+                        f"strategy_delivery_outbox[{eid}].state is "
+                        f"invalid ({ostate!r})")
+                if not rec.get("symbol") or not rec.get("client_order_id"):
+                    raise ValueError(
+                        f"strategy_delivery_outbox[{eid}] missing "
+                        "symbol/client_order_id")
+                eo = rec.get("engine_order")
+                if eo is not None and not isinstance(eo, dict):
+                    raise ValueError(
+                        f"strategy_delivery_outbox[{eid}].engine_order "
+                        "must be a dict")
+                if rec.get("created_at") is not None:
+                    _parse_ts_str(str(rec.get("created_at")),
+                                  f"strategy_delivery_outbox[{eid}]"
+                                  ".created_at")
+                nrec = dict(rec)
+                nrec["event_id"] = str(rec.get("event_id") or eid)
+                nrec["state"] = ostate
+                norm_box[str(eid)] = nrec
+            staged["strategy_delivery_outbox"] = norm_box
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             # inconsistent state: refuse to resume trading from it (P0-06)
             # and keep a diagnostic copy of the refused file (spec P0-01)
@@ -954,6 +1012,8 @@ class Engine:
         self.quarantined_total = staged.get("quarantined_total", 0)
         self.manual_revalidations = dict(
             staged.get("manual_revalidations", {}))
+        self.strategy_delivery_outbox = copy.deepcopy(
+            staged.get("strategy_delivery_outbox", {}))
         if self.rejected_candidates:
             last_rec = list(self.rejected_candidates.values())[-1]
             self.quarantine_last_event_id = last_rec.get("event_id")
@@ -1040,6 +1100,11 @@ class Engine:
             # RC032-P0-01 T09: manual revalidation authorizations travel
             # with the state (an authorization survives a restart).
             "manual_revalidations": dict(self.manual_revalidations),
+            # v1.7 P0-07: the durable strategy delivery outbox (explicit
+            # versioned envelope) travels with the engine state.
+            "strategy_delivery_outbox": {
+                "version": 1,
+                "entries": copy.deepcopy(self.strategy_delivery_outbox)},
             "saved_at": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -1354,6 +1419,8 @@ class Engine:
             "quarantine_last_event_id": self.quarantine_last_event_id,
             "manual_revalidations": copy.deepcopy(
                 self.manual_revalidations),
+            "strategy_delivery_outbox": copy.deepcopy(
+                self.strategy_delivery_outbox),
         }
 
     def _txn_rollback(self, snap):
@@ -1427,6 +1494,8 @@ class Engine:
         self.quarantine_last_event_id = snap.get("quarantine_last_event_id")
         self.manual_revalidations = copy.deepcopy(
             snap.get("manual_revalidations", {}))
+        self.strategy_delivery_outbox = copy.deepcopy(
+            snap.get("strategy_delivery_outbox", {}))
 
     def _check_cycle_invariants(self):
         """v1.5.2 (spec 2.3 step 4): the final consistency check BEFORE

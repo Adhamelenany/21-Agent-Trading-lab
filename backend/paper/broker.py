@@ -68,6 +68,7 @@ v1.6-closure hardening (Unified Final Developer Brief, sections C2-C10):
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -78,6 +79,7 @@ import uuid
 from datetime import datetime, timezone
 
 PAPER_SCHEMA_VERSION = 2
+INTENT_FINGERPRINT_VERSION = 2
 SIDE_VALUES = ("buy", "sell")
 ORDER_STATUSES = ("queued", "filled", "rejected", "cancelled", "expired")
 AUDIT_MEMORY_LIMIT = 5000          # C10: declared in-memory retention
@@ -129,23 +131,67 @@ def _strict_qty(q) -> float:
     return q
 
 
+def _canon_number(x):
+    """Canonical decimal string for a finite number (int/float equal)."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return None
+    v = float(x)
+    if not math.isfinite(v):
+        return None
+    s = f"{v:.12g}"
+    if s in ("-0", "-0.0"):
+        s = "0"
+    return s
+
+
 def intent_fingerprint(intent: dict) -> str:
-    """C5: the canonical fingerprint of everything that affects the
-    EXECUTION of an intent. ``origin`` and audit-only fields are
-    deliberately excluded - they do not change what gets filled."""
-    blob = json.dumps({k: intent.get(k) for k in
-                       ("symbol", "side", "qty", "reduce_only")},
-                      sort_keys=True)
+    """C5 / P0-08: canonical, VERSIONED fingerprint of everything that
+    affects the EXECUTION of an intent (symbol, side, qty, reduce_only,
+    stop contract). ``origin`` and audit-only fields are deliberately
+    excluded - they do not change what gets filled."""
+    body = {
+        "fp_version": INTENT_FINGERPRINT_VERSION,
+        "symbol": intent.get("symbol"),
+        "side": intent.get("side"),
+        "qty": _canon_number(intent.get("qty")),
+        "reduce_only": bool(intent.get("reduce_only", False)),
+        "stop_dist": _canon_number(intent.get("stop_dist")),
+        "stop_basis": intent.get("stop_basis"),
+    }
+    for k in ("order_type", "tif"):
+        if intent.get(k) is not None:
+            body[k] = intent.get(k)
+    blob = json.dumps(body, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode()).hexdigest()[:32]
 
 
-def _parse_ts(ts) -> float:
-    """Best-effort epoch seconds of a timestamp string (0 when the
-    string cannot be parsed - callers treat unparsable as unknown)."""
+def parse_ts_instant(ts) -> datetime:
+    """PAPER-05: canonical UTC-aware instant parser. Accepts ISO-8601
+    with Z / explicit offsets / naive (treated as UTC); refuses
+    unparseable values with a loud PaperOrderError. All comparisons are
+    between INSTANTS, never raw strings."""
+    if ts is None or isinstance(ts, bool):
+        raise PaperOrderError(f"unparseable timestamp {ts!r}")
     try:
-        return datetime.fromisoformat(str(ts).replace("Z", "+00:00")) \
-            .timestamp()
+        s = str(ts).strip()
+        if not s:
+            raise ValueError("empty timestamp")
+        if s.endswith(("Z", "z")):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
     except (ValueError, TypeError):
+        raise PaperOrderError(
+            f"unparseable timestamp {ts!r} - expected ISO-8601") from None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _parse_ts(ts) -> float:
+    """Legacy helper: epoch seconds of a timestamp (0.0 when unparsable)."""
+    try:
+        return parse_ts_instant(ts).timestamp()
+    except PaperOrderError:
         return 0.0
 
 
@@ -205,7 +251,8 @@ class PaperBroker:
                  max_position_pct=0.25, gross_exposure_cap=0.75,
                  max_price_age_sec=120.0, order_ttl_sec=900.0,
                  max_orders_per_session=200, state_path="",
-                 session_fn=None, auto_reconcile_every=50):
+                 session_fn=None, auto_reconcile_every=50,
+                 stop_slippage_mult=2.0):
         self._lock = threading.RLock()
         self.symbols = [str(s) for s in (symbols or [])]
         cost_default = {"commission_bps": 5.0, "spread_bps": 2.0,
@@ -225,9 +272,15 @@ class PaperBroker:
         # calendar - see paper.settings.build_paper_broker).
         self.session_fn = session_fn
         self.auto_reconcile_every = int(auto_reconcile_every)
+        # P0-03: stop fills pay the configured slippage multiplier.
+        self.stop_slippage_mult = float(stop_slippage_mult)
 
         # --- the paper account (independent of every other account) ---
         self.cash = self.initial_cash
+        # P0-11: the paper account's OWN high-water mark. In paper mode
+        # this is the account-of-record peak for the drawdown breaker;
+        # it is advanced only by paper marks/fills and persisted.
+        self.peak_equity = self.initial_cash
         self.positions = {}          # symbol -> {qty, avg_price, realized_pnl}
         self.orders = {}             # order_id -> order dict
         self.trades = []            # the fill LEDGER (source of truth)
@@ -242,7 +295,16 @@ class PaperBroker:
         # symbol -> {bar_ts, open, high, low, close, volume, final,
         #            received_at, source}
         self.last_final_bar = {}
+        # v1.7 PAPER-05 / P0-03: the newest OBSERVED bar per symbol
+        # (final or provisional). A newer non-final candle never
+        # overwrites the last final bar, but it does advance the event
+        # clock and makes stop monitoring honestly unavailable.
+        self.last_observed_bar = {}
         self.data_source = None      # C9: source of the observed prices
+        # P0-03: (symbol, final-bar instant) pairs already evaluated for
+        # stops - a final candle can trigger at most ONE stop evaluation.
+        self.stop_eval_done = {}
+        self._stop_unavail_audited = set()
 
         # --- operational guards ---
         self.kill_switch = {"active": False, "activated_at": None,
@@ -252,6 +314,7 @@ class PaperBroker:
         # C6: durable-save latch; False blocks NEW exposure until a save
         # succeeds again (reductions always stay possible)
         self.persistence_ok = True
+        self.persistence_error = None
         self.restored_from = None
         # C10: hash chain over the ARCHIVED audit events
         self.audit_chain_sha = "GENESIS"
@@ -342,6 +405,7 @@ class PaperBroker:
             self.save_state()
             if not self.persistence_ok:
                 self.persistence_ok = True
+                self.persistence_error = None
                 self.audit.append({"event": "persistence_recovered",
                                    "ts": _utcnow(),
                                    "schema_version":
@@ -349,11 +413,60 @@ class PaperBroker:
             return True
         except Exception as exc:  # noqa: BLE001 - the account must stay up
             self.persistence_ok = False
+            self.persistence_error = type(exc).__name__
             self.audit.append({"event": "persistence_failure",
                                "ts": _utcnow(),
                                "schema_version": PAPER_SCHEMA_VERSION,
-                               "error": f"{type(exc).__name__}"})
+                               "error": self.persistence_error})
             return False
+
+    def _snapshot(self) -> dict:
+        """P0-06: the complete mutable account state for commit rollback.
+        Order records keep their object identity (rolled back IN PLACE)
+        so external references held by callers observe the true status."""
+        return {
+            "cash": self.cash,
+            "peak_equity": self.peak_equity,
+            "positions": copy.deepcopy(self.positions),
+            "orders": copy.deepcopy(self.orders),
+            "order_refs": {oid: o for oid, o in self.orders.items()},
+            "trades_len": len(self.trades),
+            "audit_len": len(self.audit),
+            "processed_client_ids": copy.deepcopy(self.processed_client_ids),
+            "session_order_counts": dict(self.session_order_counts),
+            "tick_count": self.tick_count,
+            "reconciliation": copy.deepcopy(self.reconciliation),
+            "kill_switch": copy.deepcopy(self.kill_switch),
+            "data_source": self.data_source,
+            "stop_eval_done": dict(self.stop_eval_done),
+        }
+
+    def _rollback(self, snap) -> None:
+        """P0-06: a failed durable save leaves no financial or operational
+        trace behind (the kill switch is deliberately NOT part of this)."""
+        self.cash = snap["cash"]
+        self.peak_equity = snap["peak_equity"]
+        self.positions = snap["positions"]
+        saved_orders = snap["orders"]
+        refs = snap["order_refs"]
+        self.orders.clear()
+        for oid, saved in saved_orders.items():
+            obj = refs.get(oid)
+            if obj is not None:
+                obj.clear()
+                obj.update(copy.deepcopy(saved))
+                self.orders[oid] = obj
+            else:
+                self.orders[oid] = copy.deepcopy(saved)
+        del self.trades[snap["trades_len"]:]
+        del self.audit[snap["audit_len"]:]
+        self.processed_client_ids = snap["processed_client_ids"]
+        self.session_order_counts = snap["session_order_counts"]
+        self.tick_count = snap["tick_count"]
+        self.reconciliation = snap["reconciliation"]
+        self.kill_switch = snap["kill_switch"]
+        self.data_source = snap["data_source"]
+        self.stop_eval_done = snap["stop_eval_done"]
 
     # ------------------------------------------------------------------
     # phase 1+2: intent -> risk decision -> queued
@@ -362,7 +475,8 @@ class PaperBroker:
         """Validate + risk-check + queue an intent. Returns the order
         record (status queued / rejected / or the ORIGINAL outcome when
         the client_order_id was already processed with identical
-        content)."""
+        content). A failed durable save ROLLS BACK completely and raises
+        ``durability_failure`` - a false acceptance is never returned."""
         if not isinstance(intent, dict):
             raise PaperOrderError("intent must be an object")
         symbol = intent.get("symbol")
@@ -381,25 +495,62 @@ class PaperBroker:
                 f"unknown symbol {symbol!r}; known: {', '.join(self.symbols)}")
         if side not in SIDE_VALUES:
             raise PaperOrderError(f"side must be one of {SIDE_VALUES}")
-        origin = str(intent.get("origin") or "manual")[:40]
+        stop_dist = intent.get("stop_dist")
+        if stop_dist is not None:
+            if isinstance(stop_dist, bool) \
+                    or not isinstance(stop_dist, (int, float)) \
+                    or not math.isfinite(float(stop_dist)) \
+                    or float(stop_dist) <= 0:
+                raise PaperOrderError(
+                    "stop_dist must be a positive finite price ratio")
+            stop_dist = float(stop_dist)
+        stop_basis = intent.get("stop_basis")
+        if stop_basis is not None:
+            stop_basis = str(stop_basis)[:64]
+        origin_raw = intent.get("origin")
+        fp_intent = {"symbol": symbol, "side": side, "qty": qty,
+                     "reduce_only": reduce_only}
+        for k in ("order_type", "tif"):
+            if intent.get(k) is not None:
+                fp_intent[k] = intent[k]
+        if stop_dist is not None:
+            fp_intent["stop_dist"] = stop_dist
+            fp_intent["stop_basis"] = stop_basis
+        fp = intent_fingerprint(fp_intent)
 
         with self._lock:
-            # --- C5: idempotency is CONTENT-BOUND ---
+            # ---- P0-05 ORIGIN INTEGRITY (before idempotency) ----
+            if origin_raw == "strategy":
+                if not (client_order_id
+                        and client_order_id.startswith("strategy|")
+                        and len(client_order_id) > len("strategy|")):
+                    self._audit("origin_spoof_refused",
+                                client_order_id=client_order_id,
+                                origin="strategy")
+                    raise PaperOrderError(
+                        "origin_spoof_refused: origin='strategy' requires "
+                        "the deterministic client_order_id "
+                        "'strategy|<event_id>'")
+                origin = "strategy"
+            else:
+                # every non-strategy path is a MANUAL order; an arbitrary
+                # origin label is never preserved
+                origin = "manual"
+
+            # --- C5/P0-08: idempotency is CONTENT-BOUND ---
             if client_order_id and client_order_id in self.processed_client_ids:
                 stored = self.processed_client_ids[client_order_id]
-                fp = intent_fingerprint({"symbol": symbol, "side": side,
-                                         "qty": qty,
-                                         "reduce_only": reduce_only})
-                if stored.get("fingerprint") not in (None, fp):
+                stored_fp = (stored.get("fingerprint")
+                             if isinstance(stored, dict) else None)
+                if stored_fp not in (None, fp):
                     self._audit("idempotency_key_conflict",
                                 client_order_id=client_order_id,
-                                expected=stored.get("fingerprint"),
-                                received=fp)
+                                expected=stored_fp, received=fp)
                     raise PaperOrderError(
                         "idempotency_key_conflict: client_order_id "
                         f"{client_order_id!r} was already used for a "
                         "DIFFERENT intent - a retried intent must carry "
-                        "identical symbol/side/qty/reduce_only")
+                        "identical content")
                 prev = self.orders[stored["order_id"]]
                 self._audit("duplicate_intent_ignored",
                             client_order_id=client_order_id,
@@ -407,6 +558,7 @@ class PaperBroker:
                             original_status=prev["status"])
                 return dict(prev)
 
+            snap = self._snapshot()
             order_id = _uid("PO")
             ts = _utcnow()
             order = {
@@ -416,6 +568,8 @@ class PaperBroker:
                 "status": "queued", "reason_code": None,
                 "reduce_only": reduce_only,
                 "origin": origin,
+                "stop_dist": stop_dist,
+                "stop_basis": stop_basis,
                 "created_at": ts, "queued_at": ts,
                 "submitted_at": ts,
                 # C2: the event-clock watermark - the newest final bar
@@ -434,33 +588,37 @@ class PaperBroker:
                 order["rejected_at"] = _utcnow()
                 self.orders[order_id] = order
                 if client_order_id:
-                    self._register_client_id(client_order_id, order_id,
-                                             intent_fingerprint(
-                                                 {"symbol": symbol,
-                                                  "side": side, "qty": qty,
-                                                  "reduce_only":
-                                                      reduce_only}))
+                    self._register_client_id(client_order_id, order_id, fp)
                 self._audit("order_rejected", order_id=order_id,
                             symbol=symbol, side=side, qty=qty,
                             reason_code=reason, reduce_only=reduce_only,
                             origin=origin)
-                self._persist()
+                if not self._persist():
+                    self._rollback(snap)
+                    self._audit("order_rolled_back",
+                                reason="durability_failure",
+                                symbol=symbol, side=side, qty=qty)
+                    raise PaperOrderError(
+                        "durability_failure: paper state could not be "
+                        "persisted - the order was rolled back")
                 return dict(order)
 
             self.orders[order_id] = order
             if client_order_id:
-                self._register_client_id(client_order_id, order_id,
-                                         intent_fingerprint(
-                                             {"symbol": symbol, "side": side,
-                                              "qty": qty,
-                                              "reduce_only": reduce_only}))
+                self._register_client_id(client_order_id, order_id, fp)
             self._session_count_up(symbol)
             self._audit("order_queued", order_id=order_id, symbol=symbol,
                         side=side, qty=qty, reduce_only=reduce_only,
                         origin=origin, risk_decision="accepted",
                         decision_watermark=order["decision_watermark"],
                         data_source=order["data_source"])
-            self._persist()
+            if not self._persist():
+                self._rollback(snap)
+                self._audit("order_rolled_back", reason="durability_failure",
+                            symbol=symbol, side=side, qty=qty)
+                raise PaperOrderError(
+                    "durability_failure: paper state could not be persisted "
+                    "- the order was rolled back")
             return dict(order)
 
     def _register_client_id(self, client_order_id, order_id, fingerprint):
@@ -577,64 +735,132 @@ class PaperBroker:
         - ``bar`` may carry the full candle (open/high/low/close/volume)
           - the OPEN is the fill reference under next-open semantics;
         - ``source`` records where the prices came from (C9).
+
+        v1.7 PAPER-05/PAPER-06/P0-03 hardening: timestamps are parsed
+        into canonical UTC INSTANTS (Z / offsets / naive-as-UTC are
+        equivalent; unparseable is refused), full candles are validated
+        relationally BEFORE any state changes, and a newer PROVISIONAL
+        candle is tracked separately from the last FINAL candle so stop
+        monitoring can report itself honestly unavailable.
         """
         if symbol not in self.symbols:
             raise PaperOrderError(f"unknown symbol {symbol!r}")
         final = _strict_bool(final)
-        if isinstance(price, bool) or not isinstance(price, (int, float)) \
-                or not math.isfinite(float(price)) or float(price) <= 0:
-            raise PaperOrderError("price must be a positive finite number")
-        bar_ts = str(ts) if ts is not None else _utcnow()
+        price = _finite_positive(price)
+        if ts is None:
+            bar_ts = _utcnow()
+            instant = parse_ts_instant(bar_ts)
+        else:
+            bar_ts = str(ts).strip()
+            instant = parse_ts_instant(bar_ts)
+        if instant.timestamp() - time.time() > FUTURE_BAR_TOLERANCE_SEC:
+            raise PaperOrderError(
+                f"unjustified future bar for {symbol}: {bar_ts} "
+                f"is more than {FUTURE_BAR_TOLERANCE_SEC}s ahead")
+        if bar is None:
+            bar = {}
+        if not isinstance(bar, dict):
+            raise PaperOrderError("bar must be an object")
+        # ---- PAPER-06: full-candle validation BEFORE any mutation ----
+        o = _finite_positive(bar.get("open", price))
+        h = _finite_positive(bar.get("high", price))
+        lo = _finite_positive(bar.get("low", price))
+        c = float(price)
+        vol_raw = bar.get("volume", 0.0)
+        if vol_raw is None:
+            vol_raw = 0.0
+        if isinstance(vol_raw, bool) or not isinstance(vol_raw, (int, float)) \
+                or not math.isfinite(float(vol_raw)) \
+                or float(vol_raw) < 0:
+            raise PaperOrderError(
+                f"invalid candle volume for {symbol}: {vol_raw!r} must "
+                "be a finite non-negative number")
+        volume = float(vol_raw)
+        if h < max(o, c, lo):
+            raise PaperOrderError(
+                f"invalid candle for {symbol}: high {h} is below "
+                f"open/close/low ({o}, {c}, {lo})")
+        if lo > min(o, c, h):
+            raise PaperOrderError(
+                f"invalid candle for {symbol}: low {lo} is above "
+                f"open/close/high ({o}, {c}, {h})")
         with self._lock:
-            last = self.last_final_bar.get(symbol)
-            new_epoch = _parse_ts(bar_ts)
-            if new_epoch and \
-                    new_epoch - time.time() > FUTURE_BAR_TOLERANCE_SEC:
-                raise PaperOrderError(
-                    f"unjustified future bar for {symbol}: {bar_ts} "
-                    f"is more than {FUTURE_BAR_TOLERANCE_SEC}s ahead")
-            if last is not None:
-                if bar_ts == last.get("bar_ts"):
-                    # C3: a re-delivery of the SAME candle - keep the
-                    # original arrival time, do NOT refresh freshness
-                    if final and not last.get("final"):
-                        last["final"] = True
+            last_obs = self.last_observed_bar.get(symbol)
+            last_fin = self.last_final_bar.get(symbol)
+            if last_obs is None and last_fin is not None:
+                last_obs = last_fin
+            if last_obs is not None:
+                obs_instant = parse_ts_instant(last_obs.get("bar_ts"))
+                if instant == obs_instant:
+                    # C3/PAPER-05: the SAME candle instant re-delivered -
+                    # keep the ORIGINAL received_at and content; only a
+                    # provisional -> final upgrade changes the record.
+                    if final and not last_obs.get("final"):
+                        rec = dict(last_obs)
+                        rec.update({
+                            "open": o, "high": h, "low": lo, "close": c,
+                            "volume": volume, "final": True,
+                            "source": (str(source) if source
+                                       else last_obs.get("source")),
+                        })
+                        if source is not None:
+                            self.data_source = str(source)
+                        self.last_observed_bar[symbol] = rec
+                        self.last_final_bar[symbol] = rec
+                        self._update_peak_equity()
+                        self._audit("price_observed", symbol=symbol,
+                                    bar_ts=rec["bar_ts"], final=True,
+                                    source=rec.get("source"),
+                                    upgrade_from_provisional=True)
                     return
-                if bar_ts < last.get("bar_ts"):
+                if instant < obs_instant:
                     raise PaperOrderError(
                         f"stale bar for {symbol}: {bar_ts} is older than "
-                        f"the last observed {last.get('bar_ts')} - the "
+                        f"the last observed {last_obs.get('bar_ts')} - the "
                         "event clock never moves backwards")
-            if bar is None:
-                bar = {}
             rec = {
                 "bar_ts": bar_ts,
-                "open": _finite_positive(bar.get("open", price)),
-                "high": _finite_positive(bar.get("high", price)),
-                "low": _finite_positive(bar.get("low", price)),
-                "close": float(price),
-                "volume": float(bar.get("volume", 0.0) or 0.0),
+                "open": o, "high": h, "low": lo, "close": c,
+                "volume": volume,
                 "final": final,
                 # C3: received_at advances ONLY on a genuinely new bar
                 "received_at": float(received_at if received_at is not None
                                      else time.time()),
                 "source": str(source) if source
-                else (last.get("source") if last else None),
+                else (last_fin.get("source") if last_fin else
+                      (last_obs.get("source") if last_obs else None)),
             }
             if source is not None:
                 self.data_source = str(source)      # C9
-            self.last_final_bar[symbol] = rec
+            self.last_observed_bar[symbol] = rec
+            if final:
+                self.last_final_bar[symbol] = rec
+                self._update_peak_equity()
             self._audit("price_observed", symbol=symbol, bar_ts=bar_ts,
                         final=final, source=rec["source"])
 
     # ------------------------------------------------------------------
     # phase 4+5+6: queued -> paper fill/reject -> position/ledger
     # ------------------------------------------------------------------
+    @staticmethod
+    def _bar_is_newer(bar_ts, watermark) -> bool:
+        """C2/PAPER-05: strictly newer comparison between canonical UTC
+        instants (never raw strings); legacy unparseable watermarks fall
+        back to a lexical comparison."""
+        if watermark is None:
+            return True
+        try:
+            return parse_ts_instant(bar_ts) > parse_ts_instant(watermark)
+        except PaperOrderError:
+            return str(bar_ts) > str(watermark)
+
     def tick(self) -> list:
         """Evaluate every QUEUED order against the event clock (C2):
         an order fills ONLY on a final bar STRICTLY newer than its
         ``decision_watermark``, at that bar's OPEN (next-open semantics,
-        same as the engine)."""
+        same as the engine). Then evaluate the conservative OHLC
+        protection stops (P0-03) on the newest final candle - at most
+        once per (symbol, final-bar instant)."""
         fills = []
         with self._lock:
             self.tick_count += 1
@@ -646,28 +872,40 @@ class PaperBroker:
                 now = time.time()
                 queued_age = now - (order.get("_queued_epoch") or now)
                 if self.order_ttl_sec > 0 and queued_age > self.order_ttl_sec:
+                    snap = self._snapshot()
                     order["status"] = "expired"
                     order["reason_code"] = "ttl_expired"
                     self._audit("order_expired", order_id=order["order_id"])
-                    self._persist()
+                    if not self._persist():
+                        self._rollback(snap)
+                        self._audit("order_rolled_back",
+                                    order_id=order["order_id"],
+                                    reason="durability_failure")
                     continue
                 # C2: the fill gate - a FINAL bar strictly newer than the
                 # decision watermark (None = fill on the first final bar)
                 if bar is None or not bar.get("final"):
                     continue
                 wm = order.get("decision_watermark")
-                if wm is not None and str(bar["bar_ts"]) <= str(wm):
+                if not self._bar_is_newer(bar["bar_ts"], wm):
                     continue        # same candle / older: never fills
                 if not order["reduce_only"] and wm is None:
                     # an entry with NO candle at submit time had no price
                     # to size against - refuse rather than fill blind
+                    snap = self._snapshot()
                     order["status"] = "rejected"
                     order["reason_code"] = "no_valid_price_data"
                     order["rejected_at"] = _utcnow()
                     self._set_rejected_audit(order)
-                    self._persist()
+                    if not self._persist():
+                        self._rollback(snap)
+                        self._audit("order_rolled_back",
+                                    order_id=order["order_id"],
+                                    reason="durability_failure")
                     continue
                 fills.extend(self._fill(order, bar))
+            # P0-03: protection stops on the newest final candle
+            fills.extend(self._evaluate_stops())
             # C7: periodic reconciliation (cheap relative to correctness)
             if self.auto_reconcile_every > 0 and \
                     self.tick_count % self.auto_reconcile_every == 0:
@@ -688,7 +926,14 @@ class PaperBroker:
         contract as the backtest engine (B6): half the assumed spread
         each way + slippage on top + commission once on the notional of
         each ledger record (C4 splits a flip into close+open records
-        with pro-rata commission)."""
+        with pro-rata commission).
+
+        v1.7 P0-03/P0-06: the fill is a DURABLE COMMIT - if the state
+        cannot be persisted the whole fill (order, cash, positions,
+        ledger, audit) is rolled back and nothing is reported as filled;
+        a stop contract on the order anchors/re-anchors the position's
+        protection at THIS paper fill price."""
+        snap = self._snapshot()
         sym = order["symbol"]
         c = self.costs[sym]
         side = order["side"]
@@ -791,6 +1036,42 @@ class PaperBroker:
             live["avg_price"] = round(p["avg"], 8)
             live["realized_pnl"] = round(p["realized"], 8)
 
+        # ---- P0-03: protection stop anchoring ------------------------
+        live = self.positions.setdefault(
+            sym, {"qty": 0.0, "avg_price": 0.0, "realized_pnl": 0.0})
+        new_qty = float(live.get("qty", 0.0))
+        stop_dist = order.get("stop_dist")
+        stop_basis = order.get("stop_basis")
+        exec_px = round(exec_price, 8)
+        if abs(new_qty) < 1e-12:
+            # full close / flat: the protection is DELETED (never left
+            # behind as a phantom stop on a flat position)
+            for k in ("stop_price", "stop_dist", "stop_basis",
+                      "entry_bar_ts"):
+                live.pop(k, None)
+        else:
+            flipped = old_qty != 0.0 and (old_qty > 0) != (new_qty > 0)
+            fresh = old_qty == 0.0 or flipped
+            if fresh or abs(new_qty) > abs(old_qty) + 1e-12:
+                # new position, reverse, or same-direction ADD: anchor
+                # (or re-anchor) at THIS fill's paper exec price
+                if stop_dist is not None:
+                    direction = 1.0 if new_qty > 0 else -1.0
+                    live["stop_price"] = round(
+                        exec_px * (1.0 - direction * float(stop_dist)), 8)
+                    live["stop_dist"] = float(stop_dist)
+                    live["stop_basis"] = stop_basis
+                elif fresh:
+                    # a fresh/reversed position without a stop contract
+                    for k in ("stop_price", "stop_dist", "stop_basis"):
+                        live.pop(k, None)
+            # partial reduce: the existing stop is KEPT untouched
+            if fresh:
+                live["entry_bar_ts"] = bar["bar_ts"]
+                if order.get("client_order_id"):
+                    live["client_order_id"] = order.get("client_order_id")
+
+        self._update_peak_equity()
         order["status"] = "filled"
         order["fill"] = {**records[0]}
         if len(records) > 1:
@@ -805,8 +1086,178 @@ class PaperBroker:
                      legs=[r["kind"] for r in records])
         # C7: reconcile after EVERY fill
         self.reconcile()
-        self._persist()
+        if not self._persist():
+            # P0-06: a failed save is a failed FILL - roll everything
+            # back (order stays queued and retries after the write
+            # recovers); no phantom cash/position/ledger trace remains.
+            self._rollback(snap)
+            self._audit("fill_rolled_back", order_id=order["order_id"],
+                        symbol=sym, reason="durability_failure")
+            return []
         return [{**r} for r in records]
+
+    # ------------------------------------------------------------------
+    # P0-03: protection stops (conservative OHLC proxy)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _stop_hit(pos, bar):
+        """Return (trigger, reference_price) or None. A gap through the
+        level fills at the candle OPEN (gap_through); an intrabar touch
+        fills at the stop level (stop)."""
+        qty = float(pos.get("qty", 0.0))
+        stop = float(pos["stop_price"])
+        o = float(bar["open"])
+        h = float(bar["high"])
+        lo = float(bar["low"])
+        if qty > 0:
+            if o <= stop:
+                return "gap_through", o
+            if lo <= stop:
+                return "stop", stop
+        elif qty < 0:
+            if o >= stop:
+                return "gap_through", o
+            if h >= stop:
+                return "stop", stop
+        return None
+
+    def _stop_close(self, sym, pos, bar, trigger, ref_price, snap):
+        """Execute a protection-stop full close (P0-03). Returns the
+        trade record dict, or None when the durable commit failed (the
+        snapshot is rolled back and the position/stop stay intact)."""
+        old_qty = float(pos.get("qty", 0.0))
+        qty = abs(old_qty)
+        side = "sell" if old_qty > 0 else "buy"
+        c = self.costs[sym]
+        stop_price = float(pos["stop_price"])
+        half_spread = ref_price * float(c["spread_bps"]) / 2.0 / 1e4
+        slip_bps = float(c["slippage_bps"]) * float(self.stop_slippage_mult)
+        slip = ref_price * slip_bps / 1e4
+        exec_price = ref_price + half_spread + slip if side == "buy" \
+            else ref_price - half_spread - slip
+        commission = exec_price * qty * float(c["commission_bps"]) / 1e4
+        avg_price = float(pos.get("avg_price", 0.0))
+        leg_realized = round(
+            (exec_price - avg_price) * qty
+            * (1.0 if old_qty > 0 else -1.0), 8)
+        fill_id = _uid("PF")
+        rec = {
+            "fill_id": fill_id, "order_id": None,
+            "client_order_id": pos.get("client_order_id"),
+            "kind": "stop_close", "symbol": sym, "side": side,
+            "qty": round(qty, 8),
+            "ref_price": round(ref_price, 8),
+            "price": round(exec_price, 8),
+            "exec_price": round(exec_price, 8),
+            "notional": round(exec_price * qty, 8),
+            "commission": round(commission, 8),
+            "realized_pnl": leg_realized,
+            "spread_bps": round(float(c["spread_bps"]), 6),
+            "slippage_bps": round(slip_bps, 6),
+            "commission_bps": round(float(c["commission_bps"]), 6),
+            "cost_multiplier": float(c.get("cost_multiplier", 1.0)),
+            "cost_basis": "assumed",
+            "bar_ts": bar["bar_ts"],
+            "bar_open": round(float(bar["open"]), 8),
+            "bar_high": round(float(bar["high"]), 8),
+            "bar_low": round(float(bar["low"]), 8),
+            "bar_close": round(float(bar["close"]), 8),
+            "bar_source": bar.get("source"),
+            "bar_final": True,
+            "stop_price": round(stop_price, 8),
+            "stop_dist": pos.get("stop_dist"),
+            "stop_basis": pos.get("stop_basis"),
+            "stop_trigger": trigger,
+            "fill_kind": "intrabar_stop",
+            "fill_evidence": "OHLC conservative proxy",
+            "filled_at": _utcnow(),
+        }
+        acc = {"cash": self.cash,
+               "positions": {s: {"qty": float(p.get("qty", 0.0)),
+                                 "avg": float(p.get("avg_price", 0.0)),
+                                 "realized": float(p.get("realized_pnl",
+                                                         0.0))}
+                             for s, p in self.positions.items()}}
+        _apply_record(acc, rec)
+        self.trades.append({**rec})
+        self.cash = round(acc["cash"], 8)
+        for s, p in acc["positions"].items():
+            live = self.positions.setdefault(
+                s, {"qty": 0.0, "avg_price": 0.0, "realized_pnl": 0.0})
+            live["qty"] = p["qty"]
+            live["avg_price"] = round(p["avg"], 8)
+            live["realized_pnl"] = round(p["realized"], 8)
+        live = self.positions.get(sym)
+        if live is not None and abs(float(live.get("qty", 0.0))) < 1e-12:
+            for k in ("stop_price", "stop_dist", "stop_basis",
+                      "entry_bar_ts"):
+                live.pop(k, None)
+        self._update_peak_equity()
+        self._audit("stop_filled", symbol=sym, side=side, qty=round(qty, 8),
+                    fill_id=fill_id, stop_price=round(stop_price, 8),
+                    stop_trigger=trigger, exec_price=round(exec_price, 8),
+                    commission=round(commission, 8),
+                    bar_ts=bar["bar_ts"])
+        self.reconcile()
+        if not self._persist():
+            self._rollback(snap)
+            self._audit("fill_rolled_back", symbol=sym,
+                        reason="durability_failure",
+                        fill_kind="intrabar_stop")
+            return None
+        return {**rec}
+
+    def _evaluate_stops(self) -> list:
+        """P0-03: evaluate every open protected position against the
+        newest FINAL candle - at most ONCE per (symbol, final-bar
+        instant). A newer PROVISIONAL candle never triggers a stop; it
+        leaves the stop intact and records an honest audited
+        ``stop_monitoring_unavailable`` (reason=no_final_candle)."""
+        fills = []
+        protected = [s for s, p in self.positions.items()
+                     if p.get("qty") and p.get("stop_price") is not None]
+        for sym in protected:
+            pos = self.positions.get(sym)
+            if not pos or not pos.get("qty") or \
+                    pos.get("stop_price") is None:
+                continue
+            final = self.last_final_bar.get(sym)
+            obs = self.last_observed_bar.get(sym)
+            if obs is not None and not obs.get("final"):
+                fin_dt = (parse_ts_instant(final["bar_ts"])
+                          if final else None)
+                obs_dt = parse_ts_instant(obs["bar_ts"])
+                if fin_dt is None or obs_dt > fin_dt:
+                    akey = f"{sym}|{obs_dt.isoformat()}|{obs.get('bar_ts')}"
+                    if akey not in self._stop_unavail_audited:
+                        self._stop_unavail_audited.add(akey)
+                        self._audit(
+                            "stop_monitoring_unavailable", symbol=sym,
+                            reason="no_final_candle",
+                            bar_ts=obs.get("bar_ts"),
+                            stop_price=round(float(pos["stop_price"]), 8))
+                    continue
+            if final is None or not final.get("final"):
+                continue
+            instant = parse_ts_instant(final["bar_ts"])
+            key = f"{sym}|{instant.isoformat()}"
+            if key in self.stop_eval_done:
+                continue
+            snap = self._snapshot()
+            hit = self._stop_hit(pos, final)
+            self.stop_eval_done[key] = True
+            if hit is None:
+                if not self._persist():
+                    self._rollback(snap)
+                    self._audit("stop_eval_rolled_back", symbol=sym,
+                                reason="durability_failure")
+                continue
+            trigger, ref_price = hit
+            rec = self._stop_close(sym, pos, final, trigger, ref_price,
+                                   snap)
+            if rec is not None:
+                fills.append(rec)
+        return fills
 
     @staticmethod
     def _leg_realized(rec) -> float:
@@ -936,6 +1387,15 @@ class PaperBroker:
             "tick_count": self.tick_count,
             "audit_chain_sha": self.audit_chain_sha,
             "audit_archive_seq": self.audit_archive_seq,
+            # v1.7 P0-03: committed market data + stop-evaluation state
+            # survive a restart (an already-evaluated final candle is
+            # never evaluated twice, a provisional newer candle stays
+            # visible as monitoring-unavailable).
+            "last_final_bar": self.last_final_bar,
+            "last_observed_bar": self.last_observed_bar,
+            "stop_eval_done": self.stop_eval_done,
+            # v1.7 P0-11: paper account-of-record equity high-water mark
+            "peak_equity": self.peak_equity,
         }
 
     def save_state(self, path=None) -> str:
@@ -968,13 +1428,16 @@ class PaperBroker:
 
         if not isinstance(data, dict):
             raise PaperStateError("state is not an object")
-        if data.get("schema_version") not in (1, 2):
+        if data.get("schema_version") not in (1, 2, 3):
             raise PaperStateError(
                 f"paper state schema {data.get('schema_version')!r} is "
                 "not supported")
         known = set(symbols)
         _num(data.get("initial_cash", 0), "initial_cash")
         _num(data.get("cash", 0), "cash")
+        if data.get("peak_equity") is not None:
+            if _num(data.get("peak_equity"), "peak_equity") <= 0:
+                raise PaperStateError("peak_equity must be positive")
         pos = data.get("positions", {})
         if not isinstance(pos, dict):
             raise PaperStateError("positions must be an object")
@@ -987,6 +1450,38 @@ class PaperBroker:
             _num(p.get("avg_price", 0), f"positions.{sym}.avg_price")
             _num(p.get("realized_pnl", 0),
                   f"positions.{sym}.realized_pnl")
+            # v1.7 P0-03: protection fields are optional but, when
+            # present, must be finite positive financials.
+            if p.get("stop_price") is not None:
+                if _num(p.get("stop_price"),
+                        f"positions.{sym}.stop_price") <= 0:
+                    raise PaperStateError(
+                        f"positions.{sym}.stop_price must be positive")
+            if p.get("stop_dist") is not None:
+                if _num(p.get("stop_dist"),
+                        f"positions.{sym}.stop_dist") <= 0:
+                    raise PaperStateError(
+                        f"positions.{sym}.stop_dist must be positive")
+        for key in ("last_final_bar", "last_observed_bar"):
+            bars = data.get(key, {})
+            if bars is None:
+                bars = {}
+            if not isinstance(bars, dict):
+                raise PaperStateError(f"{key} must be an object")
+            for bsym, brec in bars.items():
+                if not isinstance(brec, dict):
+                    raise PaperStateError(
+                        f"{key}[{bsym}] must be an object")
+                if brec.get("bar_ts") is not None:
+                    try:
+                        parse_ts_instant(brec.get("bar_ts"))
+                    except PaperOrderError:
+                        raise PaperStateError(
+                            f"{key}[{bsym}].bar_ts is not a valid "
+                            "timestamp") from None
+        stop_done = data.get("stop_eval_done", {})
+        if not isinstance(stop_done, dict):
+            raise PaperStateError("stop_eval_done must be an object")
         orders = data.get("orders", [])
         if not isinstance(orders, list):
             raise PaperStateError("orders must be a list")
@@ -1002,6 +1497,11 @@ class PaperBroker:
                 raise PaperStateError(
                     f"order {o['order_id']} has unknown symbol")
             _num(o.get("qty", 0), f"order {o['order_id']} qty")
+            if o.get("stop_dist") is not None:
+                if _num(o.get("stop_dist"),
+                        f"order {o['order_id']} stop_dist") <= 0:
+                    raise PaperStateError(
+                        f"order {o['order_id']} stop_dist must be positive")
         trades = data.get("trades", [])
         if not isinstance(trades, list):
             raise PaperStateError("trades must be a list")
@@ -1096,21 +1596,59 @@ class PaperBroker:
                                               "GENESIS")
             broker.audit_archive_seq = int(
                 data.get("audit_archive_seq", 0))
+            # v1.7 P0-03: restore the committed market data and the
+            # stop-evaluation state together with the account.
+            broker.last_final_bar = {
+                s: dict(v) for s, v in
+                (data.get("last_final_bar") or {}).items()
+                if s in broker.symbols}
+            broker.last_observed_bar = {
+                s: dict(v) for s, v in
+                (data.get("last_observed_bar") or {}).items()
+                if s in broker.symbols}
+            broker.stop_eval_done = dict(data.get("stop_eval_done") or {})
+            # P0-11: restore the paper equity high-water mark; a legacy
+            # state without it starts from the higher of initial cash
+            # and the restored equity, never from an invented lower bar.
+            saved_peak = data.get("peak_equity")
+            broker.peak_equity = (float(saved_peak) if saved_peak
+                                  is not None else max(
+                                      broker.initial_cash,
+                                      broker.equity()))
+            if broker.equity() > broker.peak_equity:
+                broker.peak_equity = broker.equity()
             cancelled = 0
+            resumed = 0
             for o in data.get("orders", []):
+                o = dict(o)
                 if o.get("status") == "queued":
-                    o = dict(o)
-                    o["status"] = "cancelled"
-                    o["reason_code"] = "cancelled_on_restore"
-                    cancelled += 1
+                    cid = o.get("client_order_id")
+                    is_strategy = (
+                        o.get("origin") == "strategy"
+                        and isinstance(cid, str)
+                        and cid.startswith("strategy|")
+                        and len(cid) > len("strategy|"))
+                    if is_strategy:
+                        # P0-07: a queued STRATEGY order has a
+                        # deterministic content-bound identity - it
+                        # survives the restart (re-delivery replays).
+                        resumed += 1
+                    else:
+                        # C6: a queued MANUAL order is NEVER re-executed
+                        o["status"] = "cancelled"
+                        o["reason_code"] = "cancelled_on_restore"
+                        cancelled += 1
                 broker.orders[o["order_id"]] = o
-            broker.restored_from = {"path": os.path.basename(path),
-                                    "saved_at": data.get("saved_at"),
-                                    "queued_orders_cancelled": cancelled}
+            broker.restored_from = {
+                "path": os.path.basename(path),
+                "saved_at": data.get("saved_at"),
+                "queued_orders_cancelled": cancelled,
+                "strategy_orders_resumed": resumed}
             broker._audit("state_restored",
                           path=os.path.basename(path),
                           saved_at=data.get("saved_at"),
-                          queued_orders_cancelled=cancelled)
+                          queued_orders_cancelled=cancelled,
+                          strategy_orders_resumed=resumed)
             # C7: reconcile immediately after restore - a tampered file
             # surfaces as a breach that blocks new exposure
             broker.reconcile()
@@ -1146,6 +1684,14 @@ class PaperBroker:
                 p["qty"] * self._last_px_or_avg(s)
                 for s, p in self.positions.items()), 8)
 
+    def _update_peak_equity(self) -> float:
+        """P0-11: advance the paper account's own high-water mark."""
+        with self._lock:
+            eq = self.equity()
+            if eq > self.peak_equity:
+                self.peak_equity = eq
+            return self.peak_equity
+
     def state(self) -> dict:
         with self._lock:
             return {
@@ -1155,6 +1701,10 @@ class PaperBroker:
                          "broker; costs are ASSUMED models from config"),
                 "cash": round(self.cash, 8),
                 "equity": self.equity(),
+                "peak_equity": round(self.peak_equity, 8),
+                "drawdown_pct": round(
+                    (self.equity() / self.peak_equity - 1.0) * 100.0, 6)
+                if self.peak_equity > 0 else 0.0,
                 "initial_cash": self.initial_cash,
                 "positions": {s: dict(p) for s, p in
                               self.positions.items() if p.get("qty")},
@@ -1168,6 +1718,12 @@ class PaperBroker:
                 "kill_switch": dict(self.kill_switch),
                 "reconciliation": dict(self.reconciliation),
                 "persistence_ok": self.persistence_ok,
+                "persistence_error": self.persistence_error,
+                # P0-03: visible protection state for every open position
+                "stop_monitoring": {
+                    s: ("monitored" if p.get("stop_price") is not None
+                        else "unprotected")
+                    for s, p in self.positions.items() if p.get("qty")},
                 "session_order_counts": dict(self.session_order_counts),
                 "session_ids": {s: self._session_id(s)
                                 for s in self.symbols},

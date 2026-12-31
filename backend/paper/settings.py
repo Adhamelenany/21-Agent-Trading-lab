@@ -359,8 +359,9 @@ def _deliver_pending_orders(engine, broker, pending_map):
         if broker is None or sym not in broker.symbols:
             skipped += 1
             results.append({"event_id": eid, "symbol": sym,
-                            "status": "skipped",
-                            "reason_code": "unknown_symbol"})
+                            "order_id": None, "status": "skipped",
+                            "reason_code": "unknown_symbol",
+                            "fingerprint": None, "committed": False})
             _outbox_close(engine, eid, "rejected", "unknown_symbol")
             continue
         _outbox_record(engine, sym, queued)
@@ -370,7 +371,8 @@ def _deliver_pending_orders(engine, broker, pending_map):
             # nothing to execute, no fill, no ledger event (P0-01).
             no_op += 1
             results.append({"event_id": eid, "symbol": sym,
-                            "status": "no_op", "reason_code": reason,
+                            "order_id": None, "status": "no_op",
+                            "reason_code": reason, "fingerprint": None,
                             "committed": True})
             _outbox_close(engine, eid, "delivered", reason)
             continue
@@ -389,9 +391,11 @@ def _deliver_pending_orders(engine, broker, pending_map):
                 # auditable conflict, never a silent swallow (P0-08).
                 conflict += 1
                 results.append({
-                    "event_id": eid, "symbol": sym, "status": "conflict",
+                    "event_id": eid, "symbol": sym, "order_id": None,
+                    "status": "conflict",
                     "reason_code": "idempotency_key_conflict",
-                    "fingerprint": intent_fingerprint(intent)})
+                    "fingerprint": intent_fingerprint(intent),
+                    "committed": False})
                 _outbox_close(engine, eid, "rejected",
                               "idempotency_key_conflict")
             else:
@@ -406,8 +410,10 @@ def _deliver_pending_orders(engine, broker, pending_map):
                         break
                 skipped += 1
                 results.append({"event_id": eid, "symbol": sym,
-                                "status": "skipped",
+                                "order_id": None, "status": "skipped",
                                 "reason_code": reason_code,
+                                "fingerprint": intent_fingerprint(intent),
+                                "committed": False,
                                 "detail": msg[:200]})
                 # P0-07: a durability failure is TRANSIENT (the order
                 # never existed - the client id was never burned): the
@@ -583,30 +589,36 @@ def resume_strategy_deliveries(engine, broker):
 
 
 def sync_engine_portfolio_from_paper(engine, broker):
-    """P0-02: in paper mode the PAPER account is the ACCOUNT OF RECORD.
+    """P0-02/P0-11: in paper mode the PAPER account is the ACCOUNT OF RECORD.
 
     Before every strategy decision, the engine's DECISION portfolio is
     updated from the broker's committed state - cash, per-symbol
-    positions (qty, average entry), the stop state and the last marks -
-    so the risk manager sizes and gates against the account that
-    actually executes, never a stale simulator copy. The sync is
-    DECLARED: the report lists every divergence it corrected.
+    positions (qty, average entry), the stop state, the last marks,
+    equity, the PEAK-EQUITY high-water mark, drawdown and the circuit
+    breaker state - so the risk manager sizes and gates against the
+    account that actually executes, never a stale simulator copy. The
+    sync is DECLARED: the report lists every divergence it corrected.
 
-    Semantics that stay engine-side (documented): the equity curve, the
-    peak-equity breaker watermark and the engine's own trade ledger are
-    strategy-level state - in paper mode the PAPER ledger is the
-    financial record of truth; the engine ledger is a scratch record of
-    its own (identically priced) fills that the next sync overwrites in
-    the decision inputs."""
+    P0-11 policy (single declared source of financial truth): in paper
+    mode the paper account's equity/peak/drawdown drive the breaker.
+    The engine keeps no competing watermark - its peak_equity and
+    breaker_tripped are overwritten from the paper account here, and
+    the engine's own trade ledger is a scratch record of identically
+    priced fills."""
     from datetime import datetime, timezone
     pf = engine.agents["portfolio"]
     report = {
         "policy": ("paper account of record: the engine decision "
-                   "portfolio is updated from the committed PAPER state "
-                   "before every strategy decision (P0-02)"),
+                   "portfolio (cash, positions, equity, peak equity, "
+                   "drawdown, breaker state) is updated from the "
+                   "committed PAPER account before every strategy "
+                   "decision (P0-02/P0-11)"),
         "synced_at": datetime.now(timezone.utc).isoformat(),
         "divergences": [],
         "cash_engine_before": round(float(pf.cash), 8),
+        "equity_engine_before": round(float(pf.equity_value()), 8),
+        "peak_engine_before": round(float(pf.peak_equity), 8),
+        "breaker_engine_before": bool(pf.breaker_tripped),
     }
     if broker is None:
         report["policy"] = "paper disabled - no account of record"
@@ -659,6 +671,45 @@ def sync_engine_portfolio_from_paper(engine, broker):
         rec = broker.last_final_bar.get(sym)
         if rec and rec.get("final"):
             pf.last_price[sym] = float(rec["close"])
+    # ---- P0-11: equity / peak equity / drawdown / breaker state -----
+    # The paper account is authoritative for ALL FOUR. The engine's
+    # equity is re-derived from the synced cash/positions/marks and the
+    # paper peak-equity watermark; the engine never keeps a competing
+    # (stale or higher) watermark that could mask a paper drawdown.
+    paper_equity = round(float(broker.equity()), 8)
+    paper_peak = round(max(float(getattr(broker, "peak_equity",
+                                          paper_equity)), paper_equity), 8)
+    engine_equity_after = round(float(pf.equity_value()), 8)
+    if abs(engine_equity_after - paper_equity) > 1e-6:
+        report["divergences"].append(
+            {"field": "equity", "engine": engine_equity_after,
+             "paper": paper_equity})
+    old_peak = float(pf.peak_equity)
+    if abs(old_peak - paper_peak) > 1e-9:
+        report["divergences"].append(
+            {"field": "peak_equity", "engine": round(old_peak, 8),
+             "paper": paper_peak})
+    pf.peak_equity = paper_peak
+    max_dd = float(getattr(engine.config, "max_drawdown_pct", 0.10))
+    dd = (paper_equity / paper_peak - 1.0) if paper_peak > 0 else 0.0
+    breaker_before = bool(pf.breaker_tripped)
+    tripped = breaker_before
+    # same hysteresis as PortfolioAgent.breaker_active: trip at the
+    # limit, release only after recovering half of the drawdown
+    if not tripped and dd <= -max_dd:
+        tripped = True
+    elif tripped and dd >= -max_dd / 2.0:
+        tripped = False
+    pf.breaker_tripped = tripped
+    if tripped != breaker_before:
+        report["divergences"].append(
+            {"field": "breaker_tripped", "engine": breaker_before,
+             "paper": tripped})
+    report["equity"] = paper_equity
+    report["equity_after"] = engine_equity_after
+    report["peak_equity"] = paper_peak
+    report["drawdown"] = round(dd, 8)
+    report["breaker_tripped"] = tripped
     report["positions_after"] = {
         s: round(float(p.get("qty", 0.0)), 8)
         for s, p in pf.positions.items()}

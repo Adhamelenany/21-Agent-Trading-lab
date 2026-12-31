@@ -776,7 +776,7 @@ def test_rc12_no_hardcoded_live_in_the_engine_run_path():
                 "backend/engine/pipeline.py",
                 "backend/engine/agents/agent_17_risk.py",
                 "backend/engine/agents/agent_19_execution.py"):
-        with open(os.path.join(root, rel)) as f:
+        with open(os.path.join(root, rel), encoding="utf-8") as f:
             src = f.read()
         assert '"execution_mode": "live"' not in src, rel
         assert 'execution_mode": "live"' not in src, rel

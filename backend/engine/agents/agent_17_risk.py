@@ -58,6 +58,33 @@ from ..base_agent import BaseAgent
 from ..contracts import CONFLICT_ORDER
 
 
+def _parse_utc_instant(value):
+    """Canonical UTC-aware instant parser (v1.7 R4-01).
+
+    Accepts ISO-8601 strings (Z / explicit offsets / naive = UTC), pandas
+    Timestamps and datetimes; returns an aware UTC datetime or None.
+    Comparison is always between INSTANTS, never raw strings."""
+    if value is None:
+        return None
+    try:
+        if isinstance(value, pd.Timestamp):
+            dt = value.to_pydatetime()
+        elif isinstance(value, datetime):
+            dt = value
+        else:
+            s = str(value).strip()
+            if not s:
+                return None
+            if s.endswith(("Z", "z")):
+                s = s[:-1] + "+00:00"
+            dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
 class RiskManagerAgent(BaseAgent):
     id = "risk_manager"
     name = "Risk Manager"
@@ -65,8 +92,13 @@ class RiskManagerAgent(BaseAgent):
     description = ("Staged risk decision: gates classify entry/increase vs "
                    "reduce/close; close and trim always pass; breaker flattens.")
 
+    # v1.7 R4-02/R4-03: the stop model version stamped on every stop fact.
+    STOP_MODEL_VERSION = "v1.7-stop-model"
+
     # ------------------------------------------------------------
     # v1.6 (Handoff P1-02 / R4): THE horizon-aware stop distance.
+    # v1.7 R4-02: fail-closed term states (valid/invalid/unavailable)
+    # and explicit facts; no silent 1e-9 floor.
     # ------------------------------------------------------------
     def _horizon_stop_ratio(self, ctx, bars, price, vol):
         """The single stop distance used by BOTH position sizing AND the
@@ -83,57 +115,126 @@ class RiskManagerAgent(BaseAgent):
         - atr_pct: atr_stop_mult * ATR(price units) / price - the ATR is
           converted to a ratio before comparison (0 disables the term).
 
+        v1.7 R4-02 (fail-closed): each term carries an EXPLICIT state.
+        An unavailable/invalid term is recorded as a fact, never replaced
+        by a tiny synthetic floor. When NO term is available the model
+        returns (None, "stop_model_unavailable", facts) and the Risk
+        Manager refuses NEW exposure (reduce/close stay possible).
+
         A stop is NEVER a promise that the loss is bounded: gaps,
-          slippage and liquidity can make the realized loss larger (the
+        slippage and liquidity can make the realized loss larger (the
         execution side fills a gap-through at the OPEN - the worst
         executable price - and applies the stop slippage multiplier).
-        Returns (stop_ratio, basis, facts)."""
+        Returns (stop_ratio_or_None, basis, facts)."""
         import math
         cfg = self.config
         h = int(getattr(cfg, "stop_horizon_bars", 1) or 1)
         mult = float(getattr(cfg, "stop_vol_mult", 2.0))
         atr_mult = float(getattr(cfg, "atr_stop_mult", 0.0))
-        facts = {"stop_horizon_bars": h, "stop_vol_mult": mult,
-                 "atr_stop_mult": atr_mult, "terms": {}}
+        facts = {
+            "stop_unit": "price_ratio",
+            "model_version": self.STOP_MODEL_VERSION,
+            "stop_horizon_bars": h,
+            "stop_vol_mult": mult,
+            "atr_stop_mult": atr_mult,
+            "terms": {},
+            "indep_scaled_vol_state": "unavailable",
+            "realized_horizon_vol_state": "unavailable",
+            "atr_state": "atr_unavailable",
+        }
         terms = []
-        sigma = float(vol)
+        # ---- term 1: independence-scaled sigma_1 -------------------
+        try:
+            sigma = float(vol)
+        except Exception:
+            sigma = float("nan")
         if math.isfinite(sigma) and sigma > 0:
+            facts["indep_scaled_vol_state"] = "valid"
             terms.append(("indep_scaled_vol", mult * sigma * math.sqrt(h)))
-        if h > 1 and bars is not None and len(bars) > h + 1:
+        else:
+            facts["indep_scaled_vol_state"] = "invalid"
+        # ---- term 2: realized horizon volatility -------------------
+        if bars is not None and len(bars) > h + 1:
             try:
                 hret = bars["close"].pct_change(h).dropna()
                 if len(hret) >= 2:
                     realized = float(hret.std())
                     if math.isfinite(realized) and realized > 0:
+                        facts["realized_horizon_vol_state"] = "valid"
                         terms.append(("realized_horizon_vol",
                                        mult * realized))
+                    else:
+                        facts["realized_horizon_vol_state"] = "invalid"
+                else:
+                    facts["realized_horizon_vol_state"] = "invalid"
             except Exception:
-                pass
-        if atr_mult > 0 and bars is not None and len(bars) >= 2 \
-                and price is not None and math.isfinite(float(price)) \
-                and float(price) > 0:
+                facts["realized_horizon_vol_state"] = "unavailable"
+        else:
+            facts["realized_horizon_vol_state"] = "unavailable"
+        # ---- term 3: ATR(14) converted to a price ratio ------------
+        if atr_mult <= 0:
+            facts["atr_state"] = "atr_disabled"
+        elif bars is None or len(bars) < 14:
+            facts["atr_state"] = "atr_unavailable"
+        elif price is None or not math.isfinite(float(price)) \
+                or float(price) <= 0:
+            facts["atr_state"] = "atr_invalid"
+        else:
             try:
                 from ..indicators import atr as _atr
                 a = float(_atr(bars, n=14).iloc[-1])
                 if math.isfinite(a) and a > 0:
+                    facts["atr_state"] = "valid"
                     terms.append(("atr_pct", atr_mult * a / float(price)))
+                else:
+                    facts["atr_state"] = "atr_invalid"
             except Exception:
-                pass
+                facts["atr_state"] = "atr_invalid"
         for name, val in terms:
             facts["terms"][name] = float(val)
         if not terms:
-            # every measure unavailable -> degenerate floor (the order is
-            # still sized honestly: notional ~ 0 at this stop)
-            return 1e-9, "unavailable_floor", facts
+            # every measure unavailable/invalid -> fail CLOSED (v1.7)
+            facts["stop_basis"] = "stop_model_unavailable"
+            return None, "stop_model_unavailable", facts
         basis, ratio = max(terms, key=lambda t: t[1])
+        facts["stop_basis"] = basis
         return float(ratio), basis, facts
 
     def _bars_held(self, ctx, pf, sym):
-        """v1.6 R4: the position's age in bars (None when unknown)."""
+        """v1.6 R4 / v1.7 R4-01: the position's age in COMMITTED bars.
+
+        Counts the bars in the served history STRICTLY AFTER the entry
+        bar's timestamp (an instant comparison: gaps, weekends and
+        mixed timezone offsets are handled honestly). When the entry
+        bar predates the served window the count is a LOWER BOUND over
+        the window. Legacy states without entry_bar_ts fall back to the
+        wall-clock estimate from entry_time. None = age unprovable
+        (the discretionary exit is then allowed - never trapped)."""
         try:
             pos = pf.positions.get(sym) or {}
+        except Exception:
+            pos = {}
+        bars = ctx.get("bars")
+        entry_bar_ts = pos.get("entry_bar_ts")
+        if entry_bar_ts is not None and bars is not None and len(bars) > 0:
+            try:
+                entry_dt = _parse_utc_instant(entry_bar_ts)
+                if entry_dt is None:
+                    return None
+                count = 0
+                for ix in bars.index:
+                    dt = _parse_utc_instant(ix)
+                    if dt is not None and dt > entry_dt:
+                        count += 1
+                return float(count)
+            except Exception:
+                return None
+        # legacy fallback (no committed-bar identity on the position)
+        try:
             entry_ts = pos.get("entry_time")
-            cur_ts = ctx.get("bar_ts") or ctx.get("time")
+            cur_ts = (ctx.get("bar_ts") or ctx.get("time")
+                      or (bars.index[-1] if bars is not None and len(bars)
+                          else None))
             if not entry_ts or not cur_ts:
                 return None
             delta = (pd.Timestamp(cur_ts) - pd.Timestamp(entry_ts))
@@ -147,19 +248,46 @@ class RiskManagerAgent(BaseAgent):
         agents = ctx["agents"]
         pf = agents["portfolio"]
         sym = ctx["symbol"]
-        bar = ctx["bars"].iloc[-1]
+        bars_in = ctx.get("bars")
+        if bars_in is None or len(bars_in) == 0:
+            # v1.7 P0-04: an empty history is a LOUD refusal (fail-closed),
+            # never a crash and never a silently sized position.
+            code = "bars_empty"
+            out = {"agent": "risk_manager",
+                   "decision_refused": True,
+                   "refusal_code": code,
+                   "order": None,
+                   "action": "REFUSED",
+                   "reason": "empty bar history - refusing the decision "
+                             "(fail-closed stop model, no price evidence)",
+                   "allow_new_entry": False, "allow_increase": False,
+                   "allow_reduce": False, "allow_close": False,
+                   "allow_reverse": False,
+                   "requested_target": None, "approved_target": None,
+                   "block_reasons": [code], "trace": []}
+            ctx["order_result"] = out
+            return out
+        bar = bars_in.iloc[-1]
         price = float(bar["close"])
         # v1.4: the fusion score is signal_strength (abs(score) is agreement,
         # not probability); the legacy "confidence" key stays mirrored.
         conf = float(sig.get("signal_strength", sig.get("confidence", 0.0)))
         direction = sig.get("direction", "neutral")
         vol = float(ctx["features"]["vol20"])
-        # v1.6 R4: the horizon-aware stop distance - ONE value for sizing
-        # AND for the order's stop_dist (Execution anchors stop_price at
-        # the fill with the SAME ratio).
-        stop_dist, stop_basis, stop_facts = self._horizon_stop_ratio(
-            ctx, ctx.get("bars"), price, vol)
-        stop_dist = max(float(stop_dist), 1e-9)
+        # v1.6 R4 / v1.7 P0-04+R4-02+R4-04: the horizon-aware stop distance.
+        # A failed stop model NEVER produces a synthetic 1e-9 floor: the
+        # ratio is None and a block reason is declared.
+        stop_ratio, stop_basis, stop_model_facts = self._horizon_stop_ratio(
+            ctx, bars_in, price, vol)
+        stop_facts = dict(stop_model_facts)
+        stop_facts["terms"] = dict(stop_model_facts.get("terms", {}))
+        stop_facts["stop_ratio"] = stop_ratio
+        stop_facts["stop_basis"] = stop_basis
+        stop_model_ok = stop_ratio is not None
+        stop_dist = float(stop_ratio) if stop_model_ok else 0.0
+        stop_ratio_max = float(getattr(self.config, "stop_ratio_max", 0.5))
+        stop_ratio_too_wide = bool(
+            stop_model_ok and stop_dist > stop_ratio_max)
         # spec 6.5: honest name - this is a ONE-BAR parametric loss proxy,
         # not a daily VaR (vol20 is per-bar sigma). ES/CVaR at ~97.5% for
         # a normal tail sits at 2.33 sigma of the same horizon.
@@ -284,7 +412,9 @@ class RiskManagerAgent(BaseAgent):
                    "allow_reduce": True, "allow_close": True,
                    "allow_reverse": False,
                    "requested_target": None, "approved_target": 0.0 if close else None,
-                   "block_reasons": ["circuit_breaker"], "trace": trace}
+                   "block_reasons": ["circuit_breaker"], "trace": trace,
+                   "stop_dist": round(stop_dist, 8) if stop_model_ok else None,
+                   "stop_basis": stop_basis, "stop_facts": stop_facts}
             ctx["order_result"] = out
             return out
 
@@ -298,6 +428,15 @@ class RiskManagerAgent(BaseAgent):
             else ("degraded" if dq.get("status") == "cleaned" else "ok"))
         conf_factor = 1.0
         block_reasons = []
+        # v1.7 P0-04/R4-04: the stop model gates NEW exposure only
+        # (allow_reduce / allow_close are NEVER affected).
+        if not stop_model_ok:
+            block_reasons.append("stop_model_unavailable")
+            trace.append("stop_model_unavailable:no_valid_term")
+        elif stop_ratio_too_wide:
+            block_reasons.append("stop_ratio_out_of_range")
+            trace.append(
+                f"stop_ratio_out_of_range:{stop_dist:.6g}>{stop_ratio_max:g}")
         if ctx.get("critical_failure"):
             block_reasons.append("critical_agent_failure")
         conflict = sig.get("conflict_level",
@@ -379,9 +518,17 @@ class RiskManagerAgent(BaseAgent):
         desired = current                          # default: no change
         requested = None
         if direction in ("long", "short") and conf >= 0.2:
-            notional = min(pf.equity * self.config.risk_per_trade / stop_dist,
-                           pf.equity * self.config.max_position_pct) \
-                * conf * conf_factor * size_factor
+            if stop_model_ok and not stop_ratio_too_wide:
+                notional = min(
+                    pf.equity * self.config.risk_per_trade / stop_dist,
+                    pf.equity * self.config.max_position_pct) \
+                    * conf * conf_factor * size_factor
+            else:
+                # the entry is REFUSED by the stop gate; still compute a
+                # bounded requested target for classification/audit (never
+                # divide by a zero/huge stop ratio)
+                notional = (pf.equity * self.config.max_position_pct
+                            * conf * conf_factor * size_factor)
             sign = 1.0 if direction == "long" else -1.0
             requested = sign * notional / price
         manual_close = bool(ctx.get("manual_close"))
@@ -458,8 +605,9 @@ class RiskManagerAgent(BaseAgent):
                        "approved_target": current,
                        "block_reasons": ["min_holding_bars"],
                        "trace": trace,
-                       "stop_dist": round(stop_dist, 8),
-                       "stop_basis": stop_basis}
+                       "stop_dist": (round(stop_dist, 8)
+                                     if stop_model_ok else None),
+                       "stop_basis": stop_basis, "stop_facts": stop_facts}
                 ctx["order_result"] = out
                 return out
 
@@ -485,7 +633,9 @@ class RiskManagerAgent(BaseAgent):
                    "allow_reverse": False,
                    "requested_target": requested,
                    "approved_target": None,
-                   "block_reasons": block_reasons, "trace": trace}
+                   "block_reasons": block_reasons, "trace": trace,
+                   "stop_dist": round(stop_dist, 8) if stop_model_ok else None,
+                   "stop_basis": stop_basis, "stop_facts": stop_facts}
             ctx["order_result"] = out
             return out
 
@@ -505,8 +655,11 @@ class RiskManagerAgent(BaseAgent):
                 target = desired
                 order = {"kind": "target", "symbol": sym,
                          "side": "buy" if target > 0 else "sell",
-                         "qty": round(target, 6), "ref_price": price,
-                         "stop_dist": stop_dist, "stop_basis": stop_basis}
+                         "qty": round(target, 6), "ref_price": price}
+                if stop_model_ok:
+                    order["stop_dist"] = stop_dist
+                    order["stop_basis"] = stop_basis
+                    order["stop_facts"] = stop_facts
             out = {"agent": "risk_manager",
                    "order": order,
                    "reason": (f"manual close under active gates"
@@ -529,7 +682,9 @@ class RiskManagerAgent(BaseAgent):
                    "allow_reverse": allow_reverse,
                    "requested_target": requested,
                    "approved_target": target,
-                   "block_reasons": block_reasons, "trace": trace}
+                   "block_reasons": block_reasons, "trace": trace,
+                   "stop_dist": round(stop_dist, 8) if stop_model_ok else None,
+                   "stop_basis": stop_basis, "stop_facts": stop_facts}
             ctx["order_result"] = out
             return out
 
@@ -558,7 +713,9 @@ class RiskManagerAgent(BaseAgent):
                        "allow_reduce": True, "allow_close": True,
                        "allow_reverse": False,
                        "requested_target": requested, "approved_target": None,
-                       "block_reasons": ["gross_exposure_cap"], "trace": trace}
+                       "block_reasons": ["gross_exposure_cap"], "trace": trace,
+                       "stop_dist": round(stop_dist, 8) if stop_model_ok else None,
+                       "stop_basis": stop_basis, "stop_facts": stop_facts}
                 ctx["order_result"] = out
                 return out
             if tgt_notional > cur_notional + room:
@@ -568,7 +725,8 @@ class RiskManagerAgent(BaseAgent):
                    "order": {"kind": "target", "symbol": sym,
                              "side": "buy" if desired > 0 else "sell",
                              "qty": round(desired, 6), "ref_price": price,
-                             "stop_dist": stop_dist, "stop_basis": stop_basis},
+                             "stop_dist": stop_dist, "stop_basis": stop_basis,
+                             "stop_facts": stop_facts},
                    "reason": f"{direction} strength={conf:.2f} risk={self.config.risk_per_trade:.1%}",
                    "var_1d": round(one_bar_loss, 2),
                    "one_bar_parametric_loss_proxy": round(one_bar_loss, 2),
@@ -585,7 +743,9 @@ class RiskManagerAgent(BaseAgent):
                    "allow_reverse": True,
                    "requested_target": requested,
                    "approved_target": desired,
-                   "block_reasons": [], "trace": trace}
+                   "block_reasons": [], "trace": trace,
+                   "stop_dist": round(stop_dist, 8), "stop_basis": stop_basis,
+                   "stop_facts": stop_facts}
             ctx["order_result"] = out
             return out
 
@@ -615,7 +775,9 @@ class RiskManagerAgent(BaseAgent):
                        "allow_reduce": True, "allow_close": True,
                        "allow_reverse": False,
                        "requested_target": requested, "approved_target": None,
-                       "block_reasons": ["gross_exposure_cap"], "trace": trace}
+                       "block_reasons": ["gross_exposure_cap"], "trace": trace,
+                       "stop_dist": round(stop_dist, 8) if stop_model_ok else None,
+                       "stop_basis": stop_basis, "stop_facts": stop_facts}
                 ctx["order_result"] = out
                 return out
             if tgt_notional > cur_notional + room:
@@ -625,7 +787,8 @@ class RiskManagerAgent(BaseAgent):
                    "order": {"kind": "target", "symbol": sym,
                              "side": "buy" if desired > 0 else "sell",
                              "qty": round(desired, 6), "ref_price": price,
-                             "stop_dist": stop_dist, "stop_basis": stop_basis},
+                             "stop_dist": stop_dist, "stop_basis": stop_basis,
+                             "stop_facts": stop_facts},
                    "reason": f"{direction} strength={conf:.2f} risk={self.config.risk_per_trade:.1%}",
                    "var_1d": round(one_bar_loss, 2),
                    "one_bar_parametric_loss_proxy": round(one_bar_loss, 2),
@@ -642,7 +805,9 @@ class RiskManagerAgent(BaseAgent):
                    "allow_reverse": True,
                    "requested_target": requested,
                    "approved_target": desired,
-                   "block_reasons": [], "trace": trace}
+                   "block_reasons": [], "trace": trace,
+                   "stop_dist": round(stop_dist, 8), "stop_basis": stop_basis,
+                   "stop_facts": stop_facts}
             ctx["order_result"] = out
             return out
 
@@ -667,6 +832,8 @@ class RiskManagerAgent(BaseAgent):
                "allow_reverse": allow_reverse,
                "requested_target": requested,
                "approved_target": None,
-               "block_reasons": block_reasons, "trace": trace}
+               "block_reasons": block_reasons, "trace": trace,
+               "stop_dist": round(stop_dist, 8) if stop_model_ok else None,
+               "stop_basis": stop_basis, "stop_facts": stop_facts}
         ctx["order_result"] = out
         return out

@@ -209,13 +209,26 @@ def test_paper_kill_and_reconcile_and_audit(client):
 def test_api_key_enforcement_with_envelope():
     eng = build_engine(EngineConfig(persist_path="", api_key="secret123"))
     c = TestClient(create_app(eng))
+    # SEC-01: GET /api/health is public (returns minimal info when auth enabled)
+    assert c.get("/api/health").status_code == 200   # GET stays open
+    h = c.get("/api/health").json()
+    assert h["status"] in ("healthy", "degraded", "critical")
+    assert "public" in h  # marked public when auth enabled
+    # SEC-01: other GET endpoints require auth when key is set
+    assert c.get("/api/state").status_code == 401
+    assert c.get("/api/paper/state").status_code == 401
+    # POST requires auth
     assert c.post("/api/cycles/1").status_code == 401
     assert c.post("/api/cycles/1").json()["error"]["code"] == "unauthorized"
     wrong = c.post("/api/cycles/1", headers={"X-API-Key": "nope"})
     assert wrong.status_code == 401
     ok = c.post("/api/cycles/1", headers={"X-API-Key": "secret123"})
     assert ok.status_code == 200
-    assert c.get("/api/health").status_code == 200   # GET stays open
+    # Authenticated GET works with correct key
+    s = c.get("/api/state", headers={"X-API-Key": "secret123"})
+    assert s.status_code == 200
+    p = c.get("/api/paper/state", headers={"X-API-Key": "secret123"})
+    assert p.status_code == 200
 
 
 def test_network_exposure_guard():

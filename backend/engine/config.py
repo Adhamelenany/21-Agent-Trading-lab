@@ -364,11 +364,12 @@ class EngineConfig:
         if isinstance(self.stop_ratio_max, bool) or \
                 not isinstance(self.stop_ratio_max, (int, float)) or \
                 not _m.isfinite(float(self.stop_ratio_max)) or \
-                not (0.0 < float(self.stop_ratio_max) <= 1.0):
+                not (0.0 < float(self.stop_ratio_max) <= 0.5):
             raise ValueError(
-                f"stop_ratio_max must be a finite ratio in (0, 1], got "
+                f"stop_ratio_max must be a finite ratio in (0, 0.5], got "
                 f"{self.stop_ratio_max!r} (an upper bound outside this "
-                "range cannot produce a valid stop price)")
+                "range cannot produce a valid stop price; the hard cap "
+                "is 0.5 - half the entry price)")
         if isinstance(self.min_holding_bars, bool) or \
                 not isinstance(self.min_holding_bars, int) or \
                 self.min_holding_bars < 0:
