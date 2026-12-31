@@ -11,8 +11,11 @@ real trading transport:
   ReconciliationRequired (manual resolution required)
 
 Hard rules implemented here:
-- Demo only: a transport whose endpoint is not ``demo://`` is refused at
-  construction; a real endpoint can never be configured in this build.
+- Demo only: a transport whose endpoint is not demo-scoped
+  (``demo://``, ``demo-http://``, ``demo-https://``) is refused at
+  construction; a real endpoint can never be configured in this build
+  (the in-memory and the real-socket sandbox transports are BOTH
+  demo - Gate B v1.9 completes the wire, not the scope).
 - If the transport times out on submit the order is ``Unknown`` and is
   queried/reconciled - a timeout is NEVER treated as "broker did not
   receive the order".
@@ -69,6 +72,13 @@ def _fingerprint(intent):
                         else round(float(intent["limit_price"]), 10)),
         "reduce_only": bool(intent.get("reduce_only", False)),
         "time_in_force": intent.get("time_in_force", "day"),
+        # v1.9 (Gate B): the stop contract is execution-meaningful -
+        # a changed stop on the same client_order_id is a CONTENT
+        # change and must be a loud idempotency_key_conflict, never a
+        # silent replay of the unprotected original.
+        "stop_dist": (None if intent.get("stop_dist") is None
+                      else round(float(intent["stop_dist"]), 10)),
+        "stop_basis": intent.get("stop_basis"),
     }
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True,
@@ -108,6 +118,10 @@ class InMemoryDemoTransport:
                     "qty": float(order["qty"]),
                     "order_type": order.get("order_type", "market"),
                     "limit_price": order.get("limit_price"),
+                    # v1.9 (Gate B): the stop contract is part of the
+                    # broker-side order record (carried in the payload)
+                    "stop_dist": order.get("stop_dist"),
+                    "stop_basis": order.get("stop_basis"),
                     "status": "Accepted",
                     "filled_qty": 0.0,
                     "avg_fill_price": 0.0,
@@ -209,15 +223,31 @@ class InMemoryDemoTransport:
 
 
 class DemoBrokerAdapter:
-    """Demo-only broker adapter (Phase E) - never a real transport."""
+    """Demo-only broker adapter (Phase E) - never a real transport.
+
+    v1.9 (Gate B / P0-06 close-out):
+    - a REAL-socket sandbox transport (demo-http://) is now accepted -
+      still demo-scoped, real endpoints stay refused;
+    - the durability contract is honest and fail-closed: ``_persist``
+      latches ``persistence_ok``, every mutating call reports
+      ``durable``, and while the adapter cannot durably record its
+      state NO new order is sent to the broker (an accepted-but-
+      unrecorded external order is the worst outcome);
+    - the stop contract (stop_dist/stop_basis) travels end-to-end:
+      validated, bound in the idempotency fingerprint, carried in the
+      transport payload and stored on the order record.
+    """
+
+    _DEMO_ENDPOINT_PREFIXES = ("demo://", "demo-http://", "demo-https://")
 
     def __init__(self, transport, *, symbols=None, state_path="",
                  account_id="demo-account"):
         endpoint = str(getattr(transport, "endpoint", "demo://unknown"))
-        if not endpoint.startswith("demo://"):
+        if not endpoint.startswith(self._DEMO_ENDPOINT_PREFIXES):
             raise PermissionError(
                 "live real endpoints are refused in this build - the "
-                "demo adapter only accepts a demo:// transport")
+                "demo adapter only accepts a demo-scoped transport "
+                "(demo://, demo-http:// or demo-https://)")
         self.transport = transport
         self.symbols = list(symbols or [])
         self.state_path = str(state_path or "")
@@ -226,6 +256,8 @@ class DemoBrokerAdapter:
         self.orders = {}
         self.processed_client_ids = {}
         self.audit = []
+        self.persistence_ok = True          # v1.9: durability latch
+        self.persistence_error = None
         self.kill_switch = {"active": False, "activated_at": None,
                             "operator": None, "reason": None}
         self.restored_from = None
@@ -243,20 +275,33 @@ class DemoBrokerAdapter:
             return False
 
     def activate_kill_switch(self, operator="unknown", reason="not given"):
+        """v1.9 (P0-06 close-out): the switch ALWAYS latches in memory
+        first (the safe direction), but the return value states
+        honestly whether that activation is DURABLE - the same
+        contract as the PaperBroker."""
         with self._lock:
             self.kill_switch = {"active": True, "activated_at": _utcnow(),
                                 "operator": str(operator)[:80],
                                 "reason": str(reason)[:300]}
-            self._audit("kill_switch_activated", operator=operator)
-            self._persist()
+            self._audit("kill_switch_activated", operator=operator,
+                        reason=reason)
+            persisted = self._persist()
+            return {"active": True, "persisted": persisted,
+                    "persistence_ok": self.persistence_ok}
 
     def deactivate_kill_switch(self, operator="unknown", reason="not given"):
+        """v1.9 (P0-06 close-out): an unpersisted CLEAR leaves the
+        durable switch ACTIVE - after a restart the account comes
+        back SAFE (active). The return value says so."""
         with self._lock:
             self.kill_switch = {"active": False, "activated_at": None,
                                 "operator": str(operator)[:80],
                                 "reason": str(reason)[:300]}
-            self._audit("kill_switch_cleared", operator=operator)
-            self._persist()
+            self._audit("kill_switch_cleared", operator=operator,
+                        reason=reason)
+            persisted = self._persist()
+            return {"active": False, "persisted": persisted,
+                    "persistence_ok": self.persistence_ok}
 
     # ------------------------------------------------------------------
     def submit_intent(self, intent):
@@ -280,6 +325,22 @@ class DemoBrokerAdapter:
         if intent.get("api_key") or intent.get("secret"):
             raise LiveAdapterError(
                 "credentials must never travel in an order intent")
+        # v1.9 (Gate B): the stop contract - the SAME validation the
+        # PaperBroker applies (stop_dist a positive finite ratio,
+        # stop_basis a short label). It is bound in the fingerprint,
+        # carried in the transport payload and stored on the order.
+        stop_dist = intent.get("stop_dist")
+        if stop_dist is not None:
+            if isinstance(stop_dist, bool) \
+                    or not isinstance(stop_dist, (int, float)) \
+                    or not math.isfinite(float(stop_dist)) \
+                    or float(stop_dist) <= 0:
+                raise LiveAdapterError(
+                    "stop_dist must be a positive finite price ratio")
+            stop_dist = float(stop_dist)
+        stop_basis = intent.get("stop_basis")
+        if stop_basis is not None:
+            stop_basis = str(stop_basis)[:64]
         fp = _fingerprint(intent)
         with self._lock:
             prev = self.processed_client_ids.get(cid)
@@ -290,10 +351,22 @@ class DemoBrokerAdapter:
                     raise LiveAdapterError(
                         "idempotency_key_conflict: same client_order_id "
                         "with different content")
-                return {"**replayed**": True,
-                        **copy.deepcopy(self.orders[prev["order_id"]]),
-                        "status": self.orders[prev["order_id"]]["status"],
-                        "replayed": True}
+                replayed = copy.deepcopy(self.orders[prev["order_id"]])
+                replayed["replayed"] = True
+                replayed["durable"] = self.persistence_ok
+                return replayed
+            # v1.9 (P0-06 close-out): fail-closed durability - while
+            # the adapter cannot durably record its state NO new order
+            # is sent to the broker (an accepted-but-unrecorded
+            # external order is the worst outcome). Replays above stay
+            # available - they are read-only queries of what happened.
+            if not self.persistence_ok:
+                self._audit("order_refused", client_order_id=cid,
+                            reason_code="durability_failure")
+                raise LiveAdapterError(
+                    "durability_failure: the adapter cannot durably "
+                    "record its state - fix persistence before "
+                    "submitting new orders")
             if self.kill_switch.get("active"):
                 order = {
                     "order_id": f"LD-{len(self.orders) + 1:06d}",
@@ -301,6 +374,7 @@ class DemoBrokerAdapter:
                     "qty": float(qty),
                     "order_type": intent.get("order_type", "market"),
                     "limit_price": intent.get("limit_price"),
+                    "stop_dist": stop_dist, "stop_basis": stop_basis,
                     "status": "Rejected",
                     "reason_code": "kill_switch_active",
                     "filled_qty": 0.0, "avg_fill_price": 0.0,
@@ -311,14 +385,17 @@ class DemoBrokerAdapter:
                     "order_id": order["order_id"], "fingerprint": fp}
                 self._audit("order_rejected", client_order_id=cid,
                             reason_code="kill_switch_active")
-                self._persist()
-                return copy.deepcopy(order)
+                persisted = self._persist()
+                out = copy.deepcopy(order)
+                out["durable"] = persisted
+                return out
             order = {
                 "order_id": f"LD-{len(self.orders) + 1:06d}",
                 "client_order_id": cid, "symbol": symbol, "side": side,
                 "qty": float(qty),
                 "order_type": intent.get("order_type", "market"),
                 "limit_price": intent.get("limit_price"),
+                "stop_dist": stop_dist, "stop_basis": stop_basis,
                 "status": "Created", "filled_qty": 0.0,
                 "avg_fill_price": 0.0, "fills": [],
                 "reason_code": None, "broker_order_id": None,
@@ -334,6 +411,8 @@ class DemoBrokerAdapter:
                     "qty": float(qty),
                     "order_type": order["order_type"],
                     "limit_price": order["limit_price"],
+                    # v1.9 (Gate B): the stop contract rides the payload
+                    "stop_dist": stop_dist, "stop_basis": stop_basis,
                 })
             except DemoTimeout as exc:
                 # timeout after send: the broker MAY have received it -
@@ -346,8 +425,10 @@ class DemoBrokerAdapter:
                     "order_id": order["order_id"], "fingerprint": fp}
                 self._audit("order_unknown", order_id=order["order_id"],
                             client_order_id=cid, reason="submit_timeout")
-                self._persist()
-                return copy.deepcopy(order)
+                persisted = self._persist()
+                out = copy.deepcopy(order)
+                out["durable"] = persisted
+                return out
             self.processed_client_ids[cid] = {
                 "order_id": order["order_id"], "fingerprint": fp}
             if res is None:
@@ -357,14 +438,18 @@ class DemoBrokerAdapter:
                 self._audit("order_unknown", order_id=order["order_id"],
                             client_order_id=cid,
                             reason="submit_response_lost")
-                self._persist()
-                return copy.deepcopy(order)
+                persisted = self._persist()
+                out = copy.deepcopy(order)
+                out["durable"] = persisted
+                return out
             self._apply_transport_state(order, res)
             self._audit("order_submitted", order_id=order["order_id"],
                         broker_order_id=order.get("broker_order_id"),
                         status=order["status"])
-            self._persist()
-            return copy.deepcopy(order)
+            persisted = self._persist()
+            out = copy.deepcopy(order)
+            out["durable"] = persisted
+            return out
 
     def _apply_transport_state(self, order, state):
         order["broker_order_id"] = state.get("broker_order_id")
@@ -400,8 +485,11 @@ class DemoBrokerAdapter:
                                 broker_order_id=order.get(
                                     "broker_order_id"))
                 out.append(copy.deepcopy(order))
+            persisted = True
             if out:
-                self._persist()
+                persisted = self._persist()
+                for o in out:
+                    o["durable"] = persisted
         return out
 
     def sync(self):
@@ -427,8 +515,11 @@ class DemoBrokerAdapter:
                                 order_id=order["order_id"],
                                 status=order["status"],
                                 filled_qty=order["filled_qty"])
+            persisted = True
             if changed:
-                self._persist()
+                persisted = self._persist()
+                for o in changed:
+                    o["durable"] = persisted
         return changed
 
     def cancel(self, order_id):
@@ -450,8 +541,10 @@ class DemoBrokerAdapter:
                 order["reason_code"] = "cancel_unconfirmed"
             self._audit("order_cancel", order_id=order_id,
                         status=order["status"])
-            self._persist()
-            return copy.deepcopy(order)
+            persisted = self._persist()
+            out = copy.deepcopy(order)
+            out["durable"] = persisted
+            return out
 
     def replace(self, order_id, *, qty=None, limit_price=None):
         with self._lock:
@@ -490,8 +583,10 @@ class DemoBrokerAdapter:
                 order["reason_code"] = "replace_unconfirmed"
             self._audit("order_replace", order_id=order_id,
                         changes=changes, status=order["status"])
-            self._persist()
-            return copy.deepcopy(order)
+            persisted = self._persist()
+            out = copy.deepcopy(order)
+            out["durable"] = persisted
+            return out
 
     def reconcile(self):
         """Compare the adapter's view with the demo broker snapshot."""
@@ -534,7 +629,10 @@ class DemoBrokerAdapter:
             if diffs:
                 self._audit("reconciliation_breach",
                             differences=len(diffs))
-                self._persist()
+                # v1.9 (P0-06 close-out): the breach save's RESULT is
+                # reported - a breach that could not be saved is a live
+                # safety fact, never a silent loss.
+                result["durable"] = self._persist()
             return result
 
     def state(self):
@@ -547,10 +645,13 @@ class DemoBrokerAdapter:
                          "real trading is gated off by "
                          "LIVE_TRADING_ALLOWED=False"),
                 "account_id": self.account_id,
+                "endpoint": str(getattr(self.transport, "endpoint", "")),
                 "orders": copy.deepcopy(list(self.orders.values())),
                 "open_orders": [o["order_id"] for o in self.orders.values()
                                 if o["status"] not in TERMINAL_STATES],
                 "kill_switch": dict(self.kill_switch),
+                "persistence_ok": self.persistence_ok,
+                "persistence_error": self.persistence_error,
                 "restored_from": self.restored_from,
                 "audit_count": len(self.audit),
             }
@@ -567,23 +668,50 @@ class DemoBrokerAdapter:
             "processed_client_ids": self.processed_client_ids,
             "audit": self.audit,
             "kill_switch": self.kill_switch,
-            "transport_snapshot": self.transport.snapshot(),
+            # v1.9 (Gate B): the broker-side snapshot is only embedded
+            # for an IN-PROCESS transport (that IS the broker). An HTTP
+            # sandbox broker owns its own durable state - persisting
+            # must not depend on a network round trip, and restore()
+            # never rehydrates an external transport from this file.
+            "transport_snapshot": self._transport_snapshot(),
         }
 
+    def _transport_snapshot(self):
+        if isinstance(self.transport, InMemoryDemoTransport):
+            return self.transport.snapshot()
+        return {"mode": "external",
+                "endpoint": str(getattr(self.transport, "endpoint", ""))}
+
     def _persist(self):
+        """v1.9 (P0-06 close-out): the honest durability contract - a
+        failure latches ``persistence_ok=False`` (new orders to the
+        broker are REFUSED until the write heals) and an audit event
+        records the degraded write; recovery latches it back."""
         if not self.state_path:
             return True
-        with self._lock:
-            payload = json.dumps(self._serializable(), indent=1)
-            os.makedirs(os.path.dirname(os.path.abspath(self.state_path))
-                        or ".", exist_ok=True)
-            tmp = self.state_path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, self.state_path)
-        return True
+        try:
+            with self._lock:
+                payload = json.dumps(self._serializable(), indent=1)
+                os.makedirs(os.path.dirname(
+                    os.path.abspath(self.state_path)) or ".",
+                    exist_ok=True)
+                tmp = self.state_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, self.state_path)
+            if not self.persistence_ok:
+                self.persistence_ok = True
+                self.persistence_error = None
+                self._audit("persistence_recovered")
+            return True
+        except Exception as exc:  # noqa: BLE001 - the adapter stays up
+            self.persistence_ok = False
+            self.persistence_error = type(exc).__name__
+            self._audit("persistence_failure",
+                        error=self.persistence_error)
+            return False
 
     @classmethod
     def restore(cls, path, transport, *, symbols=None):
@@ -602,12 +730,18 @@ class DemoBrokerAdapter:
             adapter.audit = list(data.get("audit") or [])
             adapter.kill_switch = data.get("kill_switch",
                                            adapter.kill_switch)
+            # v1.9: the durability latch starts healthy on restore;
+            # the restored state is re-saved immediately below so a
+            # broken target reveals itself at startup, not mid-flight
+            adapter.persistence_ok = True
+            adapter.persistence_error = None
             adapter.restored_from = {"path": os.path.basename(path),
                                      "saved_at": data.get("saved_at")}
             # rehydrate the in-memory demo transport so reconciliation
             # compares against the same broker-side state
             snap = data.get("transport_snapshot") or {}
-            if isinstance(transport, InMemoryDemoTransport):
+            if isinstance(transport, InMemoryDemoTransport) \
+                    and snap.get("mode") != "external":
                 transport.orders = copy.deepcopy(snap.get("orders") or {})
                 transport.positions = copy.deepcopy(
                     snap.get("positions") or {})

@@ -44,11 +44,15 @@ try:
     from ..engine.config import SEMANTICS_VERSION
     from ..paper import PaperOrderError
     from ..paper import settings as paper_settings
+    from ..live import LiveAdapterError
+    from ..live import settings as live_settings
 except ImportError:  # 'backend' as the sys.path root
     from engine import research as research_mod
     from engine.config import SEMANTICS_VERSION
     from paper import PaperOrderError
     from paper import settings as paper_settings
+    from live import LiveAdapterError
+    from live import settings as live_settings
 
 
 class SourceBody(BaseModel):
@@ -80,6 +84,30 @@ class PaperOrderBody(BaseModel):
 class KillSwitchBody(BaseModel):
     operator: str = "unknown"
     reason: str = "not given"
+
+
+# v1.9 (Gate B): the live-demo order body. The stop contract
+# (stop_dist / stop_basis) travels explicitly - the SAME validation
+# and fingerprint binding the PaperBroker applies.
+class LiveDemoOrderBody(BaseModel):
+    client_order_id: str
+    symbol: str
+    side: str
+    qty: float
+    order_type: str = "market"
+    limit_price: Optional[float] = None
+    stop_dist: Optional[float] = None
+    stop_basis: Optional[str] = None
+
+
+class LiveDemoReplaceBody(BaseModel):
+    order_id: str
+    qty: Optional[float] = None
+    limit_price: Optional[float] = None
+
+
+class LiveDemoCancelBody(BaseModel):
+    order_id: str
 
 
 # v1.5 (spec 5.8): explicit mode contract - each research mode runs ONLY
@@ -181,6 +209,15 @@ def create_app(engine):
 
     # the isolated paper layer (spec P1-1). None when disabled in config.
     paper = paper_settings.build_paper_broker(engine)
+    # v1.9 (Gate B): the LIVE DEMO execution path - a demo-scoped
+    # adapter (in-memory OR a real-HTTP sandbox broker) wired through
+    # the same honest durability contract as the paper account.
+    # None (the default) when the operator has not enabled it; REAL
+    # trading stays gated off (LIVE_TRADING_ALLOWED=False, D7).
+    try:
+        live_demo = live_settings.build_live_demo(engine)
+    except (ValueError, PermissionError) as exc:
+        raise RuntimeError(f"live_demo config refused: {exc}") from exc
     runs = RunTracker()
 
     # unified error envelope: HTTPException -> detail + error block
@@ -587,6 +624,135 @@ def create_app(engine):
         b = _paper_or_404()
         log = b.export_audit()
         return {"count": len(log), "audit": log}
+
+    # ------------------------------------------------------------------
+    # v1.9 (Gate B): the LIVE DEMO execution path (/api/live/demo/*).
+    # OFF by default (live_demo.enabled in config). Demo-scoped only:
+    # the adapter refuses every non-demo endpoint, real trading
+    # remains gated off. Every mutating response carries `durable`
+    # - the same honest durability contract as the paper layer.
+    # ------------------------------------------------------------------
+    def _live_demo_or_404():
+        if live_demo is None:
+            raise HTTPException(
+                status_code=404,
+                detail="live demo disabled in config - set "
+                       "live_demo.enabled=true (real trading stays "
+                       "gated off regardless)")
+        return live_demo
+
+    @app.get("/api/live/demo/state")
+    def live_demo_state():
+        return _live_demo_or_404().state()
+
+    @app.post("/api/live/demo/order")
+    def live_demo_order(body: LiveDemoOrderBody):
+        ld = _live_demo_or_404()
+        try:
+            order = ld.submit_intent(body.model_dump())
+        except LiveAdapterError as exc:
+            return api_error(400, "invalid_intent",
+                             "live_demo_intent_refused", str(exc))
+        return {"ok": order["status"] not in ("Rejected",),
+                "order": order,
+                "durable": bool(order.get("durable", False)),
+                "state": ld.state()}
+
+    @app.post("/api/live/demo/cancel")
+    def live_demo_cancel(body: LiveDemoCancelBody):
+        ld = _live_demo_or_404()
+        try:
+            order = ld.cancel(body.order_id)
+        except LiveAdapterError as exc:
+            return api_error(400, "invalid_request",
+                             "live_demo_cancel_refused", str(exc))
+        return {"ok": True, "order": order,
+                "durable": bool(order.get("durable", False))}
+
+    @app.post("/api/live/demo/replace")
+    def live_demo_replace(body: LiveDemoReplaceBody):
+        ld = _live_demo_or_404()
+        try:
+            order = ld.replace(body.order_id, qty=body.qty,
+                               limit_price=body.limit_price)
+        except LiveAdapterError as exc:
+            return api_error(400, "invalid_request",
+                             "live_demo_replace_refused", str(exc))
+        return {"ok": True, "order": order,
+                "durable": bool(order.get("durable", False))}
+
+    @app.post("/api/live/demo/sync")
+    def live_demo_sync():
+        ld = _live_demo_or_404()
+        try:
+            changed = ld.sync()
+        except LiveAdapterError as exc:
+            return api_error(502, "broker_error",
+                             "live_demo_sync_refused", str(exc))
+        return {"ok": True, "changed": changed,
+                "durable": all(o.get("durable", False)
+                               for o in changed) if changed else True}
+
+    @app.post("/api/live/demo/recover")
+    def live_demo_recover():
+        ld = _live_demo_or_404()
+        try:
+            recovered = ld.recover_unknown()
+        except LiveAdapterError as exc:
+            return api_error(502, "broker_error",
+                             "live_demo_recover_refused", str(exc))
+        return {"ok": True, "recovered": recovered,
+                "durable": all(o.get("durable", False)
+                               for o in recovered) if recovered else True}
+
+    @app.post("/api/live/demo/reconcile")
+    def live_demo_reconcile():
+        ld = _live_demo_or_404()
+        try:
+            result = ld.reconcile()
+        except LiveAdapterError as exc:
+            return api_error(502, "broker_error",
+                             "live_demo_reconcile_refused", str(exc))
+        durable = result.get("ok") is True or \
+            bool(result.get("durable", True))
+        resp = {"ok": result["ok"], "durable": durable,
+                "reconciliation": result}
+        if not durable:
+            resp["warning"] = ("demo reconciliation breach NOT durably "
+                               "saved - it may be lost after a restart")
+        return resp
+
+    @app.post("/api/live/demo/kill")
+    def live_demo_kill(body: KillSwitchBody):
+        ld = _live_demo_or_404()
+        out = ld.activate_kill_switch(operator=body.operator,
+                                     reason=body.reason)
+        durable = bool(out.get("persisted"))
+        resp = {"ok": True, "durable": durable,
+                "kill_switch": ld.state()["kill_switch"]}
+        if not durable:
+            resp["persistence_ok"] = bool(
+                ld.state().get("persistence_ok"))
+            resp["warning"] = ("demo kill switch is ACTIVE in memory "
+                               "but NOT durably saved - it may be "
+                               "inactive again after a restart")
+        return resp
+
+    @app.post("/api/live/demo/kill/clear")
+    def live_demo_kill_clear(body: KillSwitchBody):
+        ld = _live_demo_or_404()
+        out = ld.deactivate_kill_switch(operator=body.operator,
+                                        reason=body.reason)
+        durable = bool(out.get("persisted"))
+        resp = {"ok": True, "durable": durable,
+                "kill_switch": ld.state()["kill_switch"]}
+        if not durable:
+            resp["persistence_ok"] = bool(
+                ld.state().get("persistence_ok"))
+            resp["warning"] = ("demo kill switch is INACTIVE in memory "
+                               "but NOT durably saved - it will be ACTIVE "
+                               "again after a restart")
+        return resp
 
     @app.on_event("shutdown")
     def _save_paper_state():
