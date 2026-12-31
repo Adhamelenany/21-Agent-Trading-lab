@@ -253,27 +253,60 @@ def _outbox_record(engine, sym, queued):
     """P0-07: create (or fetch) the durable delivery record for one
     engine order destined for the paper account. The record carries the
     FULL order content, so a re-delivery never depends on the engine's
-    own (consumable) pending queue."""
+    own (consumable) pending queue.
+
+    v1.8 exec-spec: the record carries the spec's own field set -
+    event_id, symbol, created_at, bar_ts, target_position,
+    delivery_status, deterministic client_order_id, payload_hash,
+    attempt_count, last_error, broker_order_id, delivered_at and
+    schema_version (the v1.7 aliases state/attempts/last_reason stay
+    written alongside for compatibility with existing readers)."""
     from datetime import datetime, timezone
     box = _outbox(engine)
     eid = queued.get("event_id")
     rec = box.get(eid)
     if rec is None:
+        kind = queued.get("kind", "target")
         rec = {
             "event_id": eid,
             "symbol": sym,
             "client_order_id": f"strategy|{eid}",
             "state": "delivery_pending",
+            "delivery_status": "delivery_pending",
+            "schema_version": 1,
             "created_at": datetime.now(timezone.utc).isoformat(),
+            "bar_ts": queued.get("signal_ts"),
+            "target_position": (0.0 if kind == "close"
+                                else queued.get("qty")),
             "attempts": 0,
+            "attempt_count": 0,
             "engine_order": {
                 k: queued.get(k) for k in
                 ("kind", "side", "qty", "ref_price", "stop_dist",
                  "stop_basis", "signal_ts", "order_id")},
             "last_reason": None,
+            "last_error": None,
+            "payload_hash": None,
+            "delivered_at": None,
         }
         box[eid] = rec
         _outbox_bound(box)
+    return rec
+
+
+def _outbox_attempt(engine, eid, payload_hash=None):
+    """v1.8 exec-spec P0-07: one delivery attempt is counted on the
+    durable record (attempt_count + legacy alias), with the CONTENT
+    fingerprint of the intent actually submitted - so the audit can
+    prove which payload each attempt carried."""
+    rec = _outbox(engine).get(eid)
+    if rec is None:
+        return None
+    n = int(rec.get("attempt_count", rec.get("attempts", 0)) or 0) + 1
+    rec["attempt_count"] = n
+    rec["attempts"] = n
+    if payload_hash is not None:
+        rec["payload_hash"] = payload_hash
     return rec
 
 
@@ -282,9 +315,14 @@ def _outbox_close(engine, eid, state, reason=None, broker_order_id=None):
     if rec is None:
         return
     rec["state"] = state
+    rec["delivery_status"] = state
     rec["last_reason"] = reason
+    rec["last_error"] = reason
     if broker_order_id:
         rec["broker_order_id"] = broker_order_id
+    if state == "delivered":
+        from datetime import datetime, timezone
+        rec["delivered_at"] = datetime.now(timezone.utc).isoformat()
 
 
 def _target_delta_intent(sym, queued, broker):
@@ -382,6 +420,10 @@ def _deliver_pending_orders(engine, broker, pending_map):
         # content conflict; the bridge never short-circuits the check.
         was_processed = client_order_id in \
             (broker.processed_client_ids or {})
+        # v1.8 exec-spec P0-07: one durable attempt record per REAL
+        # broker submit, bound to the CONTENT fingerprint of the exact
+        # intent submitted (identical retries -> identical hash).
+        _outbox_attempt(engine, eid, intent_fingerprint(intent))
         try:
             order = broker.submit_intent(intent)
         except PaperOrderError as exc:
