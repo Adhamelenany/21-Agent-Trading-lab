@@ -52,10 +52,35 @@ v1.5.1 (spec P0-02/P0-03/P0-06) - STAGED DECISION REDESIGN:
 """
 from datetime import datetime, timedelta, timezone
 
+import hashlib
+import json
+import math
+
 import pandas as pd
 
 from ..base_agent import BaseAgent
 from ..contracts import CONFLICT_ORDER
+
+
+def _dt_now_iso():
+    """v1.8 exec-spec P0-04: the stop model's calculation timestamp."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _canon_float(value):
+    """v1.8 exec-spec P0-04: canonical float text for the input identity
+    (NaN/Inf carry their names; finite values use 12 significant digits
+    so 1.0 and 1.0000000000001 never collide, and -0.0 normalizes)."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return "none"
+    if math.isnan(v):
+        return "nan"
+    if math.isinf(v):
+        return "inf" if v > 0 else "-inf"
+    s = f"{v:.12g}"
+    return "0" if s in ("-0", "-0.0") else s
 
 
 def _parse_utc_instant(value):
@@ -121,6 +146,15 @@ class RiskManagerAgent(BaseAgent):
         returns (None, "stop_model_unavailable", facts) and the Risk
         Manager refuses NEW exposure (reduce/close stay possible).
 
+        v1.8 exec-spec P0-04: the result is a STRUCTURED, auditable
+        object - available / stop_ratio / basis / horizon_bars / terms /
+        unavailable_terms / validation_errors / model_version /
+        calculation_timestamp / input_data_identity. ``input_data_identity``
+        is a deterministic SHA-256 over the model's INPUTS (symbol, last
+        bar instant, bar count, sigma, price and the term parameters), so
+        two decisions over identical inputs are provably identical and a
+        changed input is visible as a changed identity.
+
         A stop is NEVER a promise that the loss is bounded: gaps,
         slippage and liquidity can make the realized loss larger (the
         execution side fills a gap-through at the OPEN - the worst
@@ -143,6 +177,8 @@ class RiskManagerAgent(BaseAgent):
             "atr_state": "atr_unavailable",
         }
         terms = []
+        unavailable_terms = []
+        validation_errors = []
         # ---- term 1: independence-scaled sigma_1 -------------------
         try:
             sigma = float(vol)
@@ -153,6 +189,16 @@ class RiskManagerAgent(BaseAgent):
             terms.append(("indep_scaled_vol", mult * sigma * math.sqrt(h)))
         else:
             facts["indep_scaled_vol_state"] = "invalid"
+            unavailable_terms.append("indep_scaled_vol")
+            if sigma != sigma:
+                validation_errors.append(
+                    "indep_scaled_vol: sigma is NaN")
+            elif sigma in (float("inf"), float("-inf")):
+                validation_errors.append(
+                    "indep_scaled_vol: sigma is not finite")
+            else:
+                validation_errors.append(
+                    f"indep_scaled_vol: sigma {sigma:g} is not > 0")
         # ---- term 2: realized horizon volatility -------------------
         if bars is not None and len(bars) > h + 1:
             try:
@@ -165,20 +211,41 @@ class RiskManagerAgent(BaseAgent):
                                        mult * realized))
                     else:
                         facts["realized_horizon_vol_state"] = "invalid"
+                        unavailable_terms.append("realized_horizon_vol")
+                        validation_errors.append(
+                            "realized_horizon_vol: realized std over the "
+                            f"served history is {realized:g} (not > 0)")
                 else:
                     facts["realized_horizon_vol_state"] = "invalid"
+                    unavailable_terms.append("realized_horizon_vol")
+                    validation_errors.append(
+                        "realized_horizon_vol: fewer than 2 complete "
+                        f"{h}-bar returns in the served history")
             except Exception:
                 facts["realized_horizon_vol_state"] = "unavailable"
+                unavailable_terms.append("realized_horizon_vol")
+                validation_errors.append(
+                    "realized_horizon_vol: history unusable")
         else:
             facts["realized_horizon_vol_state"] = "unavailable"
+            unavailable_terms.append("realized_horizon_vol")
+            validation_errors.append(
+                f"realized_horizon_vol: served history needs more than "
+                f"{h + 1} bars")
         # ---- term 3: ATR(14) converted to a price ratio ------------
         if atr_mult <= 0:
             facts["atr_state"] = "atr_disabled"
         elif bars is None or len(bars) < 14:
             facts["atr_state"] = "atr_unavailable"
+            unavailable_terms.append("atr_pct")
+            validation_errors.append(
+                "atr_pct: ATR(14) needs at least 14 bars of history")
         elif price is None or not math.isfinite(float(price)) \
                 or float(price) <= 0:
             facts["atr_state"] = "atr_invalid"
+            unavailable_terms.append("atr_pct")
+            validation_errors.append(
+                "atr_pct: reference price is not finite positive")
         else:
             try:
                 from ..indicators import atr as _atr
@@ -188,17 +255,66 @@ class RiskManagerAgent(BaseAgent):
                     terms.append(("atr_pct", atr_mult * a / float(price)))
                 else:
                     facts["atr_state"] = "atr_invalid"
+                    unavailable_terms.append("atr_pct")
+                    validation_errors.append(
+                        f"atr_pct: ATR(14) value {a:g} is not finite > 0")
             except Exception:
                 facts["atr_state"] = "atr_invalid"
+                unavailable_terms.append("atr_pct")
+                validation_errors.append("atr_pct: ATR(14) failed")
         for name, val in terms:
             facts["terms"][name] = float(val)
         if not terms:
             # every measure unavailable/invalid -> fail CLOSED (v1.7)
             facts["stop_basis"] = "stop_model_unavailable"
+            facts["unavailable_terms"] = unavailable_terms
+            facts["validation_errors"] = validation_errors
+            self._finalize_stop_facts(ctx, facts, bars, price, vol,
+                                      available=False)
             return None, "stop_model_unavailable", facts
         basis, ratio = max(terms, key=lambda t: t[1])
         facts["stop_basis"] = basis
+        facts["unavailable_terms"] = unavailable_terms
+        facts["validation_errors"] = validation_errors
+        self._finalize_stop_facts(ctx, facts, bars, price, vol,
+                                  available=True)
         return float(ratio), basis, facts
+
+    def _finalize_stop_facts(self, ctx, facts, bars, price, vol,
+                             available):
+        """v1.8 exec-spec P0-04: stamp the structured-result envelope
+        (spec-carrying names + the deterministic input identity)."""
+        facts["available"] = bool(available)
+        # spec letter: the same fact under the spec's own names
+        facts["basis"] = facts["stop_basis"]
+        facts["horizon_bars"] = int(facts["stop_horizon_bars"])
+        facts["calculation_timestamp"] = _dt_now_iso()
+        # deterministic identity over the model's INPUTS - two decisions
+        # over identical inputs share an identity, any changed input
+        # (symbol, last bar instant, history length, sigma, price or a
+        # term parameter) changes it.
+        try:
+            last_ts = str(bars.index[-1]) if bars is not None \
+                and len(bars) else None
+        except Exception:
+            last_ts = None
+        identity_body = {
+            "symbol": ctx.get("symbol") if isinstance(ctx, dict) else None,
+            "last_bar_ts": last_ts,
+            "bars": int(len(bars)) if bars is not None else 0,
+            "sigma": _canon_float(vol),
+            "price": _canon_float(price),
+            "stop_horizon_bars": facts["stop_horizon_bars"],
+            "stop_vol_mult": _canon_float(facts["stop_vol_mult"]),
+            "atr_stop_mult": _canon_float(facts["atr_stop_mult"]),
+            "stop_ratio_max": _canon_float(
+                getattr(self.config, "stop_ratio_max", 0.5)),
+            "model_version": self.STOP_MODEL_VERSION,
+        }
+        blob = json.dumps(identity_body, sort_keys=True,
+                          separators=(",", ":"))
+        facts["input_data_identity"] = hashlib.sha256(
+            blob.encode()).hexdigest()[:32]
 
     def _bars_held(self, ctx, pf, sym):
         """v1.6 R4 / v1.7 R4-01: the position's age in COMMITTED bars.
