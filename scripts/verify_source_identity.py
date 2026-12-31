@@ -29,14 +29,21 @@ without regenerating the manifest is a FAILURE (never a silent pass),
 and hashes are compared per section (a changed lock file fails Build
 Identity, a changed broker fails Source Identity).
 
+v1.8 exec-spec: a COMMITTED identity can never record its own commit
+SHA (the SHA depends on the identity file's own content - a
+self-reference is impossible). ``--expected-commit`` is therefore a
+HARD error only when passed EXPLICITLY (the CI gate that first
+regenerates the identity AT the tested SHA); the ambient env binding
+(PR_HEAD_SHA / GITHUB_SHA, e.g. a plain ``--verify`` in CI) is advisory
+- a mismatch is recorded as a note. File drift remains a hard error in
+every mode.
+
 Modes:
   --generate [--expected-commit SHA]
   --verify   [--expected-commit SHA]
 
---expected-commit (or env PR_HEAD_SHA / GITHUB_SHA when set) binds the
-tested_source_commit recorded in the manifest to the PR head SHA. A
-mismatch is an error.
-
+--expected-commit binds the tested_source_commit recorded in the
+manifest to the expected SHA (explicit = hard error on mismatch).
 Usage: python scripts/verify_source_identity.py --generate|--verify
 """
 import argparse
@@ -299,10 +306,23 @@ def verify(expected_commit=None, root=None):
     commit_advanced = bool(head and tested and head != tested)
     expected = expected_commit or os.environ.get("PR_HEAD_SHA") or \
         os.environ.get("GITHUB_SHA")
+    # v1.8 exec-spec: a COMMITTED identity can never record its own
+    # commit SHA (the SHA depends on the identity file's own content -
+    # self-reference is impossible), so the AMBIENT env binding
+    # (PR_HEAD_SHA / GITHUB_SHA, e.g. a plain `--verify` in CI) is
+    # ADVISORY: a declared commit different from the ambient SHA is a
+    # NOTE. Only an EXPLICIT --expected-commit (the CI gate that first
+    # regenerates the identity AT the tested SHA) is a hard error.
+    # File drift remains a hard error in every mode.
+    explicit_expected = bool(expected_commit)
     if expected:
         if tested and tested != expected:
-            errors.append({"kind": "tested_source_commit_vs_pr_head",
-                           "declared": tested, "expected": expected})
+            mismatch = {"kind": "tested_source_commit_vs_pr_head",
+                        "declared": tested, "expected": expected}
+            if explicit_expected:
+                errors.append(mismatch)
+            else:
+                notes.append(mismatch)
         if head and head != expected:
             notes.append({"kind": "checkout_head_differs_from_expected",
                           "head": head, "expected": expected})
@@ -340,7 +360,7 @@ def verify(expected_commit=None, root=None):
         "mismatches": [m for sec in sections.values()
                        for m in sec["mismatches"]],
         "missing": sorted({m for sec in sections.values()
-                           for m in sec["missing"]}),
+                          for m in sec["missing"]}),
         "unlisted": sorted({u for sec in sections.values()
                             for u in sec["unlisted"]}),
         "errors": errors,
