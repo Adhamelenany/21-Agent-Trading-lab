@@ -196,6 +196,118 @@ safe; new orders are refused until the write heals).
 
 ---
 
+---
+
+## Strategy Builder (v1.9, priority 3) — `/api/strategy/*`
+
+A user-authored strategy is a DECLARATIVE document (schema `sb/1`) —
+no code, no eval. It travels one path: **validate → compile →
+research → deploy to the isolated paper account**. The document is
+STATELESSLY the deployment: there is no server-side strategy registry,
+so a saved strategy can never drift from its validated source. The
+behaviour fingerprint is the identity — and it feeds the deterministic
+`client_order_id` of the paper path.
+
+Document shape (unknown keys are 400-refused, never silently ignored):
+
+```json
+{
+  "schema": "sb/1",
+  "name": "ema-cross",
+  "symbol": "BTC/USD",
+  "indicators": [
+    {"id": "fast", "kind": "ema", "period": 8, "input": "close"},
+    {"id": "slow", "kind": "ema", "period": 40},
+    {"id": "mac", "kind": "macd", "fast": 12, "slow": 26, "sig": 9}
+  ],
+  "entry_long":  "fast > slow AND mac.hist > 0",
+  "exit_long":   "fast < slow",
+  "entry_short": "fast < slow",
+  "exit_short":  "fast > slow",
+  "sizing":   {"mode": "risk_pct", "risk_pct": 1.0},
+  "execution": {"stop_dist": 0.02, "stop_basis": "dsl_stop_ratio"}
+}
+```
+
+- **Indicator kinds**: `sma ema rsi zscore atr adx stochastic vwap
+  vwap_session macd bollinger` (multi-output kinds expose
+  `<id>.line/.signal/.hist`, `<id>.upper/.mid/.lower`). Price fields
+  `open high low close volume` are usable directly. Expressions are
+  comparisons joined by `AND` / `OR` / `NOT` — a bare operand is never
+  a condition.
+- **The stop contract is MANDATORY** (`execution.stop_dist`): a
+  strategy without a stop is a naked position and is refused. The
+  engine's `stop_ratio_max` ceiling (R4-04) applies — out-of-range is
+  refused with the bound, never clamped.
+- **Sizing**: `risk_pct` (the stop loses exactly that % of equity) or
+  `notional_pct`; the account's `max_position_pct` cap ALWAYS applies
+  on top — a strategy may be more conservative than the account, never
+  more exposed.
+- The fingerprint hashes BEHAVIOUR only (schema, symbol, indicators,
+  rules, sizing, execution): `name`/`description` are metadata. A
+  re-described identical strategy keeps its identity and its live
+  orders; a behaviour change creates a new one.
+
+### POST /api/strategy/validate
+Body `{"strategy": {...}}`. Returns 200 with the full report —
+validation refusal is a RESULT, not an HTTP error:
+`{ok, valid, errors[], warnings[], strategy_fingerprint?,
+warmup_bars?}`. Structured errors carry `{code, path, message}`.
+Only a malformed envelope (missing/non-object `strategy`) is a 400.
+
+### POST /api/strategy/compile
+Validate + compile. 200: `{ok, compiled: {strategy_fingerprint,
+short_id, indicators, rules (round-tripped), sizing, stop_contract,
+warmup_bars, decision_price, execution_semantics}}`. An invalid
+document is 400 `error.reason = "strategy_validation_failed"` with the
+FULL report in `detail` — a partial compilation of a broken document
+never exists.
+
+### POST /api/strategy/research
+Body `{"strategy": {...}, "bars": 100..5000}`. An isolated,
+DETERMINISTIC replay of the compiled strategy (synchronous — the
+response IS the completed run record with start/finish timestamps and
+config identity). The replay follows the engine's own discipline:
+decisions on a bar's close execute at the NEXT bar's open (no
+look-ahead), every fill pays commission + slippage + half the assumed
+spread (stops pay the `stop_slippage_mult` multiplier — the same
+channels the PaperBroker charges), intra-candle stops fill at the
+level (a gap-through fills at the open), a still-open position at the
+end is force-closed WITH costs and counted `open_at_end` — never
+reclassified as a closed round trip. The response carries metrics from
+the engine's own `compute_metrics` (completed round trips, net of
+fees), a costed buy & hold baseline, `edge_vs_buy_hold_pct`, and an
+honest verdict: a zero-trade run is labelled `no_trades` with its
+reason, and `sample: "in_sample_only"` — a single-window replay makes
+NO out-of-sample claim.
+
+### POST /api/strategy/paper/cycle
+Body `{"strategy": {...}}`. Requires the paper layer (404 when
+disabled, like every `/api/paper/*` route). One strategy cycle into
+the isolated paper account:
+
+1. read the engine's latest FINAL candle — a forming bar is an
+   `abstain` (`bar_not_final`), never a decision on partial data;
+2. evaluate the compiled strategy (pure): warmup and conflicting
+   entries abstain WITH reasons; there are NO implicit reversals (a
+   long closes via `exit_long` or the stop, never a silent flip);
+3. submit the position delta (target − current paper position) as ONE
+   audited intent with the deterministic, content-bound
+   `client_order_id = "strategy|sb:<fp16>:<symbol>:<bar_ts>:<decision>"`
+   — replays hit the broker's idempotency ledger instead of doubling
+   the position, across restarts too;
+4. the fill happens on the NEXT final bar's open (the broker's event
+   clock) — this cycle submits, it never pretends the fill happened.
+
+The broker's own risk gates (kill switch, breaker, session budgets,
+exposure caps) still apply — a builder order never bypasses them; a
+risk-refused order returns `ok: false` with the honest `reason_code`.
+A failed durable save is a 503 `durability_failure` (never a false
+acceptance). The `durable: true` on a successful submit means the
+order record is on disk — the broker's submit is atomic-durable.
+
+---
+
 ## Network exposure guard
 
 `create_app` (and `run.py` at startup) REFUSE to start when

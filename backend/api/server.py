@@ -46,6 +46,9 @@ try:
     from ..paper import settings as paper_settings
     from ..live import LiveAdapterError
     from ..live import settings as live_settings
+    from ..strategy import (StrategyValidationError, compile_strategy,
+                            run_strategy_research, strategy_paper_cycle,
+                            validate_strategy)
 except ImportError:  # 'backend' as the sys.path root
     from engine import research as research_mod
     from engine.config import SEMANTICS_VERSION
@@ -53,6 +56,9 @@ except ImportError:  # 'backend' as the sys.path root
     from paper import settings as paper_settings
     from live import LiveAdapterError
     from live import settings as live_settings
+    from strategy import (StrategyValidationError,  # type: ignore
+                          compile_strategy, run_strategy_research,
+                          strategy_paper_cycle, validate_strategy)
 
 
 class SourceBody(BaseModel):
@@ -753,6 +759,137 @@ def create_app(engine):
                                "but NOT durably saved - it will be ACTIVE "
                                "again after a restart")
         return resp
+
+    # ------------------------------------------------------------------
+    # v1.9 (priority 3): the STRATEGY BUILDER (/api/strategy/*).
+    #
+    # A user-authored strategy is a DECLARATIVE DSL document (no code,
+    # no eval - see backend/strategy/dsl.py). The routes follow the
+    # author's workflow: validate -> compile -> research -> deploy to
+    # the isolated paper account. The document is STATELESSLY the
+    # deployment: there is no server-side strategy registry, so a saved
+    # strategy can never drift from its validated source - the
+    # behaviour fingerprint IS the identity, and it feeds the
+    # deterministic client_order_id of the paper path (content-bound
+    # idempotency, the same discipline the engine's own bridge uses).
+    #
+    # Bodies are read raw (request.json) - NOT via pydantic models -
+    # because the DSL document is validated by the strategy validator
+    # (whose error report is the contract), and FastAPI's own 422
+    # would bypass the unified error envelope.
+    # ------------------------------------------------------------------
+    async def _strategy_doc_or_400(request: Request):
+        """Extract {"strategy": {...}} from the body; None + a ready
+        JSONResponse when the request is not a well-formed envelope."""
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001 - any parse failure is a 400
+            return None, api_error(
+                400, "invalid_body", "body_not_json",
+                "the request body must be JSON: "
+                '{"strategy": {...}, ...}')
+        if not isinstance(body, dict) or \
+                not isinstance(body.get("strategy"), dict):
+            return None, api_error(
+                400, "invalid_body", "strategy_not_object",
+                'the body must carry the strategy document under '
+                '"strategy" as an object')
+        return body, None
+
+    def _compile_or_400(strategy):
+        try:
+            return compile_strategy(strategy, engine_config=engine.config), \
+                None
+        except StrategyValidationError as exc:
+            report = exc.report
+            return None, api_error(
+                400, "invalid_strategy", "strategy_validation_failed",
+                f"the strategy document has {len(report['errors'])} "
+                f"error(s) - see detail",
+                legacy_detail={"errors": report["errors"],
+                               "warnings": report["warnings"]})
+
+    @app.post("/api/strategy/validate")
+    async def strategy_validate_route(request: Request):
+        """Validate a DSL document. A validation refusal is a RESULT
+        (200 with valid:false and the full error/warning report), not
+        an HTTP error - this endpoint's job is precisely to say what
+        is wrong. Only a malformed request envelope is a 400."""
+        body, envelope_error = await _strategy_doc_or_400(request)
+        if envelope_error is not None:
+            return envelope_error
+        report = validate_strategy(body["strategy"],
+                                   engine_config=engine.config)
+        return {"ok": report["valid"], "valid": report["valid"],
+                "errors": report["errors"],
+                "warnings": report["warnings"],
+                "strategy_fingerprint": report["strategy_fingerprint"],
+                "warmup_bars": report["warmup_bars"]}
+
+    @app.post("/api/strategy/compile")
+    async def strategy_compile_route(request: Request):
+        """Validate + compile. An invalid document is REFUSED with the
+        full report in the 400 envelope - a partial compilation of a
+        broken document must never exist."""
+        body, envelope_error = await _strategy_doc_or_400(request)
+        if envelope_error is not None:
+            return envelope_error
+        compiled, validation_error = _compile_or_400(body["strategy"])
+        if validation_error is not None:
+            return validation_error
+        return {"ok": True, "compiled": compiled.describe()}
+
+    @app.post("/api/strategy/research")
+    async def strategy_research_route(request: Request):
+        """Replay the strategy over history (isolated, deterministic,
+        next-open fills, full cost discipline, honest verdict). Runs
+        synchronously - a single-window replay is vectorised and fast,
+        and a synchronous response cannot present a stale result as
+        the current run's (the response IS the completed run record,
+        with start/finish timestamps and its config identity)."""
+        body, envelope_error = await _strategy_doc_or_400(request)
+        if envelope_error is not None:
+            return envelope_error
+        bars = body.get("bars", 500)
+        if isinstance(bars, bool) or not isinstance(bars, int) \
+                or not 100 <= bars <= 5000:
+            return api_error(
+                400, "invalid_value", "bars_out_of_range",
+                "bars must be between 100 and 5000")
+        compiled, validation_error = _compile_or_400(body["strategy"])
+        if validation_error is not None:
+            return validation_error
+        try:
+            return run_strategy_research(compiled, engine, bars=bars)
+        except RuntimeError as exc:
+            return api_error(500, "strategy_research_failed",
+                             "research_frame_refused", str(exc))
+
+    @app.post("/api/strategy/paper/cycle")
+    async def strategy_paper_route(request: Request):
+        """One strategy cycle into the ISOLATED paper account: decide on
+        the engine's latest FINAL bar, submit the position delta as
+        ONE audited, content-bound idempotent intent (origin
+        'strategy', deterministic client_order_id). The broker's own
+        risk gates (kill switch, breaker, budgets, caps) still apply -
+        a builder order never bypasses them. Requires the paper layer
+        (404 when disabled)."""
+        b = _paper_or_404()
+        body, envelope_error = await _strategy_doc_or_400(request)
+        if envelope_error is not None:
+            return envelope_error
+        compiled, validation_error = _compile_or_400(body["strategy"])
+        if validation_error is not None:
+            return validation_error
+        try:
+            return strategy_paper_cycle(compiled, engine, b)
+        except PaperOrderError as exc:
+            msg = str(exc)
+            if msg.startswith("durability_failure"):
+                return api_error(503, "durability_failure",
+                                 "strategy_paper_not_persisted", msg)
+            return api_error(400, "invalid_intent",
+                             "strategy_paper_intent_refused", msg)
 
     @app.on_event("shutdown")
     def _save_paper_state():
