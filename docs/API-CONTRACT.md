@@ -308,6 +308,98 @@ order record is on disk — the broker's submit is atomic-durable.
 
 ---
 
+## AI Assistant (v1.9, feature 4) — `/api/assistant/*`
+
+A deterministic, permissioned, auditable assistant over a CLOSED
+tool registry — the same registry the MCP server (feature 5) exposes.
+"AI" here means a rule-based intent router: the same utterance always
+routes to the same tool; nothing outside the registry is reachable; no
+model calls, no network, no eval. The toolset is READ-ONLY by
+construction (no tool moves capital, flips a switch or deploys
+anything) and every operation — success AND refusal — is appended to
+the assistant operation log (`state/assistant_operations.jsonl`).
+
+Config block (unknown keys are loud startup errors; `enabled` defaults
+to `true` — the surface is read-only over the same state
+`GET /api/state` already serves, and SEC-01 guards it like every
+other endpoint):
+
+```json
+{
+  "assistant": {
+    "enabled": true,
+    "grants": ["read:state", "read:paper", "read:strategy"],
+    "log_path": "state/assistant_operations.jsonl"
+  }
+}
+```
+
+The closed scope catalogue: `read:state`, `read:paper`, `read:audit`,
+`read:strategy`, `read:live_demo` (there are NO write scopes in this
+build). An unknown scope in config is a startup refusal. The default
+grants are the conservative read-only set minus `read:audit` and
+`read:live_demo` (those stay opt-in).
+
+The closed toolset: `engine.state`, `engine.health`, `paper.state`,
+`paper.audit`, `live_demo.state`, `strategy.validate`,
+`strategy.compile`, `strategy.research` — each reads through the SAME
+objects the REST routes read (a disabled layer answers with a loud
+config-pointing refusal, never an empty success).
+
+### `GET /api/assistant/tools`
+
+Returns `{"tools": [{name, description, inputSchema, scopes,
+examples}...], "granted": [...]}`. 404 when the assistant is disabled.
+
+### `POST /api/assistant/ask`
+
+Body: `{"text": "...", "arguments": {...}, "session_id": "..."}` —
+the text carries intent; structured payloads (the strategy document,
+the research window, the audit tail) travel in `arguments` (the
+honest channel — documents are never scraped out of prose).
+
+- 400 (unified envelope) for a malformed envelope (missing `text`,
+  non-object `arguments`);
+- 200 `{"ok": true, "tool": "...", "result": ...}` for a routed,
+  granted, successful call;
+- 200 `{"ok": false, "tool": "...", "refusal": {code, message,
+  ...}}` for every assistant-level refusal — `unknown_intent` (with
+  the tool list as help), `scope_denied` (with the missing scopes
+  and the granted set), `tool_refused` (the tool's own loud
+  refusal; a strategy compile refusal carries the full validator
+  report in `details`). Refusals are RESULTS: the assistant's whole
+  job is to say no clearly.
+
+## MCP Server (v1.9, feature 5) — `python -m mcp` (stdio)
+
+The SAME closed tool registry over line-delimited JSON-RPC 2.0 on
+stdio, for external tool integrations:
+
+```json
+{
+  "mcp": {
+    "enabled": true,
+    "api_token": "a-long-random-secret",
+    "grants": ["read:state", "read:paper", "read:strategy"],
+    "log_path": "state/assistant_operations.jsonl"
+  }
+}
+```
+
+Refuses to start when disabled or tokenless (a tokenless tool server
+is not an option). Methods: `initialize` (server info + granted
+scopes), `notifications/initialized` (no response),
+`tools/list`, `tools/call`. Every request carries
+`{"token": "..."}` in params (or `"auth": "Bearer ..."`); a bad
+token is `-32001` and is AUDITED. Protocol errors: `-32700` parse,
+`-32600` invalid request, `-32601` unknown method, `-32602` bad
+arguments. Tool failures are `-32002` (with the tool's message); an
+ungranted scope is `-32003` (naming what is missing). Every auth
+refusal, scope denial, error and successful tool call is written to
+the assistant operation log under session `"mcp"`.
+
+---
+
 ## Network exposure guard
 
 `create_app` (and `run.py` at startup) REFUSE to start when
