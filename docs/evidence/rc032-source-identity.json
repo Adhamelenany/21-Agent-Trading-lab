@@ -1,5 +1,5 @@
 {
-  "branch": "work/v19-live-demo",
+  "branch": "work/v19-strategy-builder",
   "build_identity": {
     "file_count": 18,
     "files": {
@@ -123,7 +123,7 @@
       "historical_research"
     ]
   },
-  "declared_file_count": 105,
+  "declared_file_count": 111,
   "files": {
     ".github/workflows/quality-gates.yml": {
       "bytes": 3260,
@@ -136,9 +136,9 @@
       "sha256": "45ca2ab2e5531b8ccc90e6c41b25e9b4eb6fb31349aa0c8dde0a7fc64243992d"
     },
     "backend/api/server.py": {
-      "bytes": 34312,
-      "git_blob_sha1": "5b33bd0357c2f4d7f4c42fc5b415243fe1405ebc",
-      "sha256": "cdb319f61e328021c593572f33f7c3677aa6b8b6ab512207696da0b5872071f5"
+      "bytes": 41372,
+      "git_blob_sha1": "ceab375dab0cf355e78380c0df2a38710b814365",
+      "sha256": "208f5d2b3aba88b43d438b622fcf00997849006c6b4c8dd45c99c97ac0f89cb7"
     },
     "backend/engine/__init__.py": {
       "bytes": 240,
@@ -385,6 +385,31 @@
       "git_blob_sha1": "799763ff220eba63803c78d43e8bec28e17b1e55",
       "sha256": "0281949989f442843b737fbfb528440eb0f40f410d308c1e4378ab9b71bef76c"
     },
+    "backend/strategy/__init__.py": {
+      "bytes": 1266,
+      "git_blob_sha1": "d0aea75bff494f5bbf28763125ec0c76234190af",
+      "sha256": "c482bb11c78d2923fe73d17cb21091ea13d43e5ea163ad1ef95245321882babb"
+    },
+    "backend/strategy/compiler.py": {
+      "bytes": 15320,
+      "git_blob_sha1": "4aaaaec4660ecec9f87e67bee32dbc7a93c38849",
+      "sha256": "3adcf165ee57303259086dfd7465f76914dcd19105682c0f8e3fbd096a2b6fa7"
+    },
+    "backend/strategy/dsl.py": {
+      "bytes": 15913,
+      "git_blob_sha1": "d88fdb0b6d984c1360be97ba3a42b83e05ceaacb",
+      "sha256": "4da12f573ae0cf48cdaf4606fd3e208080c44e98470e556fd544f30022ce0f88"
+    },
+    "backend/strategy/validator.py": {
+      "bytes": 18670,
+      "git_blob_sha1": "6bb16eb5be1b11ab77c2aaea1ef20140cabf46a5",
+      "sha256": "b1895df56082df95e5ed5f120c052c8173e20cfd919b5cbbd6f35e546773dbfb"
+    },
+    "backend/strategy/workflow.py": {
+      "bytes": 24133,
+      "git_blob_sha1": "1bd6acf2baf908476d3d094e0fb6db256df843d5",
+      "sha256": "1f5a9325b60a5aa9da2d38975ac0a789ec65ac54e0e725aee0bc7986a2c912ef"
+    },
     "backend/tests/rc03_compat.py": {
       "bytes": 1852,
       "git_blob_sha1": "9085d78d22525c8c8889c19646bfa1ae58b08503",
@@ -499,6 +524,11 @@
       "bytes": 10023,
       "git_blob_sha1": "06b704c2947c2792ba55995f812f1b3c0bed14ca",
       "sha256": "cddbb990c2f296b5925a61a3493bd4f695952b112ac7ec74c926737028a326fd"
+    },
+    "backend/tests/test_v19_strategy_builder.py": {
+      "bytes": 41089,
+      "git_blob_sha1": "3f624185071395af160a72c9401f1f91e1e73402",
+      "sha256": "f963f6528bf52e37536f08a728bd57d0ef7a7a35ef474405a8dc04d354ad9cfd"
     },
     "config/config.json": {
       "bytes": 1818,
@@ -651,12 +681,12 @@
       "sha256": "36c3f605079dbb69c831e7a63c1148154fc0703ae547513b4997fbd79da4eecf"
     }
   },
-  "generated_at": "2026-12-31T19:48:37.974416+00:00",
+  "generated_at": "2027-01-01T13:19:29.902467+00:00",
   "missing_files": [],
-  "pr_head_sha": "1bcfceebcd586e29da292b0dfcf8c76d28640491",
+  "pr_head_sha": "97a28c8dc15a4feb52b558ce13301c8d5e21b3f0",
   "schema": "rc032-source-identity/v3-split",
   "source_identity": {
-    "file_count": 86,
+    "file_count": 92,
     "files": {
       "backend/api/__init__.py": {
         "bytes": 48,
@@ -664,9 +694,9 @@
         "sha256": "45ca2ab2e5531b8ccc90e6c41b25e9b4eb6fb31349aa0c8dde0a7fc64243992d"
       },
       "backend/api/server.py": {
-        "bytes": 34312,
-        "git_blob_sha1": "5b33bd0357c2f4d7f4c42fc5b415243fe1405ebc",
-        "sha256": "cdb319f61e328021c593572f33f7c3677aa6b8b6ab512207696da0b5872071f5"
+        "bytes": 41372,
+        "git_blob_sha1": "ceab375dab0cf355e78380c0df2a38710b814365",
+        "sha256": "208f5d2b3aba88b43d438b622fcf00997849006c6b4c8dd45c99c97ac0f89cb7"
       },
       "backend/engine/__init__.py": {
         "bytes": 240,
@@ -913,6 +943,31 @@
         "git_blob_sha1": "799763ff220eba63803c78d43e8bec28e17b1e55",
         "sha256": "0281949989f442843b737fbfb528440eb0f40f410d308c1e4378ab9b71bef76c"
       },
+      "backend/strategy/__init__.py": {
+        "bytes": 1266,
+        "git_blob_sha1": "d0aea75bff494f5bbf28763125ec0c76234190af",
+        "sha256": "c482bb11c78d2923fe73d17cb21091ea13d43e5ea163ad1ef95245321882babb"
+      },
+      "backend/strategy/compiler.py": {
+        "bytes": 15320,
+        "git_blob_sha1": "4aaaaec4660ecec9f87e67bee32dbc7a93c38849",
+        "sha256": "3adcf165ee57303259086dfd7465f76914dcd19105682c0f8e3fbd096a2b6fa7"
+      },
+      "backend/strategy/dsl.py": {
+        "bytes": 15913,
+        "git_blob_sha1": "d88fdb0b6d984c1360be97ba3a42b83e05ceaacb",
+        "sha256": "4da12f573ae0cf48cdaf4606fd3e208080c44e98470e556fd544f30022ce0f88"
+      },
+      "backend/strategy/validator.py": {
+        "bytes": 18670,
+        "git_blob_sha1": "6bb16eb5be1b11ab77c2aaea1ef20140cabf46a5",
+        "sha256": "b1895df56082df95e5ed5f120c052c8173e20cfd919b5cbbd6f35e546773dbfb"
+      },
+      "backend/strategy/workflow.py": {
+        "bytes": 24133,
+        "git_blob_sha1": "1bd6acf2baf908476d3d094e0fb6db256df843d5",
+        "sha256": "1f5a9325b60a5aa9da2d38975ac0a789ec65ac54e0e725aee0bc7986a2c912ef"
+      },
       "backend/tests/rc03_compat.py": {
         "bytes": 1852,
         "git_blob_sha1": "9085d78d22525c8c8889c19646bfa1ae58b08503",
@@ -1028,6 +1083,11 @@
         "git_blob_sha1": "06b704c2947c2792ba55995f812f1b3c0bed14ca",
         "sha256": "cddbb990c2f296b5925a61a3493bd4f695952b112ac7ec74c926737028a326fd"
       },
+      "backend/tests/test_v19_strategy_builder.py": {
+        "bytes": 41089,
+        "git_blob_sha1": "3f624185071395af160a72c9401f1f91e1e73402",
+        "sha256": "f963f6528bf52e37536f08a728bd57d0ef7a7a35ef474405a8dc04d354ad9cfd"
+      },
       "config/config.json": {
         "bytes": 1818,
         "git_blob_sha1": "4241df8b3df265a89106de49117f33e32743f2fc",
@@ -1091,6 +1151,6 @@
     },
     "missing_files": []
   },
-  "tested_source_commit": "1bcfceebcd586e29da292b0dfcf8c76d28640491",
+  "tested_source_commit": "97a28c8dc15a4feb52b558ce13301c8d5e21b3f0",
   "work_tree_clean": false
 }
