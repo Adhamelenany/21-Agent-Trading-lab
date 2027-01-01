@@ -10,6 +10,15 @@ A full quantitative-trading lab powered by **21 agents** (each with its own anal
 >
 > Run with paper money only. After the adversarial v1.2 review we state plainly: the 9 analysts all read the **same price series** (after family aggregation the true signal sources ≈ 2 correlated signals, not 21 independent ones), the free yfinance window is for exploration, not statistical validation, and every displayed metric is annualized on the configured bar frequency (`bar_minutes`).
 
+## ما الجديد في v1.9 | What's new in v1.9 — Strategy Builder (الأولوية 3)
+
+**Strategy Builder**: مؤلِّف استراتيجيات المستخدم من مستند تصريحي (DSL) إلى حساب Paper المعزول:
+
+1. **DSL + Validator** — مستند `sb/1` تصريحي بلا كود ولا `eval`: مؤشرات (sma/ema/rsi/zscore/atr/adx/stochastic/vwap/vwap_session/macd/bollinger) وتعبيرات مقارنة بوAND/OR/NOT؛ المفاتيح المجهولة خطأ صريح، الحدود (stop_ratio_max وفق R4-04) تُرفض لا تُقصّ، عقد الوقف إلزامي (لا مراكز عارية)، والتقرير يجمع كل الأخطاء ببنية `{code, path, message}`.
+2. **Compiler** — بصمة سلوك (`strategy_fingerprint` = SHA-256 على السلوك فقط: الوصف البياني metadata لا يغيّر الهوية فلا تتضاعف الأوامر الحية عند إعادة التسمية)، تحجيم deterministic تحت سقف الحساب (`max_position_pct`)، امتناع صريح بأسباب (warmup/تعارض إشارات الدخول/عدم كفاية الحجم)، ولا انعكاسات ضمنية — كل شيء قابل للاختبار بلا تأثير جانبي.
+3. **Research/Paper workflow** — إعادة تشغيل معزولة deterministic: القرار على إغلاق الشمعة والتنفيذ على افتتاح التالية (لا نظرة مستقبلية)، التكاليف بقنوات الـPaperBroker نفسها (commission + slippage + نصف السبريد، والوقف بمضاعف stop_slippage_mult)، الوقف داخل الشمعة وفجوة الافتتاح `gap_through`، والإغلاق القسري معلَن (`open_at_end`) ولا يُعاد تصنيفه كصفقة مكتملة. الخلاصة صادقة: `no_trades` بسببه، و`in_sample_only` بلا أي ادعاء out-of-sample، مع خط أساس buy&hold مكلف و`edge_vs_buy_hold_pct`.
+4. **النشر إلى Paper** — قرار واحد لكل شمعة نهائية، دلتا المركز بأمر واحد بأثر تدقيقي وبصمة أمر deterministic ‏`strategy|sb:<fp>:<symbol>:<bar_ts>:<decision>` ‏(idempotent عبر الـrestart — P0-08)، أصل `origin='strategy'` صادق (P0-05)، وبوابات الوسيط نفسها (Kill Switch/القاطع/الميزانيات) تحكم أوامر المؤلِّف. الواجهة: `POST /api/strategy/{validate,compile,research,paper/cycle}` — `docs/API-CONTRACT.md`، واختبارات القبول في `backend/tests/test_v19_strategy_builder.py` (69 اختباراً).
+
 ## ما الجديد في v1.6 | What's new in v1.6 — Product, Operations & Paper Trading (Developer 3)
 
 طبقة الاستخدام والتشغيل الكاملة (الوثيقة `03_Developer_Product_Operations_Paper.md`):
@@ -29,7 +38,7 @@ A full quantitative-trading lab powered by **21 agents** (each with its own anal
 2. **دفتر الصفقات يقسم القلب** — المواصفة 4.3: بيع 15 فوق مركز Long 10 يسجل الآن **سجلَّي محاسبة**: إغلاق 10 وحدة على Trade ID القديم بربحها المحقق ورسمها المخصص ومدة الاحتفاظ وMAE/MFE، ثم فتح 5 وحدة بمعرّف جديد والباقي من الرسوم. الكود القديم كان يُبطل معرّف الصفقة القديمة قبل كتابة السجل فيُنسب ربح الصفقة القديمة للصفقة الجديدة (يفسد win rate/expectancy/PF). الإغلاق الجزئي يحتفظ بنفس المعرف.
 3. **بوابة التعارض والحصة العائلية** — المواصفة 4.4: `conflict` المنطقي صار **conflict_level** بثلاث مستويات (high/medium/low بحدود ثابتة مجمّدة قبل أي تقييم OOS): high يحظر الدخول الجديد، medium يخفض الحجم ×0.5، ودخول جديد يتطلب **min_families_agree** عائلات مستقلة مؤيدة (الوكلاء الثلاثة في عائلة واحدة = صوت واحد). كل قرار يحمّل عقد RiskDecision: allow_new_entry / allow_reduce / allow_close / block_reasons / trace.
 4. **فشل الوكيل ≠ حياد** — المواصفة 4.5: كل ناتج وكيل يحمل `status: success/abstain/error/skipped`؛ الخطأ **لا يدخل مقام التصويت** إطلاقاً (كان يُضاف كتصويت محايد وهمي يخفف العائلة)، وفشل وكيل حرج (feed/quality/features/execution) يحظر الدخول الجديد للدورة مع إبقاء خفض/إغلاق المراكز ممكناً.
-5. **حالة جودة بيانات راكدة** — المواصفة 4.6/5.1: `DataQualityState` تراكمية لكل رمز بشدة monotonic (ok→warn→degraded→blocked): فساد OHLC/طوابع مكررة/شمعة متقادمة = حظر دخول جديد؛ نقص الحجم = خصم ثقة فقط؛ الشذوذ البياني من وكيل 14 **يرفع الحالة فعلاً** (كان ملاحظة في الطريق لا تصل للبوابة)؛ الإصلاحات تُسجل (repaired_fields + rows_in/out).
+5. **حالة جودة بيانات راكدة** — المواصفة 4.6/5.1: `DataQualityState` تراكمية لكل رمز بشدة monotonic (ok→warn→degraded→blocked): فساد OHLC/طوابع مكررة/شمعة متقادمة = حظر دخول جديد؛ نقص الحجم = خصم ثقة فقط؛ الشذوذ البياني من وكيل 14 **يرفع الحالة فعلاً** (كان ملاحظة في الطريق لا تصل للبوابة)؛ والإصلاحات تُسجل (repaired_fields + rows_in/out).
 6. **finality بالفائق** — المواصفة 5.2: شمعة yfinance الأخيرة غير المكتملة لا تُخدم للقرار أبداً، ومفتاح حارس الشموع يتتبع آخر شمعة **نهائية** — القرار لا يجري على شمعة غير مكتملة ولا يتكرر على نفس الشمعة.
 7. **لا سقوط صامت real→simulator** — المواصفة 5.3: `_fetch_frames` كان يستبدل بيانات المحاكي بصمت عندما لا تكون التغذية الحقيقية مهيأة؛ الآن فشل صريح إلا بـ`allow_simulator_fallback: true`، والسقوط يُعلن في المصدر.
 8. **استمرارية v2** — المواصفة 5.5: طابور التنفيذ، آخر طابع نهائي لكل رمز، منحنى الأسهم، `trade_seq`، كل حقول المراكز (trade_id/entry/MAE/MFE) تنجو من إعادة التشغيل؛ كتابة ذرية بـfsync؛ فحص اتساق (قيم غير منتهية = رفض الاستئناف)؛ أخطاء الحفظ تظهر في health (T18/T19).
@@ -81,7 +90,7 @@ A full quantitative-trading lab powered by **21 agents** (each with its own anal
 2. **الامتناع قيمة أولى (القسم 6.1)**: المحلل بلا دليل صالح يُصدر `direction="abstain"` مع `abstain_reason` بدل تصويت محايد اصطناعي؛ المجمّع **يستبعد** الممتنعين من درجات العائلات (لا تُخفِّف المقام) ويعرض `n_voting / n_abstained / abstained`.
 3. **التعارض يظهر لا يُخفى**: `conflict=true` عندما تتضارب عائلات قوية في الاتجاه (v1.5: أصبح مستويات ثلاثة تستخدمها بوابة المخاطر).
 4. **التسمية الصادقة (القسم 6.3)**: `confidence = abs(score)` ليست احتمالاً — المفتاح الأساسي صار `signal_strength` (والقديم معكوس للتوافق)، مع `fusion_score`، والمعايرة شرط لقراءتها كاحتمال.
-5. **شذوذ بيانات ≠ صدمة سوق (القسم 14 المستهدف)**: عائد مستحيل لنطاق الشمعة يُصنَّف `anomaly_type="data"` ويُحوَّل لبوابة الجودة؛ نصف الثقة للصدمات السوقية فقط (v1.5: التحويل يرفع حالة الجودة فعلاً).
+5. **شذوذ بيانات ≠ صدمة سوق (القسم 14 المستهدف)**: عائد مستحيل لنطاق الشمعة يُصنَّف `anomaly_type="data"` ويُحوّل لبوابة الجودة؛ نصف الثقة للصدمات السوقية فقط (v1.5: التحويل يرفع حالة الجودة فعلاً).
 6. **بوابة جودة البيانات تمنع الأوامر الجديدة (معيار القبول 2)**: بيانات `degraded/empty` تمنع أي تعرّض جديد — بينما أوامر تقليل المخاطر (وقف/تسوية القاطع) تمر دائماً.
 7. **دورة حياة الصفقة (القسم 7.2)**: `trade_id` موحد، دخول/خروج ومدة بالشموع و`mae/mfe` من قمم/قيعان الشمعة، وعلامة `closed` — معيار القبول 5 محقق.
 8. **المقاييس الموسّعة (القسم 8.1)**: `expectancy, avg_win/avg_loss, avg_duration_bars, n_completed_trades, max_consecutive_wins/losses, avg_mae_pct, avg_mfe_pct, exposure_pct, turnover_x` — وWin Rate/PF تُحسب على **الصفقات المكتملة** (الأساس معلن: `win_rate_basis`).
