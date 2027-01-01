@@ -243,11 +243,7 @@ class DemoBrokerAdapter:
     def __init__(self, transport, *, symbols=None, state_path="",
                  account_id="demo-account"):
         endpoint = str(getattr(transport, "endpoint", "demo://unknown"))
-        if not endpoint.startswith(self._DEMO_ENDPOINT_PREFIXES):
-            raise PermissionError(
-                "live real endpoints are refused in this build - the "
-                "demo adapter only accepts a demo-scoped transport "
-                "(demo://, demo-http:// or demo-https://)")
+        self._validate_endpoint(endpoint, transport)
         self.transport = transport
         self.symbols = list(symbols or [])
         self.state_path = str(state_path or "")
@@ -261,6 +257,19 @@ class DemoBrokerAdapter:
         self.kill_switch = {"active": False, "activated_at": None,
                             "operator": None, "reason": None}
         self.restored_from = None
+
+    def _validate_endpoint(self, endpoint, transport):
+        """Class hook (v1.9 Gate E): the demo adapter only accepts a
+        demo-scoped transport. The REAL adapter (live/real_adapter)
+        overrides this with its own endpoint + code gates - everything
+        else in this class (the honest order lifecycle, idempotency,
+        Unknown recovery, reconciliation, the durability contract) is
+        the SAME discipline a real broker deserves."""
+        if not endpoint.startswith(self._DEMO_ENDPOINT_PREFIXES):
+            raise PermissionError(
+                "live real endpoints are refused in this build - the "
+                "demo adapter only accepts a demo-scoped transport "
+                "(demo://, demo-http:// or demo-https://)")
 
     # ------------------------------------------------------------------
     def _audit(self, event, **facts):
