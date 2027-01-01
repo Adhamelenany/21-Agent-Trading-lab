@@ -1464,16 +1464,29 @@ class PaperBroker:
             }
             self._audit("reconciliation", ok=ok,
                         mismatches=None if ok else mismatches)
+            breach_persisted = True
             if not ok:
                 # C7: a breach blocks NEW exposure (risk-reducing stays
-                # possible) - persisted so it survives restart
-                self._persist()
-            return dict(self.reconciliation)
+                # possible) - persisted so it survives restart. v1.9
+                # (P0-06 close-out): the save's RESULT is returned - a
+                # breach that could not be saved is a live safety fact
+                # the caller must surface, never a silent loss.
+                breach_persisted = self._persist()
+            result = dict(self.reconciliation)
+            result["breach_persisted"] = breach_persisted
+            return result
 
     # ------------------------------------------------------------------
     # kill switch
     # ------------------------------------------------------------------
     def activate_kill_switch(self, operator="unknown", reason="not given"):
+        """v1.9 (P0-06 close-out): the switch ALWAYS latches in memory
+        first (the safe direction - a failed save can never unblock
+        trading), but the return value states honestly whether that
+        activation is DURABLE. Callers reporting success MUST read
+        ``persisted``: ``persisted=False`` means the switch may be
+        inactive again after a restart (the in-memory account stays
+        safe - it blocks new exposure either way)."""
         with self._lock:
             self.kill_switch = {"active": True,
                                 "activated_at": _utcnow(),
@@ -1481,16 +1494,26 @@ class PaperBroker:
                                 "reason": str(reason)[:300]}
             self._audit("kill_switch_activated", operator=str(operator)[:80],
                         reason=str(reason)[:300])
-            self._persist()
+            persisted = self._persist()
+            return {"active": True, "persisted": persisted,
+                    "persistence_ok": self.persistence_ok}
 
     def deactivate_kill_switch(self, operator="unknown",
                                 reason="not given"):
+        """v1.9 (P0-06 close-out): the deactivation is reported together
+        with its durability. A failed save means the DURABLE copy still
+        holds an ACTIVE switch - after a restart the account comes
+        back SAFE (switch active). The response must say so instead of
+        a plain success."""
         with self._lock:
             self.kill_switch.update({"active": False})
             self._audit("kill_switch_deactivated",
                         operator=str(operator)[:80],
                         reason=str(reason)[:300])
-            self._persist()
+            persisted = self._persist()
+            return {"active": self.kill_switch["active"],
+                    "persisted": persisted,
+                    "persistence_ok": self.persistence_ok}
 
     # ------------------------------------------------------------------
     # persistence: atomic save + VALIDATED restore (C6)

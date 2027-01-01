@@ -144,14 +144,167 @@ executes twice (also across a restart).
 Activate / clear the kill switch. Body: `{"operator", "reason"}`.
 While active, new exposure is refused (`kill_switch_active`);
 risk-reducing orders stay possible.
+v1.9 (P0-06): both responses carry `durable` — the activation/clear is
+always applied in memory first (the safe direction), but `durable`
+states whether the disk write succeeded. A failed write additionally
+returns `persistence_ok: false` and a `warning`: an unpersisted
+activation may be lost after a restart, while an unpersisted CLEAR
+leaves the durable switch ACTIVE (a restart comes back safe).
 
 ### POST /api/paper/reconcile
 Recompute balances from the trade ledger and compare. A mismatch
 opens a breach: new entries blocked, alert surfaced in state.
+v1.9 (P0-06): the response carries `durable` — `false` means the breach
+itself could NOT be saved (a restart would lose the block); the in-memory
+account still blocks new exposure either way.
 
 ### GET /api/paper/audit
 `{count, audit: [...]}` — the exportable audit trail (decision, data,
 costs, reason of every fill/reject).
+
+---
+
+## Live Demo (v1.9, Gate B) — `/api/live/demo/*`
+
+OFF by default (`live_demo.enabled` in config). When enabled the
+demo execution path runs over a REAL wire: a demo-scoped adapter
+(`demo://in-memory` or a `demo-http://host:port` sandbox broker — the
+stdlib `SandboxBrokerServer` speaks the broker contract on loopback).
+Real trading stays gated off (`LIVE_TRADING_ALLOWED=false`).
+
+- `GET /api/live/demo/state` — adapter state (demo_only, endpoint,
+  orders, kill switch, persistence health).
+- `POST /api/live/demo/order` — idempotent submit. Body:
+  `{client_order_id, symbol, side, qty, order_type?, limit_price?,
+  stop_dist?, stop_basis?}`. The stop contract is bound in the
+  idempotency fingerprint (a changed stop under the same id is a
+  400 `idempotency_key_conflict`), carried in the transport payload
+  and stored on the order record.
+- `POST /api/live/demo/cancel` `{order_id}` /
+  `POST /api/live/demo/replace` `{order_id, qty?, limit_price?}` —
+  `POST /api/live/demo/sync` — poll broker states, apply fills.
+- `POST /api/live/demo/recover` — resolve `Unknown` orders
+  (timeout / lost response) against the broker.
+- `POST /api/live/demo/reconcile` — compare local vs broker snapshot;
+  a breach that could not be saved returns `durable: false` + warning.
+- `POST /api/live/demo/kill` / `POST /api/live/demo/kill/clear` —
+  the same honest `durable` contract as the paper kill switch.
+
+Every mutating response carries `durable` — `false` means the local
+record could not be written to disk (the in-memory account stays
+safe; new orders are refused until the write heals).
+
+---
+
+---
+
+## Strategy Builder (v1.9, priority 3) — `/api/strategy/*`
+
+A user-authored strategy is a DECLARATIVE document (schema `sb/1`) —
+no code, no eval. It travels one path: **validate → compile →
+research → deploy to the isolated paper account**. The document is
+STATELESSLY the deployment: there is no server-side strategy registry,
+so a saved strategy can never drift from its validated source. The
+behaviour fingerprint is the identity — and it feeds the deterministic
+`client_order_id` of the paper path.
+
+Document shape (unknown keys are 400-refused, never silently ignored):
+
+```json
+{
+  "schema": "sb/1",
+  "name": "ema-cross",
+  "symbol": "BTC/USD",
+  "indicators": [
+    {"id": "fast", "kind": "ema", "period": 8, "input": "close"},
+    {"id": "slow", "kind": "ema", "period": 40},
+    {"id": "mac", "kind": "macd", "fast": 12, "slow": 26, "sig": 9}
+  ],
+  "entry_long":  "fast > slow AND mac.hist > 0",
+  "exit_long":   "fast < slow",
+  "entry_short": "fast < slow",
+  "exit_short":  "fast > slow",
+  "sizing":   {"mode": "risk_pct", "risk_pct": 1.0},
+  "execution": {"stop_dist": 0.02, "stop_basis": "dsl_stop_ratio"}
+}
+```
+
+- **Indicator kinds**: `sma ema rsi zscore atr adx stochastic vwap
+  vwap_session macd bollinger` (multi-output kinds expose
+  `<id>.line/.signal/.hist`, `<id>.upper/.mid/.lower`). Price fields
+  `open high low close volume` are usable directly. Expressions are
+  comparisons joined by `AND` / `OR` / `NOT` — a bare operand is never
+  a condition.
+- **The stop contract is MANDATORY** (`execution.stop_dist`): a
+  strategy without a stop is a naked position and is refused. The
+  engine's `stop_ratio_max` ceiling (R4-04) applies — out-of-range is
+  refused with the bound, never clamped.
+- **Sizing**: `risk_pct` (the stop loses exactly that % of equity) or
+  `notional_pct`; the account's `max_position_pct` cap ALWAYS applies
+  on top — a strategy may be more conservative than the account, never
+  more exposed.
+- The fingerprint hashes BEHAVIOUR only (schema, symbol, indicators,
+  rules, sizing, execution): `name`/`description` are metadata. A
+  re-described identical strategy keeps its identity and its live
+  orders; a behaviour change creates a new one.
+
+### POST /api/strategy/validate
+Body `{"strategy": {...}}`. Returns 200 with the full report —
+validation refusal is a RESULT, not an HTTP error:
+`{ok, valid, errors[], warnings[], strategy_fingerprint?,
+warmup_bars?}`. Structured errors carry `{code, path, message}`.
+Only a malformed envelope (missing/non-object `strategy`) is a 400.
+
+### POST /api/strategy/compile
+Validate + compile. 200: `{ok, compiled: {strategy_fingerprint,
+short_id, indicators, rules (round-tripped), sizing, stop_contract,
+warmup_bars, decision_price, execution_semantics}}`. An invalid
+document is 400 `error.reason = "strategy_validation_failed"` with the
+FULL report in `detail` — a partial compilation of a broken document
+never exists.
+
+### POST /api/strategy/research
+Body `{"strategy": {...}, "bars": 100..5000}`. An isolated,
+DETERMINISTIC replay of the compiled strategy (synchronous — the
+response IS the completed run record with start/finish timestamps and
+config identity). The replay follows the engine's own discipline:
+decisions on a bar's close execute at the NEXT bar's open (no
+look-ahead), every fill pays commission + slippage + half the assumed
+spread (stops pay the `stop_slippage_mult` multiplier — the same
+channels the PaperBroker charges), intra-candle stops fill at the
+level (a gap-through fills at the open), a still-open position at the
+end is force-closed WITH costs and counted `open_at_end` — never
+reclassified as a closed round trip. The response carries metrics from
+the engine's own `compute_metrics` (completed round trips, net of
+fees), a costed buy & hold baseline, `edge_vs_buy_hold_pct`, and an
+honest verdict: a zero-trade run is labelled `no_trades` with its
+reason, and `sample: "in_sample_only"` — a single-window replay makes
+NO out-of-sample claim.
+
+### POST /api/strategy/paper/cycle
+Body `{"strategy": {...}}`. Requires the paper layer (404 when
+disabled, like every `/api/paper/*` route). One strategy cycle into
+the isolated paper account:
+
+1. read the engine's latest FINAL candle — a forming bar is an
+   `abstain` (`bar_not_final`), never a decision on partial data;
+2. evaluate the compiled strategy (pure): warmup and conflicting
+   entries abstain WITH reasons; there are NO implicit reversals (a
+   long closes via `exit_long` or the stop, never a silent flip);
+3. submit the position delta (target − current paper position) as ONE
+   audited intent with the deterministic, content-bound
+   `client_order_id = "strategy|sb:<fp16>:<symbol>:<bar_ts>:<decision>"`
+   — replays hit the broker's idempotency ledger instead of doubling
+   the position, across restarts too;
+4. the fill happens on the NEXT final bar's open (the broker's event
+   clock) — this cycle submits, it never pretends the fill happened.
+
+The broker's own risk gates (kill switch, breaker, session budgets,
+exposure caps) still apply — a builder order never bypasses them; a
+risk-refused order returns `ok: false` with the honest `reason_code`.
+A failed durable save is a 503 `durability_failure` (never a false
+acceptance). The `durable: true` on a successful submit means the
+order record is on disk — the broker's submit is atomic-durable.
 
 ---
 

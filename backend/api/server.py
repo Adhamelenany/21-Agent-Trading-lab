@@ -44,11 +44,21 @@ try:
     from ..engine.config import SEMANTICS_VERSION
     from ..paper import PaperOrderError
     from ..paper import settings as paper_settings
+    from ..live import LiveAdapterError
+    from ..live import settings as live_settings
+    from ..strategy import (StrategyValidationError, compile_strategy,
+                            run_strategy_research, strategy_paper_cycle,
+                            validate_strategy)
 except ImportError:  # 'backend' as the sys.path root
     from engine import research as research_mod
     from engine.config import SEMANTICS_VERSION
     from paper import PaperOrderError
     from paper import settings as paper_settings
+    from live import LiveAdapterError
+    from live import settings as live_settings
+    from strategy import (StrategyValidationError,  # type: ignore
+                          compile_strategy, run_strategy_research,
+                          strategy_paper_cycle, validate_strategy)
 
 
 class SourceBody(BaseModel):
@@ -80,6 +90,30 @@ class PaperOrderBody(BaseModel):
 class KillSwitchBody(BaseModel):
     operator: str = "unknown"
     reason: str = "not given"
+
+
+# v1.9 (Gate B): the live-demo order body. The stop contract
+# (stop_dist / stop_basis) travels explicitly - the SAME validation
+# and fingerprint binding the PaperBroker applies.
+class LiveDemoOrderBody(BaseModel):
+    client_order_id: str
+    symbol: str
+    side: str
+    qty: float
+    order_type: str = "market"
+    limit_price: Optional[float] = None
+    stop_dist: Optional[float] = None
+    stop_basis: Optional[str] = None
+
+
+class LiveDemoReplaceBody(BaseModel):
+    order_id: str
+    qty: Optional[float] = None
+    limit_price: Optional[float] = None
+
+
+class LiveDemoCancelBody(BaseModel):
+    order_id: str
 
 
 # v1.5 (spec 5.8): explicit mode contract - each research mode runs ONLY
@@ -181,6 +215,15 @@ def create_app(engine):
 
     # the isolated paper layer (spec P1-1). None when disabled in config.
     paper = paper_settings.build_paper_broker(engine)
+    # v1.9 (Gate B): the LIVE DEMO execution path - a demo-scoped
+    # adapter (in-memory OR a real-HTTP sandbox broker) wired through
+    # the same honest durability contract as the paper account.
+    # None (the default) when the operator has not enabled it; REAL
+    # trading stays gated off (LIVE_TRADING_ALLOWED=False, D7).
+    try:
+        live_demo = live_settings.build_live_demo(engine)
+    except (ValueError, PermissionError) as exc:
+        raise RuntimeError(f"live_demo config refused: {exc}") from exc
     runs = RunTracker()
 
     # unified error envelope: HTTPException -> detail + error block
@@ -530,26 +573,323 @@ def create_app(engine):
     @app.post("/api/paper/kill")
     def paper_kill(body: KillSwitchBody):
         b = _paper_or_404()
-        b.activate_kill_switch(operator=body.operator, reason=body.reason)
-        return {"ok": True, "kill_switch": b.state()["kill_switch"]}
+        # v1.9 (P0-06 close-out): the activation is ALWAYS applied in
+        # memory (the safe direction), but `durable` states honestly
+        # whether it survived the disk write - a failed save must
+        # never be reported as durable success.
+        out = b.activate_kill_switch(operator=body.operator,
+                                     reason=body.reason)
+        durable = bool(out.get("persisted"))
+        resp = {"ok": True, "durable": durable,
+                "kill_switch": b.state()["kill_switch"]}
+        if not durable:
+            resp["persistence_ok"] = bool(
+                b.state().get("persistence_ok"))
+            resp["warning"] = ("kill switch is ACTIVE in memory but NOT "
+                               "durably saved - it may be inactive again "
+                               "after a restart")
+        return resp
 
     @app.post("/api/paper/kill/clear")
     def paper_kill_clear(body: KillSwitchBody):
         b = _paper_or_404()
-        b.deactivate_kill_switch(operator=body.operator, reason=body.reason)
-        return {"ok": True, "kill_switch": b.state()["kill_switch"]}
+        # v1.9 (P0-06 close-out): the same honest contract for the
+        # clear - a failed save leaves the DURABLE switch active, so a
+        # restart returns SAFE (active), which the caller must know.
+        out = b.deactivate_kill_switch(operator=body.operator,
+                                       reason=body.reason)
+        durable = bool(out.get("persisted"))
+        resp = {"ok": True, "durable": durable,
+                "kill_switch": b.state()["kill_switch"]}
+        if not durable:
+            resp["persistence_ok"] = bool(
+                b.state().get("persistence_ok"))
+            resp["warning"] = ("kill switch is INACTIVE in memory but "
+                               "NOT durably saved - it will be ACTIVE "
+                               "again after a restart")
+        return resp
 
     @app.post("/api/paper/reconcile")
     def paper_reconcile():
         b = _paper_or_404()
+        # v1.9 (P0-06 close-out): a breach that could not be saved is
+        # surfaced as durable=False instead of a misleading ok-only
+        # success (a restart would lose the breach block).
         result = b.reconcile()
-        return {"ok": result["ok"], "reconciliation": result}
+        durable = result.get("ok") is True or \
+            bool(result.get("breach_persisted", True))
+        resp = {"ok": result["ok"], "durable": durable,
+                "reconciliation": result}
+        if not durable:
+            resp["warning"] = ("reconciliation breach NOT durably saved - "
+                               "it may be lost after a restart")
+        return resp
 
     @app.get("/api/paper/audit")
     def paper_audit():
         b = _paper_or_404()
         log = b.export_audit()
         return {"count": len(log), "audit": log}
+
+    # ------------------------------------------------------------------
+    # v1.9 (Gate B): the LIVE DEMO execution path (/api/live/demo/*).
+    # OFF by default (live_demo.enabled in config). Demo-scoped only:
+    # the adapter refuses every non-demo endpoint, real trading
+    # remains gated off. Every mutating response carries `durable`
+    # - the same honest durability contract as the paper layer.
+    # ------------------------------------------------------------------
+    def _live_demo_or_404():
+        if live_demo is None:
+            raise HTTPException(
+                status_code=404,
+                detail="live demo disabled in config - set "
+                       "live_demo.enabled=true (real trading stays "
+                       "gated off regardless)")
+        return live_demo
+
+    @app.get("/api/live/demo/state")
+    def live_demo_state():
+        return _live_demo_or_404().state()
+
+    @app.post("/api/live/demo/order")
+    def live_demo_order(body: LiveDemoOrderBody):
+        ld = _live_demo_or_404()
+        try:
+            order = ld.submit_intent(body.model_dump())
+        except LiveAdapterError as exc:
+            return api_error(400, "invalid_intent",
+                             "live_demo_intent_refused", str(exc))
+        return {"ok": order["status"] not in ("Rejected",),
+                "order": order,
+                "durable": bool(order.get("durable", False)),
+                "state": ld.state()}
+
+    @app.post("/api/live/demo/cancel")
+    def live_demo_cancel(body: LiveDemoCancelBody):
+        ld = _live_demo_or_404()
+        try:
+            order = ld.cancel(body.order_id)
+        except LiveAdapterError as exc:
+            return api_error(400, "invalid_request",
+                             "live_demo_cancel_refused", str(exc))
+        return {"ok": True, "order": order,
+                "durable": bool(order.get("durable", False))}
+
+    @app.post("/api/live/demo/replace")
+    def live_demo_replace(body: LiveDemoReplaceBody):
+        ld = _live_demo_or_404()
+        try:
+            order = ld.replace(body.order_id, qty=body.qty,
+                               limit_price=body.limit_price)
+        except LiveAdapterError as exc:
+            return api_error(400, "invalid_request",
+                             "live_demo_replace_refused", str(exc))
+        return {"ok": True, "order": order,
+                "durable": bool(order.get("durable", False))}
+
+    @app.post("/api/live/demo/sync")
+    def live_demo_sync():
+        ld = _live_demo_or_404()
+        try:
+            changed = ld.sync()
+        except LiveAdapterError as exc:
+            return api_error(502, "broker_error",
+                             "live_demo_sync_refused", str(exc))
+        return {"ok": True, "changed": changed,
+                "durable": all(o.get("durable", False)
+                               for o in changed) if changed else True}
+
+    @app.post("/api/live/demo/recover")
+    def live_demo_recover():
+        ld = _live_demo_or_404()
+        try:
+            recovered = ld.recover_unknown()
+        except LiveAdapterError as exc:
+            return api_error(502, "broker_error",
+                             "live_demo_recover_refused", str(exc))
+        return {"ok": True, "recovered": recovered,
+                "durable": all(o.get("durable", False)
+                               for o in recovered) if recovered else True}
+
+    @app.post("/api/live/demo/reconcile")
+    def live_demo_reconcile():
+        ld = _live_demo_or_404()
+        try:
+            result = ld.reconcile()
+        except LiveAdapterError as exc:
+            return api_error(502, "broker_error",
+                             "live_demo_reconcile_refused", str(exc))
+        durable = result.get("ok") is True or \
+            bool(result.get("durable", True))
+        resp = {"ok": result["ok"], "durable": durable,
+                "reconciliation": result}
+        if not durable:
+            resp["warning"] = ("demo reconciliation breach NOT durably "
+                               "saved - it may be lost after a restart")
+        return resp
+
+    @app.post("/api/live/demo/kill")
+    def live_demo_kill(body: KillSwitchBody):
+        ld = _live_demo_or_404()
+        out = ld.activate_kill_switch(operator=body.operator,
+                                     reason=body.reason)
+        durable = bool(out.get("persisted"))
+        resp = {"ok": True, "durable": durable,
+                "kill_switch": ld.state()["kill_switch"]}
+        if not durable:
+            resp["persistence_ok"] = bool(
+                ld.state().get("persistence_ok"))
+            resp["warning"] = ("demo kill switch is ACTIVE in memory "
+                               "but NOT durably saved - it may be "
+                               "inactive again after a restart")
+        return resp
+
+    @app.post("/api/live/demo/kill/clear")
+    def live_demo_kill_clear(body: KillSwitchBody):
+        ld = _live_demo_or_404()
+        out = ld.deactivate_kill_switch(operator=body.operator,
+                                        reason=body.reason)
+        durable = bool(out.get("persisted"))
+        resp = {"ok": True, "durable": durable,
+                "kill_switch": ld.state()["kill_switch"]}
+        if not durable:
+            resp["persistence_ok"] = bool(
+                ld.state().get("persistence_ok"))
+            resp["warning"] = ("demo kill switch is INACTIVE in memory "
+                               "but NOT durably saved - it will be ACTIVE "
+                               "again after a restart")
+        return resp
+
+    # ------------------------------------------------------------------
+    # v1.9 (priority 3): the STRATEGY BUILDER (/api/strategy/*).
+    #
+    # A user-authored strategy is a DECLARATIVE DSL document (no code,
+    # no eval - see backend/strategy/dsl.py). The routes follow the
+    # author's workflow: validate -> compile -> research -> deploy to
+    # the isolated paper account. The document is STATELESSLY the
+    # deployment: there is no server-side strategy registry, so a saved
+    # strategy can never drift from its validated source - the
+    # behaviour fingerprint IS the identity, and it feeds the
+    # deterministic client_order_id of the paper path (content-bound
+    # idempotency, the same discipline the engine's own bridge uses).
+    #
+    # Bodies are read raw (request.json) - NOT via pydantic models -
+    # because the DSL document is validated by the strategy validator
+    # (whose error report is the contract), and FastAPI's own 422
+    # would bypass the unified error envelope.
+    # ------------------------------------------------------------------
+    async def _strategy_doc_or_400(request: Request):
+        """Extract {"strategy": {...}} from the body; None + a ready
+        JSONResponse when the request is not a well-formed envelope."""
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001 - any parse failure is a 400
+            return None, api_error(
+                400, "invalid_body", "body_not_json",
+                "the request body must be JSON: "
+                '{"strategy": {...}, ...}')
+        if not isinstance(body, dict) or \
+                not isinstance(body.get("strategy"), dict):
+            return None, api_error(
+                400, "invalid_body", "strategy_not_object",
+                'the body must carry the strategy document under '
+                '"strategy" as an object')
+        return body, None
+
+    def _compile_or_400(strategy):
+        try:
+            return compile_strategy(strategy, engine_config=engine.config), \
+                None
+        except StrategyValidationError as exc:
+            report = exc.report
+            return None, api_error(
+                400, "invalid_strategy", "strategy_validation_failed",
+                f"the strategy document has {len(report['errors'])} "
+                f"error(s) - see detail",
+                legacy_detail={"errors": report["errors"],
+                               "warnings": report["warnings"]})
+
+    @app.post("/api/strategy/validate")
+    async def strategy_validate_route(request: Request):
+        """Validate a DSL document. A validation refusal is a RESULT
+        (200 with valid:false and the full error/warning report), not
+        an HTTP error - this endpoint's job is precisely to say what
+        is wrong. Only a malformed request envelope is a 400."""
+        body, envelope_error = await _strategy_doc_or_400(request)
+        if envelope_error is not None:
+            return envelope_error
+        report = validate_strategy(body["strategy"],
+                                   engine_config=engine.config)
+        return {"ok": report["valid"], "valid": report["valid"],
+                "errors": report["errors"],
+                "warnings": report["warnings"],
+                "strategy_fingerprint": report["strategy_fingerprint"],
+                "warmup_bars": report["warmup_bars"]}
+
+    @app.post("/api/strategy/compile")
+    async def strategy_compile_route(request: Request):
+        """Validate + compile. An invalid document is REFUSED with the
+        full report in the 400 envelope - a partial compilation of a
+        broken document must never exist."""
+        body, envelope_error = await _strategy_doc_or_400(request)
+        if envelope_error is not None:
+            return envelope_error
+        compiled, validation_error = _compile_or_400(body["strategy"])
+        if validation_error is not None:
+            return validation_error
+        return {"ok": True, "compiled": compiled.describe()}
+
+    @app.post("/api/strategy/research")
+    async def strategy_research_route(request: Request):
+        """Replay the strategy over history (isolated, deterministic,
+        next-open fills, full cost discipline, honest verdict). Runs
+        synchronously - a single-window replay is vectorised and fast,
+        and a synchronous response cannot present a stale result as
+        the current run's (the response IS the completed run record,
+        with start/finish timestamps and its config identity)."""
+        body, envelope_error = await _strategy_doc_or_400(request)
+        if envelope_error is not None:
+            return envelope_error
+        bars = body.get("bars", 500)
+        if isinstance(bars, bool) or not isinstance(bars, int) \
+                or not 100 <= bars <= 5000:
+            return api_error(
+                400, "invalid_value", "bars_out_of_range",
+                "bars must be between 100 and 5000")
+        compiled, validation_error = _compile_or_400(body["strategy"])
+        if validation_error is not None:
+            return validation_error
+        try:
+            return run_strategy_research(compiled, engine, bars=bars)
+        except RuntimeError as exc:
+            return api_error(500, "strategy_research_failed",
+                             "research_frame_refused", str(exc))
+
+    @app.post("/api/strategy/paper/cycle")
+    async def strategy_paper_route(request: Request):
+        """One strategy cycle into the ISOLATED paper account: decide on
+        the engine's latest FINAL bar, submit the position delta as
+        ONE audited, content-bound idempotent intent (origin
+        'strategy', deterministic client_order_id). The broker's own
+        risk gates (kill switch, breaker, budgets, caps) still apply -
+        a builder order never bypasses them. Requires the paper layer
+        (404 when disabled)."""
+        b = _paper_or_404()
+        body, envelope_error = await _strategy_doc_or_400(request)
+        if envelope_error is not None:
+            return envelope_error
+        compiled, validation_error = _compile_or_400(body["strategy"])
+        if validation_error is not None:
+            return validation_error
+        try:
+            return strategy_paper_cycle(compiled, engine, b)
+        except PaperOrderError as exc:
+            msg = str(exc)
+            if msg.startswith("durability_failure"):
+                return api_error(503, "durability_failure",
+                                 "strategy_paper_not_persisted", msg)
+            return api_error(400, "invalid_intent",
+                             "strategy_paper_intent_refused", msg)
 
     @app.on_event("shutdown")
     def _save_paper_state():

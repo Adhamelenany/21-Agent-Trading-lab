@@ -10,6 +10,15 @@ A full quantitative-trading lab powered by **21 agents** (each with its own anal
 >
 > Run with paper money only. After the adversarial v1.2 review we state plainly: the 9 analysts all read the **same price series** (after family aggregation the true signal sources ≈ 2 correlated signals, not 21 independent ones), the free yfinance window is for exploration, not statistical validation, and every displayed metric is annualized on the configured bar frequency (`bar_minutes`).
 
+## ما الجديد في v1.9 | What's new in v1.9 — Strategy Builder (الأولوية 3)
+
+**Strategy Builder**: مؤلِّف استراتيجيات المستخدم من مستند تصريحي (DSL) إلى حساب Paper المعزول:
+
+1. **DSL + Validator** — مستند `sb/1` تصريحي بلا كود ولا `eval`: مؤشرات (sma/ema/rsi/zscore/atr/adx/stochastic/vwap/vwap_session/macd/bollinger) وتعبيرات مقارنة بوAND/OR/NOT؛ المفاتيح المجهولة خطأ صريح، الحدود (stop_ratio_max وفق R4-04) تُرفض لا تُقصّ، عقد الوقف إلزامي (لا مراكز عارية)، والتقرير يجمع كل الأخطاء ببنية `{code, path, message}`.
+2. **Compiler** — بصمة سلوك (`strategy_fingerprint` = SHA-256 على السلوك فقط: الوصف البياني metadata لا يغيّر الهوية فلا تتضاعف الأوامر الحية عند إعادة التسمية)، تحجيم deterministic تحت سقف الحساب (`max_position_pct`)، امتناع صريح بأسباب (warmup/تعارض إشارات الدخول/عدم كفاية الحجم)، ولا انعكاسات ضمنية — كل شيء قابل للاختبار بلا تأثير جانبي.
+3. **Research/Paper workflow** — إعادة تشغيل معزولة deterministic: القرار على إغلاق الشمعة والتنفيذ على افتتاح التالية (لا نظرة مستقبلية)، التكاليف بقنوات الـPaperBroker نفسها (commission + slippage + نصف السبريد، والوقف بمضاعف stop_slippage_mult)، الوقف داخل الشمعة وفجوة الافتتاح `gap_through`، والإغلاق القسري معلَن (`open_at_end`) ولا يُعاد تصنيفه كصفقة مكتملة. الخلاصة صادقة: `no_trades` بسببه، و`in_sample_only` بلا أي ادعاء out-of-sample، مع خط أساس buy&hold مكلف و`edge_vs_buy_hold_pct`.
+4. **النشر إلى Paper** — قرار واحد لكل شمعة نهائية، دلتا المركز بأمر واحد بأثر تدقيقي وبصمة أمر deterministic ‏`strategy|sb:<fp>:<symbol>:<bar_ts>:<decision>` ‏(idempotent عبر الـrestart — P0-08)، أصل `origin='strategy'` صادق (P0-05)، وبوابات الوسيط نفسها (Kill Switch/القاطع/الميزانيات) تحكم أوامر المؤلِّف. الواجهة: `POST /api/strategy/{validate,compile,research,paper/cycle}` — `docs/API-CONTRACT.md`، واختبارات القبول في `backend/tests/test_v19_strategy_builder.py` (69 اختباراً).
+
 ## ما الجديد في v1.6 | What's new in v1.6 — Product, Operations & Paper Trading (Developer 3)
 
 طبقة الاستخدام والتشغيل الكاملة (الوثيقة `03_Developer_Product_Operations_Paper.md`):
