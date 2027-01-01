@@ -17,4 +17,8 @@ from .demo_adapter import (  # noqa: F401
     InMemoryDemoTransport, LiveAdapterError, DemoTimeout,
 )
 from .http_transport import HTTPDemoTransport  # noqa: F401
+from .real_adapter import (  # noqa: F401
+    ARM_PHRASE, REQUIRED_ACKNOWLEDGEMENT, RealBrokerAdapter,
+    RealHTTPTransport,
+)
 from .sandbox_server import SandboxBrokerServer  # noqa: F401
