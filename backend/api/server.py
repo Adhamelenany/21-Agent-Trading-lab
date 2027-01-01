@@ -49,6 +49,8 @@ try:
     from ..strategy import (StrategyValidationError, compile_strategy,
                             run_strategy_research, strategy_paper_cycle,
                             validate_strategy)
+    from ..assistant import ToolError as AssistantToolError
+    from ..assistant import settings as assistant_settings
 except ImportError:  # 'backend' as the sys.path root
     from engine import research as research_mod
     from engine.config import SEMANTICS_VERSION
@@ -59,6 +61,8 @@ except ImportError:  # 'backend' as the sys.path root
     from strategy import (StrategyValidationError,  # type: ignore
                           compile_strategy, run_strategy_research,
                           strategy_paper_cycle, validate_strategy)
+    from assistant import ToolError as AssistantToolError  # type: ignore
+    from assistant import settings as assistant_settings
 
 
 class SourceBody(BaseModel):
@@ -224,6 +228,15 @@ def create_app(engine):
         live_demo = live_settings.build_live_demo(engine)
     except (ValueError, PermissionError) as exc:
         raise RuntimeError(f"live_demo config refused: {exc}") from exc
+    # v1.9 (feature 4): the AI Assistant - a deterministic, read-only
+    # front-end over the closed tool registry (the SAME registry the
+    # MCP server exposes). None when disabled in config; every
+    # operation is written to the assistant operation log.
+    try:
+        assistant = assistant_settings.build_assistant(
+            engine, paper, live_demo)
+    except ValueError as exc:
+        raise RuntimeError(f"assistant config refused: {exc}") from exc
     runs = RunTracker()
 
     # unified error envelope: HTTPException -> detail + error block
@@ -759,6 +772,74 @@ def create_app(engine):
                                "but NOT durably saved - it will be ACTIVE "
                                "again after a restart")
         return resp
+
+    # ------------------------------------------------------------------
+    # v1.9 (feature 4): the AI ASSISTANT (/api/assistant/*).
+    #
+    # A deterministic, read-only, permissioned front-end over the
+    # closed tool registry - the SAME registry the MCP server (feature
+    # 5) exposes. Refusals (unknown intent, ungranted scope, refused
+    # tool arguments) are RESULTS with a refusal envelope, not HTTP
+    # errors: the assistant's whole job is to say no clearly. Every
+    # operation is written to the assistant operation log.
+    # ------------------------------------------------------------------
+    def _assistant_or_404():
+        if assistant is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": "assistant disabled",
+                        "hint": "set config 'assistant'.enabled' = true"})
+        return assistant
+
+    @app.get("/api/assistant/tools")
+    def assistant_tools():
+        """The closed toolset with the granted scopes - what THIS
+        assistant can do, with one example utterance per tool."""
+        a = _assistant_or_404()
+        return {"tools": a.registry.list(),
+                "granted": list(a.grants)}
+
+    @app.post("/api/assistant/ask")
+    async def assistant_ask(request: Request):
+        """Route one utterance through the assistant. Body:
+        {"text": "...", "arguments": {...}, "session_id": "..."}.
+        The structured arguments are the honest channel for payloads
+        (the strategy document, the research window) - the text is for
+        intent, not for scraping documents out of prose."""
+        a = _assistant_or_404()
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001 - any parse failure is a 400
+            return api_error(
+                400, "invalid_body", "body_not_json",
+                'the request body must be JSON: {"text": "...", '
+                '"arguments": {...}}')
+        if not isinstance(body, dict):
+            return api_error(
+                400, "invalid_body", "body_not_object",
+                "the request body must be a JSON object")
+        text = body.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return api_error(
+                400, "invalid_body", "text_missing",
+                'a non-empty "text" string is required')
+        arguments = body.get("arguments")
+        if arguments is not None and not isinstance(arguments, dict):
+            return api_error(
+                400, "invalid_body", "arguments_not_object",
+                '"arguments" must be a JSON object when present')
+        session_id = body.get("session_id")
+        if session_id is not None and \
+                (not isinstance(session_id, str) or not session_id):
+            return api_error(
+                400, "invalid_body", "session_id_invalid",
+                '"session_id" must be a non-empty string when present')
+        try:
+            return a.handle(text, arguments=arguments,
+                            session_id=session_id)
+        except ValueError as exc:
+            return api_error(400, "invalid_input",
+                             "assistant_input_refused", str(exc))
 
     # ------------------------------------------------------------------
     # v1.9 (priority 3): the STRATEGY BUILDER (/api/strategy/*).
