@@ -120,6 +120,14 @@ class LiveDemoCancelBody(BaseModel):
     order_id: str
 
 
+# v1.9 (Gate E): the real-adapter arming body - the operator, the
+# reason and the exact confirmation phrase (never a default).
+class LiveRealArmBody(BaseModel):
+    operator: str = "unknown"
+    reason: str = "not given"
+    confirm: str = ""
+
+
 # v1.5 (spec 5.8): explicit mode contract - each research mode runs ONLY
 # the experiment its name states; the full suite is the explicit
 # "research_suite" mode. Unknown modes get 400 with the descriptions.
@@ -228,6 +236,16 @@ def create_app(engine):
         live_demo = live_settings.build_live_demo(engine)
     except (ValueError, PermissionError) as exc:
         raise RuntimeError(f"live_demo config refused: {exc}") from exc
+    # v1.9 (Gate E): the LIVE REAL execution path - OFF by default and
+    # gated by a five-gate arming sequence (code constant + config
+    # acknowledgement + environment credentials + a real https://
+    # endpoint + the runtime arming action that never survives a
+    # restart). None when disabled; a partially-armed config is a loud
+    # startup failure, never a silent downgrade.
+    try:
+        live_real = live_settings.build_live_real(engine)
+    except (ValueError, PermissionError) as exc:
+        raise RuntimeError(f"live_real config refused: {exc}") from exc
     # v1.9 (feature 4): the AI Assistant - a deterministic, read-only
     # front-end over the closed tool registry (the SAME registry the
     # MCP server exposes). None when disabled in config; every
@@ -771,6 +789,171 @@ def create_app(engine):
             resp["warning"] = ("demo kill switch is INACTIVE in memory "
                                "but NOT durably saved - it will be ACTIVE "
                                "again after a restart")
+        return resp
+
+    # ------------------------------------------------------------------
+    # v1.9 (Gate E): the LIVE REAL execution path (/api/live/real/*).
+    #
+    # OFF by default (live_real.enabled in config, plus the code
+    # constant, the typed acknowledgement and the environment
+    # credentials). The adapter starts DISARMED: arming is an explicit
+    # runtime action that never survives a restart, and NO AI /
+    # Builder / MCP surface can activate it. Every mutating response
+    # carries `durable` - the same honest durability contract as the
+    # paper and demo layers.
+    # ------------------------------------------------------------------
+    def _live_real_or_404():
+        if live_real is None:
+            raise HTTPException(
+                status_code=404,
+                detail="live real disabled in config - the five-gate "
+                       "arming sequence is documented in "
+                       "backend/live/real_adapter.py and "
+                       "docs/API-CONTRACT.md")
+        return live_real
+
+    @app.get("/api/live/real/state")
+    def live_real_state():
+        return _live_real_or_404().state()
+
+    @app.post("/api/live/real/arm")
+    def live_real_arm(body: LiveRealArmBody):
+        lr = _live_real_or_404()
+        try:
+            out = lr.arm(operator=body.operator, reason=body.reason,
+                         confirm=body.confirm)
+        except LiveAdapterError as exc:
+            return api_error(400, "not_armed",
+                             "real_adapter_arm_refused", str(exc))
+        resp = {"ok": True, "armed": True,
+                "durable": bool(out.get("persisted")),
+                "arming": lr.state()["arming"]}
+        if not out.get("persisted"):
+            resp["persistence_ok"] = bool(out.get("persistence_ok"))
+            resp["warning"] = ("armed in memory but the arming audit "
+                               "could NOT be durably saved")
+        return resp
+
+    @app.post("/api/live/real/disarm")
+    def live_real_disarm(body: KillSwitchBody):
+        lr = _live_real_or_404()
+        out = lr.disarm(operator=body.operator, reason=body.reason)
+        return {"ok": True, "armed": False,
+                "durable": bool(out.get("persisted")),
+                "arming": lr.state()["arming"]}
+
+    @app.post("/api/live/real/order")
+    def live_real_order(body: LiveDemoOrderBody):
+        lr = _live_real_or_404()
+        try:
+            order = lr.submit_intent(body.model_dump())
+        except LiveAdapterError as exc:
+            msg = str(exc)
+            if msg.startswith("not_armed"):
+                return api_error(409, "not_armed",
+                                 "real_adapter_not_armed", msg)
+            return api_error(400, "invalid_intent",
+                             "live_real_intent_refused", msg)
+        return {"ok": order["status"] not in ("Rejected",),
+                "order": order,
+                "durable": bool(order.get("durable", False)),
+                "armed": lr.state()["armed"],
+                "state": lr.state()}
+
+    @app.post("/api/live/real/cancel")
+    def live_real_cancel(body: LiveDemoCancelBody):
+        lr = _live_real_or_404()
+        try:
+            order = lr.cancel(body.order_id)
+        except LiveAdapterError as exc:
+            return api_error(400, "invalid_request",
+                             "live_real_cancel_refused", str(exc))
+        return {"ok": True, "order": order,
+                "durable": bool(order.get("durable", False))}
+
+    @app.post("/api/live/real/replace")
+    def live_real_replace(body: LiveDemoReplaceBody):
+        lr = _live_real_or_404()
+        try:
+            order = lr.replace(body.order_id, qty=body.qty,
+                               limit_price=body.limit_price)
+        except LiveAdapterError as exc:
+            return api_error(400, "invalid_request",
+                             "live_real_replace_refused", str(exc))
+        return {"ok": True, "order": order,
+                "durable": bool(order.get("durable", False))}
+
+    @app.post("/api/live/real/sync")
+    def live_real_sync():
+        lr = _live_real_or_404()
+        try:
+            changed = lr.sync()
+        except LiveAdapterError as exc:
+            return api_error(502, "broker_error",
+                             "live_real_sync_refused", str(exc))
+        return {"ok": True, "changed": changed,
+                "durable": all(o.get("durable", False)
+                               for o in changed) if changed else True}
+
+    @app.post("/api/live/real/recover")
+    def live_real_recover():
+        lr = _live_real_or_404()
+        try:
+            recovered = lr.recover_unknown()
+        except LiveAdapterError as exc:
+            return api_error(502, "broker_error",
+                             "live_real_recover_refused", str(exc))
+        return {"ok": True, "recovered": recovered,
+                "durable": all(o.get("durable", False)
+                               for o in recovered) if recovered else True}
+
+    @app.post("/api/live/real/reconcile")
+    def live_real_reconcile():
+        lr = _live_real_or_404()
+        try:
+            result = lr.reconcile()
+        except LiveAdapterError as exc:
+            return api_error(502, "broker_error",
+                             "live_real_reconcile_refused", str(exc))
+        durable = result.get("ok") is True or \
+            bool(result.get("durable", True))
+        resp = {"ok": result["ok"], "durable": durable,
+                "reconciliation": result}
+        if not durable:
+            resp["warning"] = ("real reconciliation breach NOT durably "
+                               "saved - it may be lost after a restart")
+        return resp
+
+    @app.post("/api/live/real/kill")
+    def live_real_kill(body: KillSwitchBody):
+        lr = _live_real_or_404()
+        out = lr.activate_kill_switch(operator=body.operator,
+                                      reason=body.reason)
+        durable = bool(out.get("persisted"))
+        resp = {"ok": True, "durable": durable,
+                "kill_switch": lr.state()["kill_switch"]}
+        if not durable:
+            resp["persistence_ok"] = bool(
+                lr.state().get("persistence_ok"))
+            resp["warning"] = ("real kill switch is ACTIVE in memory "
+                               "but NOT durably saved - it may be "
+                               "inactive again after a restart")
+        return resp
+
+    @app.post("/api/live/real/kill/clear")
+    def live_real_kill_clear(body: KillSwitchBody):
+        lr = _live_real_or_404()
+        out = lr.deactivate_kill_switch(operator=body.operator,
+                                        reason=body.reason)
+        durable = bool(out.get("persisted"))
+        resp = {"ok": True, "durable": durable,
+                "kill_switch": lr.state()["kill_switch"]}
+        if not durable:
+            resp["persistence_ok"] = bool(
+                lr.state().get("persistence_ok"))
+            resp["warning"] = ("real kill switch is INACTIVE in memory "
+                               "but NOT durably saved - it will be "
+                               "ACTIVE again after a restart")
         return resp
 
     # ------------------------------------------------------------------
