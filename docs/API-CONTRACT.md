@@ -196,6 +196,64 @@ safe; new orders are refused until the write heals).
 
 ---
 
+## Live Real (v1.9, Gate E) — `/api/live/real/*`
+
+The REAL execution path — five independent gates, ALL required before
+a single real order can leave the process. The layer ships OFF and a
+partially-armed config is a LOUD startup failure, never a silent
+downgrade:
+
+1. **Code gate** — `paper.adapter.LIVE_TRADING_ALLOWED` ships `False`;
+   flipping it is an approved, reviewed code change (the same constant
+   that guards `register_adapter(..., allow_live=True)`). The adapter
+   refuses to even CONSTRUCT over a real endpoint until it is flipped,
+   and restore re-applies the gate.
+2. **Config gate** — the `live_real` block (unknown keys are loud
+   errors): `enabled` (default `false`) AND the exact typed
+   acknowledgement `I ACCEPT REAL-MONEY RISK AND THE LOSS OF MY DEPOSIT`.
+3. **Credentials gate** — credentials ONLY from the environment
+   (`LIVE_BROKER_API_KEY` / `LIVE_BROKER_API_SECRET`); never in the
+   repo, never in a config file, never inside an order intent (refused).
+   They travel the wire as request headers (`X-Live-Key` /
+   `X-Live-Secret`) — the sandbox broker's capture hook proves it.
+4. **Runtime arming gate** — the adapter starts DISARMED. `arm` is an
+   explicit runtime action (`operator` + `reason` + the exact confirm
+   phrase `ARM REAL TRADING`), durably AUDITED but never persisted — a
+   restart forces DISARMED (fail-safe, proven by test).
+5. **Endpoint gate** — a real `https://` broker endpoint; plain `http`
+   only for a declared local test harness
+   (`allow_insecure_http`, loudly reported in state).
+
+```json
+{
+  "live_real": {
+    "enabled": true,
+    "endpoint": "https://broker.example.com",
+    "acknowledgement": "I ACCEPT REAL-MONEY RISK AND THE LOSS OF MY DEPOSIT",
+    "state_path": "state/live_real_state.json",
+    "allow_insecure_http": false
+  }
+}
+```
+
+Isolation (v1.8 exec-spec §7): NO AI / Builder / MCP surface can
+activate real mode — the assistant's closed scope catalogue has no
+write scopes and NO live_real tool exists (proven by test); a
+Strategy Builder paper cycle leaves a fully-armed real adapter at
+ZERO orders (proven end-to-end).
+
+Routes (all 404 when disabled): `GET state`; `POST arm`
+(`{operator, reason, confirm}`); `POST disarm`; `POST order`
+(`{client_order_id, symbol, side, qty, order_type?, limit_price?,
+stop_dist?, stop_basis?}` — the same body contract as the demo
+layer); `POST cancel` / `replace`; `POST sync` / `recover` /
+`reconcile`; `POST kill` / `kill/clear`. An unarmed order is a 409
+`real_adapter_not_armed`; a wrong arming phrase is a 400
+`real_adapter_arm_refused`. Every mutating response carries `durable`
+— the same honest fail-closed contract as the paper and demo layers
+(while the adapter cannot durably record its state, NO new order is
+sent to the broker).
+
 ---
 
 ## Strategy Builder (v1.9, priority 3) — `/api/strategy/*`
