@@ -1,5 +1,5 @@
 {
-  "branch": "work/v19-live-real",
+  "branch": "work/v20-live-real-safety",
   "build_identity": {
     "file_count": 18,
     "files": {
@@ -123,7 +123,7 @@
       "historical_research"
     ]
   },
-  "declared_file_count": 123,
+  "declared_file_count": 125,
   "files": {
     ".github/workflows/quality-gates.yml": {
       "bytes": 3260,
@@ -136,9 +136,9 @@
       "sha256": "45ca2ab2e5531b8ccc90e6c41b25e9b4eb6fb31349aa0c8dde0a7fc64243992d"
     },
     "backend/api/server.py": {
-      "bytes": 53319,
-      "git_blob_sha1": "944bad74f5cb9f6785ea934625ec6cd2d4e31af0",
-      "sha256": "13eef9b1217c4ef5265d5ae826aa82dbcb1706cb564e955e6e413d3926b8605f"
+      "bytes": 54083,
+      "git_blob_sha1": "26111c0808933d92e996bd20600f630002216138",
+      "sha256": "78c042819bf4a43b59faeb3497cb65cf4576d37a90727155813856b2e49b6d13"
     },
     "backend/assistant/__init__.py": {
       "bytes": 1947,
@@ -232,7 +232,7 @@
     },
     "backend/engine/agents/agent_12_mean_reversion.py": {
       "bytes": 2787,
-      "git_blob_sha1": "adb2c1b244f9107fbf85a19e827f3d4c26bf2c04",
+      "git_blob_sha1": "adb2c1b244f9107fbf85a19e827f3d4c26bf2b04",
       "sha256": "e04bda6fe9911203706963beef3ddfb83094e60472793b14ca2169171f300de0"
     },
     "backend/engine/agents/agent_13_sentiment.py": {
@@ -361,14 +361,14 @@
       "sha256": "eaca2757ba867b17e06ff0d3283f0b9d5810c344b427aa627d094b55dcb2c114"
     },
     "backend/live/__init__.py": {
-      "bytes": 1093,
-      "git_blob_sha1": "4300957250d6d5b9d5a8add3c91cbc7642961140",
-      "sha256": "4508c778328d112171617bb1ced036dde62c4f0e5782180014b5409bee44a612"
+      "bytes": 1148,
+      "git_blob_sha1": "ab1ccebefaae7d72a12a9d314d8f6c5f12448a1b",
+      "sha256": "babe186184a16e21575cca0d88e9838ec441c35bd6d2770fac9b7ea18b308a1d"
     },
     "backend/live/demo_adapter.py": {
-      "bytes": 35844,
-      "git_blob_sha1": "09e2b98671adb4bc2e5e48dc8113e9c959c96732",
-      "sha256": "c2ea8a5f1ba53c0a67dba7163ac45703df6bfc77d82d1c9ead3e8dde0d9e63bf"
+      "bytes": 43031,
+      "git_blob_sha1": "01c50055c9991b734bb3ba6e11ec0b50c578de2b",
+      "sha256": "64e9b9c70241678a96f19570c64fe58b71a37784a4f2816942c9cabe0fac8d71"
     },
     "backend/live/http_transport.py": {
       "bytes": 8303,
@@ -376,19 +376,24 @@
       "sha256": "a8a3938900c26a121d81607c882be095cd783526625cd4604ba256cbc5508f5b"
     },
     "backend/live/real_adapter.py": {
-      "bytes": 13003,
-      "git_blob_sha1": "87d37f709a64890c851841a224d3b4a1e7fffd73",
-      "sha256": "839bbb711fe3839035d09b9fa900d9635442ecc3a1e48f46dde1a3645363273b"
+      "bytes": 23877,
+      "git_blob_sha1": "53cde25111edd29f1c38e132b1c95df3385d4eac",
+      "sha256": "256829dbc496430d684f359b216d89c9d6da251a9a0064ed5ce3fea8d1ec9ea6"
+    },
+    "backend/live/risk_gate.py": {
+      "bytes": 13122,
+      "git_blob_sha1": "b3f92fbfe10128dba1bd35fb34e50d7fc665013e",
+      "sha256": "968531094e3ee703330ce8ddebf458f182b20951fef86315ab92d195bd9ef8af"
     },
     "backend/live/sandbox_server.py": {
-      "bytes": 10503,
-      "git_blob_sha1": "aac3a7606e68a5fbdc881454492cf156da1501cb",
-      "sha256": "10f415a847022fae12069d83878ffa1e8f003be96f48e026b19cd1659fdcd6b1"
+      "bytes": 11923,
+      "git_blob_sha1": "92ab6830996d71e3389c0f9cddea7b31ebf8c3b5",
+      "sha256": "ee68dd5ed252c376399236e17192e90fd7bcb6bdb5931348c3c33a1a4bd3e0f3"
     },
     "backend/live/settings.py": {
-      "bytes": 11477,
-      "git_blob_sha1": "682c97a37849becd51f938651cc1f8067adcdefa",
-      "sha256": "2a3be08c41c56691cb32a833dd1390dff5bcfb1d621e7969284a7fb1ba96b8b3"
+      "bytes": 17304,
+      "git_blob_sha1": "c883c4f24b7f576e1f00b8572833d6ff06908ce6",
+      "sha256": "0a17f6e32443fc32105a99a676c66fe03ebd160828a0b444e2c381a6b0b03274"
     },
     "backend/mcp/__init__.py": {
       "bytes": 1161,
@@ -571,9 +576,9 @@
       "sha256": "52599601767200ef06caf241d5436718147e8e2bf55e3d5b3ed8e7c803c7fc71"
     },
     "backend/tests/test_v19_live_real.py": {
-      "bytes": 26790,
-      "git_blob_sha1": "32a98f060dbaec590d0bcf2dc6ccfdfb07b21089",
-      "sha256": "54e6bfafc3c82dfee757613a1a2c77d4f25fe5068f5330f25534606a06030d0e"
+      "bytes": 28671,
+      "git_blob_sha1": "03324a2c3fa790e6f212d2a9594c64a3c853d425",
+      "sha256": "d03ae5cd0c9b81da7594671695752522e8f300856e439d1e406c3c9c7f99b326"
     },
     "backend/tests/test_v19_mcp_server.py": {
       "bytes": 13352,
@@ -589,6 +594,11 @@
       "bytes": 41089,
       "git_blob_sha1": "3f624185071395af160a72c9401f1f91e1e73402",
       "sha256": "f963f6528bf52e37536f08a728bd57d0ef7a7a35ef474405a8dc04d354ad9cfd"
+    },
+    "backend/tests/test_v20_live_real_safety.py": {
+      "bytes": 33609,
+      "git_blob_sha1": "107db2f3e99f7e9a5aa89fc6743c5a0cdf31f76b",
+      "sha256": "d14b115aab4d968d2b79591b16cc24b25ed1206d6bcecd648832e820e6614a94"
     },
     "config/config.json": {
       "bytes": 1818,
@@ -741,12 +751,12 @@
       "sha256": "36c3f605079dbb69c831e7a63c1148154fc0703ae547513b4997fbd79da4eecf"
     }
   },
-  "generated_at": "2027-01-01T19:21:22.117801+00:00",
+  "generated_at": "2027-01-02T07:09:40.491759+00:00",
   "missing_files": [],
-  "pr_head_sha": "a468e2a7bd696b723a90bbb49101808a7b51c0c0",
+  "pr_head_sha": "e3b80ad465331186ab3766355e32a5fcc7dc4302",
   "schema": "rc032-source-identity/v3-split",
   "source_identity": {
-    "file_count": 104,
+    "file_count": 106,
     "files": {
       "backend/api/__init__.py": {
         "bytes": 48,
@@ -754,9 +764,9 @@
         "sha256": "45ca2ab2e5531b8ccc90e6c41b25e9b4eb6fb31349aa0c8dde0a7fc64243992d"
       },
       "backend/api/server.py": {
-        "bytes": 53319,
-        "git_blob_sha1": "944bad74f5cb9f6785ea934625ec6cd2d4e31af0",
-        "sha256": "13eef9b1217c4ef5265d5ae826aa82dbcb1706cb564e955e6e413d3926b8605f"
+        "bytes": 54083,
+        "git_blob_sha1": "26111c0808933d92e996bd20600f630002216138",
+        "sha256": "78c042819bf4a43b59faeb3497cb65cf4576d37a90727155813856b2e49b6d13"
       },
       "backend/assistant/__init__.py": {
         "bytes": 1947,
@@ -850,7 +860,7 @@
       },
       "backend/engine/agents/agent_12_mean_reversion.py": {
         "bytes": 2787,
-        "git_blob_sha1": "adb2c1b244f9107fbf85a19e827f3d4c26bf2c04",
+        "git_blob_sha1": "adb2c1b244f9107fbf85a19e827f3d4c26bf2b04",
         "sha256": "e04bda6fe9911203706963beef3ddfb83094e60472793b14ca2169171f300de0"
       },
       "backend/engine/agents/agent_13_sentiment.py": {
@@ -979,14 +989,14 @@
         "sha256": "eaca2757ba867b17e06ff0d3283f0b9d5810c344b427aa627d094b55dcb2c114"
       },
       "backend/live/__init__.py": {
-        "bytes": 1093,
-        "git_blob_sha1": "4300957250d6d5b9d5a8add3c91cbc7642961140",
-        "sha256": "4508c778328d112171617bb1ced036dde62c4f0e5782180014b5409bee44a612"
+        "bytes": 1148,
+        "git_blob_sha1": "ab1ccebefaae7d72a12a9d314d8f6c5f12448a1b",
+        "sha256": "babe186184a16e21575cca0d88e9838ec441c35bd6d2770fac9b7ea18b308a1d"
       },
       "backend/live/demo_adapter.py": {
-        "bytes": 35844,
-        "git_blob_sha1": "09e2b98671adb4bc2e5e48dc8113e9c959c96732",
-        "sha256": "c2ea8a5f1ba53c0a67dba7163ac45703df6bfc77d82d1c9ead3e8dde0d9e63bf"
+        "bytes": 43031,
+        "git_blob_sha1": "01c50055c9991b734bb3ba6e11ec0b50c578de2b",
+        "sha256": "64e9b9c70241678a96f19570c64fe58b71a37784a4f2816942c9cabe0fac8d71"
       },
       "backend/live/http_transport.py": {
         "bytes": 8303,
@@ -994,19 +1004,24 @@
         "sha256": "a8a3938900c26a121d81607c882be095cd783526625cd4604ba256cbc5508f5b"
       },
       "backend/live/real_adapter.py": {
-        "bytes": 13003,
-        "git_blob_sha1": "87d37f709a64890c851841a224d3b4a1e7fffd73",
-        "sha256": "839bbb711fe3839035d09b9fa900d9635442ecc3a1e48f46dde1a3645363273b"
+        "bytes": 23877,
+        "git_blob_sha1": "53cde25111edd29f1c38e132b1c95df3385d4eac",
+        "sha256": "256829dbc496430d684f359b216d89c9d6da251a9a0064ed5ce3fea8d1ec9ea6"
+      },
+      "backend/live/risk_gate.py": {
+        "bytes": 13122,
+        "git_blob_sha1": "b3f92fbfe10128dba1bd35fb34e50d7fc665013e",
+        "sha256": "968531094e3ee703330ce8ddebf458f182b20951fef86315ab92d195bd9ef8af"
       },
       "backend/live/sandbox_server.py": {
-        "bytes": 10503,
-        "git_blob_sha1": "aac3a7606e68a5fbdc881454492cf156da1501cb",
-        "sha256": "10f415a847022fae12069d83878ffa1e8f003be96f48e026b19cd1659fdcd6b1"
+        "bytes": 11923,
+        "git_blob_sha1": "92ab6830996d71e3389c0f9cddea7b31ebf8c3b5",
+        "sha256": "ee68dd5ed252c376399236e17192e90fd7bcb6bdb5931348c3c33a1a4bd3e0f3"
       },
       "backend/live/settings.py": {
-        "bytes": 11477,
-        "git_blob_sha1": "682c97a37849becd51f938651cc1f8067adcdefa",
-        "sha256": "2a3be08c41c56691cb32a833dd1390dff5bcfb1d621e7969284a7fb1ba96b8b3"
+        "bytes": 17304,
+        "git_blob_sha1": "c883c4f24b7f576e1f00b8572833d6ff06908ce6",
+        "sha256": "0a17f6e32443fc32105a99a676c66fe03ebd160828a0b444e2c381a6b0b03274"
       },
       "backend/mcp/__init__.py": {
         "bytes": 1161,
@@ -1189,9 +1204,9 @@
         "sha256": "52599601767200ef06caf241d5436718147e8e2bf55e3d5b3ed8e7c803c7fc71"
       },
       "backend/tests/test_v19_live_real.py": {
-        "bytes": 26790,
-        "git_blob_sha1": "32a98f060dbaec590d0bcf2dc6ccfdfb07b21089",
-        "sha256": "54e6bfafc3c82dfee757613a1a2c77d4f25fe5068f5330f25534606a06030d0e"
+        "bytes": 28671,
+        "git_blob_sha1": "03324a2c3fa790e6f212d2a9594c64a3c853d425",
+        "sha256": "d03ae5cd0c9b81da7594671695752522e8f300856e439d1e406c3c9c7f99b326"
       },
       "backend/tests/test_v19_mcp_server.py": {
         "bytes": 13352,
@@ -1207,6 +1222,11 @@
         "bytes": 41089,
         "git_blob_sha1": "3f624185071395af160a72c9401f1f91e1e73402",
         "sha256": "f963f6528bf52e37536f08a728bd57d0ef7a7a35ef474405a8dc04d354ad9cfd"
+      },
+      "backend/tests/test_v20_live_real_safety.py": {
+        "bytes": 33609,
+        "git_blob_sha1": "107db2f3e99f7e9a5aa89fc6743c5a0cdf31f76b",
+        "sha256": "d14b115aab4d968d2b79591b16cc24b25ed1206d6bcecd648832e820e6614a94"
       },
       "config/config.json": {
         "bytes": 1818,
@@ -1271,6 +1291,6 @@
     },
     "missing_files": []
   },
-  "tested_source_commit": "a468e2a7bd696b723a90bbb49101808a7b51c0c0",
+  "tested_source_commit": "e3b80ad465331186ab3766355e32a5fcc7dc4302",
   "work_tree_clean": false
 }
