@@ -21,4 +21,5 @@ from .real_adapter import (  # noqa: F401
     ARM_PHRASE, REQUIRED_ACKNOWLEDGEMENT, RealBrokerAdapter,
     RealHTTPTransport,
 )
+from .risk_gate import RealOrderRiskGate  # noqa: F401
 from .sandbox_server import SandboxBrokerServer  # noqa: F401
