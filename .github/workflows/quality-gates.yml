@@ -75,7 +75,9 @@ jobs:
             --md  artifacts/mutation-rc03.md
 
       - name: Gate 6 - source identity verification
-        run: python scripts/verify_source_identity.py --verify
+        run: |
+          python scripts/verify_source_identity.py --generate
+          python scripts/verify_source_identity.py --verify --expected-commit "$GITHUB_SHA"
 
       - name: Upload gate artifacts (raw logs / JUnit / reports)
         if: always()
