@@ -811,7 +811,13 @@ class RiskManagerAgent(BaseAgent):
             gross = sum(abs(p["qty"]) * pf.last_price.get(s, p["avg"])
                         for s, p in pf.positions.items())
             cap = pf.equity * float(getattr(self.config, "gross_exposure_cap", 0.75))
-            room = cap - gross + cur_notional
+            # v1.9.2 (review P1-3): room is the ADDABLE headroom
+            # (cap - gross). The old formula (cap - gross + cur_notional)
+            # counted the symbol's open position twice and approved
+            # targets cur_notional ABOVE the account's cap - the
+            # broker's own independent check then refused the risk
+            # manager's approved order (gate/broker divergence).
+            room = cap - gross
             if room <= pf.equity * 0.005:
                 out = {"agent": "risk_manager", "order": None,
                        "reason": f"gross exposure cap reached ({gross / pf.equity:.0%} of equity)",
@@ -873,7 +879,14 @@ class RiskManagerAgent(BaseAgent):
             gross = sum(abs(p["qty"]) * pf.last_price.get(s, p["avg"])
                         for s, p in pf.positions.items())
             cap = pf.equity * float(getattr(self.config, "gross_exposure_cap", 0.75))
-            room = cap - gross + cur_notional
+            # v1.9.2 (review P1-3): room is the ADDABLE headroom
+            # (cap - gross) - the delta the order adds may not exceed
+            # it. The old formula (cap - gross + cur_notional) counted
+            # the symbol's open position twice and approved targets
+            # cur_notional ABOVE the account's cap (the comment above
+            # said "compare the exposure the order ADDS" - the old room
+            # never actually was that delta).
+            room = cap - gross
             if room <= pf.equity * 0.005:
                 out = {"agent": "risk_manager", "order": None,
                        "reason": f"gross exposure cap reached ({gross / pf.equity:.0%} of equity)",
