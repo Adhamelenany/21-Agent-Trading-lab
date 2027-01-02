@@ -6,9 +6,9 @@ random-walk test.
 v1.3 additions (Research Integrity Release): the new-candle guard, strict
 next-bar execution, intrabar stop triggering, exposure cap allowing
 risk-reducing orders, net-of-commission trade metrics, per-asset-class
-annualization calendars, the shared multi-asset portfolio backtest, the
-ablation/walk-forward/Monte Carlo research suite, and the real-news
-sentiment agent.
+annualization calendars, the hardened data-quality gate, the shared
+multi-asset portfolio backtest, the ablation/walk-forward/Monte Carlo
+research suite, and the real-news sentiment agent.
 
 v1.4 additions (Review Compliance): the suite reads the renamed fusion
 keys (fusion_score), the regime test passes feature_validity, and the
