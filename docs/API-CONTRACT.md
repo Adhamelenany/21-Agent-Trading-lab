@@ -196,10 +196,10 @@ safe; new orders are refused until the write heals).
 
 ---
 
-## Live Real (v1.9, Gate E) — `/api/live/real/*`
+## Live Real (v1.9 Gate E + v2.0 Gate F safety closure) — `/api/live/real/*`
 
 The REAL execution path — five independent gates, ALL required before
-a single real order can leave the process. The layer ships OFF and a
+a single real order can leave this process. The layer ships OFF and a
 partially-armed config is a LOUD startup failure, never a silent
 downgrade:
 
@@ -219,10 +219,42 @@ downgrade:
 4. **Runtime arming gate** — the adapter starts DISARMED. `arm` is an
    explicit runtime action (`operator` + `reason` + the exact confirm
    phrase `ARM REAL TRADING`), durably AUDITED but never persisted — a
-   restart forces DISARMED (fail-safe, proven by test).
+   restart forces DISARMED (fail-safe, proven by test). v2.0 (Gate F):
+   arming FIRST verifies the broker's ACCOUNT (the snapshot must carry
+   a well-formed `account` block; a declared `expect_account_id` must
+   MATCH the broker-reported identity; `min_account_equity` is
+   enforced) and PROVES the state path with a real write→read-back
+   round trip (`durability_probe_failed` refuses the arming BEFORE the
+   adapter can ever become armed).
 5. **Endpoint gate** — a real `https://` broker endpoint; plain `http`
    only for a declared local test harness
-   (`allow_insecure_http`, loudly reported in state).
+   (`allow_insecure_http`, loudly reported in state). v2.0 (Gate F):
+   the insecure boundary is enforced IN THE CODE at both the config
+   and the transport layer — a declared plain-http endpoint must
+   resolve to LOOPBACK (`localhost` / `127.x.x.x` / `::1`); anything
+   else is a loud refusal (the credential headers must never cross an
+   unencrypted network hop).
+6. **Risk gate (v2.0, Gate F)** — NO real order bypasses the risk
+   discipline: every config-built real adapter carries a wired
+   `RealOrderRiskGate` (live/risk_gate.py). The engine's drawdown
+   breaker, the session rule (an unknown session is a refusal) and
+   the Data-Quality ENTRY contract (both `mark_eligible` AND the
+   independent `entry_eligible`; a MISSING contract is a refusal —
+   fail-closed like the manual paper gate) apply to EVERY order from
+   EVERY surface, plus the account's own loud-typed exposure limits:
+   `max_order_qty`, `max_open_orders`, `max_net_position_qty` and
+   `max_order_notional` (bounded by a PRICE PROOF — the limit price,
+   else the newest broker-reported fill; a market order with NO price
+   proof is refused). `reduce_only` orders always pass (the safe
+   direction); an idempotent replay is read-only and never re-gated;
+   every decision — approved AND refused — is audited as
+   `real_risk_decision`. A REST refusal is a **409 `risk_refused`**
+   carrying the full `risk_decision` in the error envelope.
+7. **Durable state (v2.0, Gate F)** — the real adapter refuses to even
+   CONSTRUCT without a durable state path (`durable_state_path_required`);
+   an empty `live_real.state_path` is refused at config-load, at build
+   and at construction. `durable: true` is never a claim without a
+   place to write to.
 
 ```json
 {
@@ -231,7 +263,13 @@ downgrade:
     "endpoint": "https://broker.example.com",
     "acknowledgement": "I ACCEPT REAL-MONEY RISK AND THE LOSS OF MY DEPOSIT",
     "state_path": "state/live_real_state.json",
-    "allow_insecure_http": false
+    "allow_insecure_http": false,
+    "max_open_orders": 10,
+    "max_order_qty": 1.0,
+    "max_net_position_qty": 2.0,
+    "max_order_notional": 25000.0,
+    "expect_account_id": "",
+    "min_account_equity": 0.0
   }
 }
 ```
@@ -249,10 +287,23 @@ stop_dist?, stop_basis?}` — the same body contract as the demo
 layer); `POST cancel` / `replace`; `POST sync` / `recover` /
 `reconcile`; `POST kill` / `kill/clear`. An unarmed order is a 409
 `real_adapter_not_armed`; a wrong arming phrase is a 400
-`real_adapter_arm_refused`. Every mutating response carries `durable`
-— the same honest fail-closed contract as the paper and demo layers
-(while the adapter cannot durably record its state, NO new order is
-sent to the broker).
+`real_adapter_arm_refused`; a risk-gated refusal is a **409
+`risk_refused`** (code `risk_refused`, the full decision in
+`error.risk_decision`); an arming-time account or durability refusal
+is a 400 `real_adapter_arm_refused` naming the reason
+(`account_verification_failed`, `durability_probe_failed`). Every
+mutating response carries `durable` — the same honest fail-closed
+contract as the paper and demo layers (while the adapter cannot
+durably record its state, NO new order is sent to the broker).
+
+The sandbox broker (Gate F) also exposes the execution-side stop
+lifecycle: `POST /prices` with `{symbol: price}` evaluates every
+protected position against the observed price and EXECUTES triggered
+protective stops (conservative fills — the worse of the observed
+price and the stop level; at-most-once; each stop close is a
+queryable broker-side order record of kind `stop_close`), and the
+snapshot now carries the broker-side `account` block the real adapter
+verifies at arming.
 
 ---
 
@@ -454,7 +505,7 @@ token is `-32001` and is AUDITED. Protocol errors: `-32700` parse,
 arguments. Tool failures are `-32002` (with the tool's message); an
 ungranted scope is `-32003` (naming what is missing). Every auth
 refusal, scope denial, error and successful tool call is written to
-the assistant operation log under session `"mcp"`.
+the assistant operation log under session `"mcp".
 
 ---
 
