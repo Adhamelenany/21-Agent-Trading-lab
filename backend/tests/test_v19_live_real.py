@@ -22,8 +22,8 @@ this process:
          the kill switch, cancel/replace, sync/reconcile, the honest
          fail-closed durability contract, and the credential headers
          provably travelling the wire;
-- LR-R*  the registration gate: the adapter registry never contains
-         a real adapter by accident;
+- LR-R*  the registration gate: the adapter registry never contains a
+         real adapter by accident;
 - LR-X*  the isolation rule (v1.8 exec-spec section 7): NO AI /
          Builder / MCP surface can activate real mode - no live_real
          tool in the assistant registry, no write scope in the closed
@@ -100,13 +100,17 @@ def flipped(monkeypatch):
 
 
 @pytest.fixture
-def armed(sandbox, flipped, monkeypatch):
+def armed(sandbox, flipped, monkeypatch, tmp_path):
     """A fully-armed-in-every-gate-but-one adapter: DISARMED (the
-    runtime arming action is still the operator's explicit step)."""
+    runtime arming action is still the operator's explicit step).
+    v2.0 (Gate F): the real adapter refuses to construct without a
+    DURABLE state path - the fixture wires a real tmp file (the
+    review's P0-1 close-out; ``state_path=""`` is no longer an
+    accepted real configuration)."""
     monkeypatch.setenv("LIVE_BROKER_API_KEY", "k-test")
     monkeypatch.setenv("LIVE_BROKER_API_SECRET", "s-test")
     return RealBrokerAdapter(_transport(sandbox), symbols=[SYM],
-                             state_path="")
+                             state_path=str(tmp_path / "real_state.json"))
 
 
 def _order(cid="r-1", **over):
@@ -366,12 +370,26 @@ def test_lr_w07_the_kill_switch_gates_new_orders(armed):
 
 def test_lr_w08_broken_save_latches_and_refuses_new_orders(armed,
                                                             tmp_path):
+    """v2.0 (Gate F): the arming-time durability probe refuses a
+    broken state path UP FRONT (the adapter never becomes armed over
+    a place it cannot prove it can write), and the fail-closed latch
+    STILL applies mid-flight: a save that breaks AFTER a good arming
+    latches and refuses every new order."""
     sp = str(tmp_path / "sub" / "real.json")   # sub/ does not exist
     # ... and its parent is made unwritable below instead: use a path
     # whose WRITE will fail (a directory in place of the file)
     os.makedirs(sp, exist_ok=True)             # a DIRECTORY - writes fail
     armed.state_path = sp
-    armed.arm(operator="op", confirm=ARM_PHRASE)      # persists -> fails
+    # the arm-time probe refuses BEFORE the adapter becomes armed
+    with pytest.raises(LiveAdapterError) as exc:
+        armed.arm(operator="op", confirm=ARM_PHRASE)
+    assert "durability_probe_failed" in str(exc.value)
+    assert armed.armed is False
+    # a GOOD arming, then the save breaks MID-FLIGHT
+    armed.state_path = str(tmp_path / "good.json")
+    armed.arm(operator="op", confirm=ARM_PHRASE)
+    armed.state_path = sp
+    assert armed._persist() is False        # the save fails + latches
     assert armed.persistence_ok is False
     with pytest.raises(LiveAdapterError) as exc:
         armed.submit_intent(_order())
@@ -590,7 +608,8 @@ def test_lr_s03_the_full_api_contract_over_the_real_wire(
     monkeypatch.setattr(paper.adapter, "LIVE_TRADING_ALLOWED", True)
     monkeypatch.setenv("LIVE_BROKER_API_KEY", "k")
     monkeypatch.setenv("LIVE_BROKER_API_SECRET", "s")
-    app = create_app(_engine())
+    engine = _engine()
+    app = create_app(engine)
     c = TestClient(app)
 
     st = c.get("/api/live/real/state").json()
@@ -612,7 +631,23 @@ def test_lr_s03_the_full_api_contract_over_the_real_wire(
     assert r.status_code == 200 and r.json()["armed"] is True
     assert r.json()["durable"] is True
 
+    # v2.0 (Gate F): the engine the app was built over has produced
+    # NO data-quality contract yet - the risk-gated real order is
+    # REFUSED with the decision attached (fail-closed, the same
+    # PAPER-01 discipline as the manual paper gate).
     r = c.post("/api/live/real/order", json=_order())
+    assert r.status_code == 409
+    assert r.json()["error"]["code"] == "risk_refused"
+    decision = r.json()["error"]["risk_decision"]
+    assert decision["approved"] is False
+    assert decision["reason_code"] == "dq_contract_missing"
+
+    # with a proven eligible DQ contract (and a limit price so the
+    # notional bound holds), the gated order goes through the wire
+    engine.agents["data_quality"].last_contracts[SYM] = {
+        "mark_eligible": True, "entry_eligible": True}
+    r = c.post("/api/live/real/order",
+               json=_order(order_type="limit", limit_price=20000.0))
     assert r.status_code == 200
     assert r.json()["order"]["status"] in ("Accepted", "Created",
                                            "Submitted")
