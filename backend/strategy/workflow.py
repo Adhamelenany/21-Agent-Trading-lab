@@ -28,25 +28,39 @@ engine's own backtest contract, not a convenient shortcut:
 
 PAPER (`strategy_paper_cycle`) - the deployment path into the isolated
 paper account. The compiled strategy decides on the engine's latest
-FINAL bar; the decision becomes a POSITION TARGET and the broker
-receives the delta (target - current paper position) as ONE intent
-with the deterministic, content-bound client_order_id
+FINAL bar; the decision becomes a POSITION TARGET that passes the SAME
+gate chain every other decision path runs (v1.9.1 unification: data
+reading -> data quality -> session -> risk decision -> targets ->
+execution), and the broker receives the delta (approved target -
+current paper position) as ONE intent with the deterministic,
+content-bound client_order_id
 ``strategy|sb:<fp16>:<symbol>:<bar_ts>:<decision>``:
 
 - same event -> same id -> the broker's idempotency ledger replays it
   instead of duplicating it (P0-08), across restarts too;
 - the ``strategy|`` prefix satisfies the origin-integrity contract
   (P0-05) - the audit trail honestly labels these as strategy orders;
+- `strategy_risk_gate` (below) layers the ENGINE's own risk facts
+  over the builder decision - the DQ contract's entry eligibility, the
+  session calendar, the restoration gate, the drawdown breaker on the
+  account of record and the staged target caps. The strategy's SIGNAL
+  is its own (it replaces the 21-agent consensus by design); the
+  risk limits are NOT (PAPER-01/D5 principle, applied to the third
+  path: manual paper orders and real orders already run these gates);
 - the broker's OWN risk gates (kill switch, breaker, session budgets,
-  exposure caps) still apply - the builder never bypasses them;
+  exposure caps) still apply on top - the builder never bypasses
+  them;
 - a failed durable save raises durability_failure - a false
   acceptance is never returned (C5), the API maps it to 503.
 
 Both paths are PURE with respect to engine state: research reads a
 copy of the frame; the paper cycle reads the committed feed and the
 broker, and mutates nothing but the broker (through its own audited
-submit path).
+submit path) and the engine's DECISION portfolio, which the documented
+account-of-record sync (P0-02: the paper account is the account the
+gates speak for) refreshes from the committed paper state first.
 """
+import math
 import time
 
 from .compiler import CompiledStrategy, compile_strategy
@@ -54,11 +68,13 @@ from .compiler import CompiledStrategy, compile_strategy
 try:
     from ..engine.agents.agent_21_report import compute_metrics
     from ..engine.config import SEMANTICS_VERSION
+    from ..engine.sessions import session_assessment
     from ..paper import PaperOrderError
     from ..paper import settings as paper_settings
 except ImportError:  # 'backend' as the sys.path root
     from engine.agents.agent_21_report import compute_metrics  # type: ignore
     from engine.config import SEMANTICS_VERSION  # type: ignore
+    from engine.sessions import session_assessment  # type: ignore
     from paper import PaperOrderError  # type: ignore
     from paper import settings as paper_settings  # type: ignore
 
@@ -420,23 +436,322 @@ def _research_result(identity, started, frame, source, cost_model,
 
 
 # ----------------------------------------------------------------------
+# the unified risk-gate chain (the 21-agent core discipline)
+# ----------------------------------------------------------------------
+def _account_mark_price(broker, symbol):
+    """The account-of-record mark for one symbol - the same mark the
+    broker's own risk check uses (the latest FINAL close, else the
+    position's average entry). One truth about price, never two."""
+    rec = (getattr(broker, "last_final_bar", None) or {}).get(symbol) \
+        or {}
+    if rec.get("final"):
+        try:
+            close = float(rec.get("close"))
+        except (TypeError, ValueError):
+            close = None
+        if close is not None and math.isfinite(close) and close > 0:
+            return close
+    pos = (getattr(broker, "positions", None) or {}).get(symbol) or {}
+    try:
+        avg = float(pos.get("avg_price", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        avg = 0.0
+    return avg if math.isfinite(avg) and avg > 0 else 0.0
+
+
+def _classify_impact(target, current):
+    """agent_17's STAGE 2 impact classification, adapted to EXPLICIT
+    strategy targets: the builder names the position it wants (the
+    consensus path instead compares a sized request against a drift
+    tolerance). A full step to zero is a CLOSE, a same-sign shrink is
+    a REDUCE, an opposite-sign target is a REVERSE."""
+    if abs(target - current) <= 1e-12:
+        return "HOLD"
+    if abs(target) < 1e-12:
+        return "CLOSE"
+    if abs(current) < 1e-12:
+        return "OPEN"
+    if current * target > 0:
+        return "REDUCE" if abs(target) < abs(current) else "INCREASE"
+    return "REVERSE"
+
+
+def strategy_risk_gate(engine, broker, symbol, requested_target,
+                       current_qty, price, stop_dist=None, bar_ts=None):
+    """The Builder path's copy of the 21-agent gate chain (v1.9.1
+    unification - strategy_paper_cycle was the last decision path that
+    did not run it).
+
+    Every other path into the market already speaks these gates: the
+    engine's own strategy orders run the full pipeline (data feed
+    finality -> DQ acceptance -> session eligibility -> risk manager
+    decision -> target sizing), MANUAL paper orders run
+    ``paper.settings.manual_paper_gate`` (PAPER-01/D5) and REAL orders
+    run ``live.risk_gate.RealOrderRiskGate`` (Gate F). The builder's
+    compiled strategy replaces the CONSENSUS SIGNAL by design - it may
+    never replace the risk limits. This gate layers the same engine
+    facts over the builder's requested target, in the chain's own
+    order:
+
+    1. DATA QUALITY - the engine's latest DQ contract for the symbol
+       must exist and allow new ENTRY: BOTH ``mark_eligible`` AND the
+       independent ``entry_eligible`` fact (a mark may be accepted
+       while new exposure is refused); a MISSING contract is a
+       refusal - the symbol has no proven eligible candle to enter on
+       (the same facts the manual and real gates read);
+    2. SESSION - ``session_assessment`` for the symbol's class must be
+       OPEN (an UNKNOWN session is refused, never treated as open);
+    3. RISK DECISION - the engine's restoration gate
+       (``engine.entries_allowed``: safe restore, no fault latch, no
+       pending durable commit), the drawdown circuit breaker ON THE
+       ACCOUNT OF RECORD (the caller syncs the paper account first -
+       P0-02/P0-11; a tripped breaker FLATTENS, it never just gates -
+       agent_17's semantics), the calendar evidence carried by the DQ
+       contract (partial/unknown trust blocks new exposure - P0-09)
+       and the strategy's own stop contract (an invalid stop is
+       fail-closed - agent_17's R4-02 discipline);
+    4. TARGETS - the staged decision of agent_17: classify the
+       requested target's impact (OPEN / INCREASE / REDUCE / CLOSE /
+       REVERSE); the entry gates bind OPEN / INCREASE / REVERSE ONLY -
+       reduce and close ALWAYS pass (P0-02: a gate that prevents
+       closing locks the loss in); a REVERSE under an active block is
+       CLAMPED TO FLAT; and the account of record's own caps bound the
+       approved target: the per-symbol ``max_position_pct`` and the
+       gross-exposure room (the same room math agent_17 runs over the
+       engine portfolio, computed here over the PAPER account that
+       actually executes).
+
+    Fail-closed everywhere: a missing engine fact or an unreachable
+    limit is a refusal with a reason code, never a silently-downgraded
+    approval. The returned record mirrors agent_17's RiskDecision
+    contract (action / allow_new_entry / allow_increase / allow_reduce /
+    allow_close / allow_reverse / requested_target / approved_target /
+    block_reasons / trace) so every decision path speaks ONE language.
+
+    Reduce/close outcomes never carry entry blocks: the de-risking
+    direction is allowed even when every entry gate above refused.
+    """
+    requested = float(requested_target or 0.0)
+    current = float(current_qty or 0.0)
+    trace = []
+    block_reasons = []
+    facts = {"symbol": symbol, "bar_ts": bar_ts}
+
+    def _out(action, approved, allow_new, reasons, breaker=False,
+             clamped_to_flat=False, **extra):
+        record = {
+            "agent": "strategy_risk_gate",
+            "action": action,
+            "requested_target": requested,
+            "approved_target": approved,
+            "allow_new_entry": allow_new,
+            "allow_increase": allow_new,
+            "allow_reduce": True,
+            "allow_close": True,
+            "allow_reverse": allow_new,
+            "block_reasons": list(reasons),
+            "entry_block_reason": reasons[0] if reasons else None,
+            "breaker": breaker,
+            "clamped_to_flat": clamped_to_flat,
+            "trace": trace,
+        }
+        record.update(facts)
+        record.update(extra)
+        return record
+
+    # ---- 0. the account that executes --------------------------------
+    if broker is None:
+        return _out("HOLD", None, False, ["paper_disabled"])
+    try:
+        price = float(price)
+    except (TypeError, ValueError):
+        price = float("nan")
+    if not (math.isfinite(price) and price > 0):
+        return _out("HOLD", None, False, ["no_price_evidence"])
+    facts["price"] = price
+
+    # ---- 1. DATA QUALITY (the DQ contract) ---------------------------
+    try:
+        dq = engine.agents["data_quality"]
+    except (KeyError, AttributeError, TypeError):
+        return _out("HOLD", None, False, ["engine_unavailable"])
+    contract = (getattr(dq, "last_contracts", {}) or {}).get(symbol)
+    calendar_trust = None
+    if not isinstance(contract, dict):
+        block_reasons.append("dq_contract_missing")
+        trace.append("dq_contract_missing:no_contract_for_symbol")
+    else:
+        calendar_trust = contract.get("calendar_trust")
+        facts["dq_bar_ts"] = contract.get("bar_ts")
+        facts["dq_event_id"] = contract.get("event_id")
+        if contract.get("mark_eligible") is False:
+            block_reasons.append("dq_not_eligible")
+            trace.append("dq:mark_not_eligible")
+        if contract.get("entry_eligible") is False:
+            # mark eligibility is NOT entry eligibility - the DQ
+            # contract can accept a mark while refusing new exposure
+            block_reasons.append("dq_entry_not_eligible")
+            trace.append("dq:entry_not_eligible")
+
+    # ---- 2. SESSION (the live calendar assessment) -------------------
+    cfg = getattr(engine, "config", None)
+    cls = (getattr(cfg, "symbol_class", {}) or {}).get(symbol, "")
+    assessment = session_assessment(cls)
+    session_state = assessment.get("state")
+    facts["session_state"] = session_state
+    if not assessment.get("session_open"):
+        if not isinstance(session_state, str) or session_state in (
+                "unknown", "unknown_class"):
+            block_reasons.append("session_unknown")
+            trace.append("session:unassessable_never_open")
+        else:
+            block_reasons.append("session_closed")
+            trace.append(f"session:{session_state}")
+
+    # ---- 3. RISK DECISION (the engine's own risk facts) --------------
+    # 3a. the restoration gate (agent_17 P0-06): an engine that could
+    #     not safely restore its state must not trade until an explicit
+    #     override; reduce and close still pass.
+    if not getattr(engine, "entries_allowed", True):
+        block_reasons.append("state_restore_failed")
+        trace.append("restore:entries_not_allowed")
+    # 3b. the drawdown circuit breaker on the ACCOUNT OF RECORD (the
+    #     caller synced the paper truth in first - P0-02/P0-11).
+    breaker = False
+    try:
+        pf = engine.agents["portfolio"]
+        breaker = bool(getattr(pf, "breaker_active", False))
+    except (KeyError, AttributeError, TypeError):
+        return _out("HOLD", None, False, ["engine_unavailable"])
+    facts["breaker_tripped"] = breaker
+    # 3c. the calendar evidence (agent_17 P0-09): partial/unknown trust
+    #     means the engine cannot prove the day is a trading day - new
+    #     exposure is refused with an auditable reason.
+    if calendar_trust in ("partial", "unknown"):
+        block_reasons.append("calendar_unproven")
+        trace.append(f"calendar_trust:{calendar_trust}")
+    facts["calendar_trust"] = calendar_trust
+    # 3d. the strategy's own stop contract (fail-closed, R4-02): the
+    #     compiled strategy's stop was validated at compile time - the
+    #     gate re-checks it so an invalid stop is never executable.
+    try:
+        stop_ok = (isinstance(stop_dist, (int, float))
+                   and not isinstance(stop_dist, bool)
+                   and math.isfinite(float(stop_dist))
+                   and float(stop_dist) > 0.0)
+    except (TypeError, ValueError):
+        stop_ok = False
+    if not stop_ok:
+        block_reasons.append("stop_contract_invalid")
+        trace.append("stop:no_valid_stop_contract")
+    facts["stop_dist"] = float(stop_dist) if stop_ok else None
+
+    # ---- 4. TARGETS (the staged decision, agent_17 STAGE 2/3) --------
+    action = _classify_impact(requested, current)
+    if breaker:
+        # FLATTEN, don't just gate (agent_17's breaker semantics): the
+        # only approved target under a tripped breaker is the
+        # de-risking one - the breaker never leaves exposure on.
+        if abs(current) > 1e-12:
+            return _out("CLOSE", 0.0, False,
+                        ["circuit_breaker"], breaker=True,
+                        clamped_to_flat=True, calendar_trust=calendar_trust)
+        return _out("HOLD", 0.0, False, ["circuit_breaker"],
+                    breaker=True, calendar_trust=calendar_trust)
+
+    if action in ("REDUCE", "CLOSE"):
+        # risk-reducing: ALWAYS allowed, even when every entry gate is
+        # blocked (P0-02) - the honest entry facts travel unfiltered.
+        return _out(action, requested, not block_reasons, block_reasons,
+                    calendar_trust=calendar_trust)
+    if action == "HOLD":
+        return _out("HOLD", current, not block_reasons, block_reasons,
+                    calendar_trust=calendar_trust)
+    if not block_reasons:
+        # clean entry gates: the account of record's own caps bound
+        # the approved target (per-symbol cap + the gross room, the
+        # same math agent_17 runs over the engine portfolio).
+        try:
+            equity = float(broker.equity())
+        except (TypeError, ValueError):
+            equity = float("nan")
+        if not (math.isfinite(equity) and equity > 0.0):
+            block_reasons.append("account_equity_invalid")
+            trace.append("account:equity_not_positive")
+            return _out(action, None, False, block_reasons,
+                        calendar_trust=calendar_trust)
+        cap_qty = float(broker.max_position_pct) * equity / price
+        desired = requested
+        if abs(desired) > cap_qty:
+            desired = (1.0 if desired > 0 else -1.0) * cap_qty
+            trace.append(f"clamp_per_symbol_cap:"
+                         f"{float(broker.max_position_pct):g}")
+        gross = 0.0
+        for s, p in (getattr(broker, "positions", None) or {}).items():
+            try:
+                q = float(p.get("qty", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                q = 0.0
+            gross += abs(q * _account_mark_price(broker, s))
+        cur_notional = abs(current) * price
+        cap = float(broker.gross_exposure_cap) * equity
+        room = cap - gross + cur_notional
+        facts["gross_exposure"] = round(gross, 8)
+        facts["gross_room"] = round(room, 8)
+        facts["equity"] = round(equity, 8)
+        if room <= equity * 0.005:
+            block_reasons.append("gross_exposure_cap")
+            trace.append(f"gross_cap:room_{room:.2f}_le_tolerance")
+            return _out("HOLD", None, False, block_reasons,
+                        calendar_trust=calendar_trust)
+        if abs(desired) * price > cur_notional + room:
+            desired = (1.0 if desired > 0 else -1.0) \
+                * (cur_notional + room) / price
+            trace.append("clamp_gross_exposure_room")
+        return _out(action, desired, True, [],
+                    calendar_trust=calendar_trust)
+    if action == "REVERSE":
+        # a REVERSE under an active block is CLAMPED TO FLAT (agent_17):
+        # no opposite position may open while gates are blocked.
+        trace.append("reverse_clamped_to_flat")
+        return _out("CLOSE", 0.0, False, block_reasons,
+                    clamped_to_flat=True,
+                    calendar_trust=calendar_trust)
+    # OPEN / INCREASE refused by an entry gate (agent_17: order=None,
+    # approved_target=None - the refusal is a documented outcome)
+    return _out(action, None, False, block_reasons,
+                calendar_trust=calendar_trust)
+
+
+# ----------------------------------------------------------------------
 # the paper deployment cycle
 # ----------------------------------------------------------------------
 def strategy_paper_cycle(doc_or_compiled, engine, broker):
     """One strategy cycle into the isolated paper account:
 
-    1. read the engine's latest committed candle for the symbol - a
-       NON-FINAL bar is an abstain, never a decision on partial data;
-    2. evaluate the compiled strategy (pure);
-    3. turn the decision's POSITION TARGET into a delta against the
-       CURRENT paper position and submit ONE intent through the
-       broker's own audited, content-bound idempotent path;
-    4. the fill happens on the NEXT final bar's open (the broker's
-       event clock, C2) - this cycle submits, it never pretends the
-       fill happened.
+    1. DATA READING - read the engine's latest committed candle for the
+       symbol: a NON-FINAL bar is an abstain, never a decision on
+       partial data;
+    2. feed the engine's committed candles to the broker (the same
+       rule the engine's own bridge follows) and SYNC the engine's
+       decision portfolio from the committed PAPER state (P0-02: in
+       paper mode the paper account is the account of record - the
+       breaker and the target caps speak its truth);
+    3. evaluate the compiled strategy (pure) on the final bar;
+    4. DATA QUALITY -> SESSION -> RISK DECISION -> TARGETS: the
+       decision's position target passes `strategy_risk_gate` - the
+       SAME gate chain every other decision path runs. The strategy's
+       SIGNAL is its own; the risk limits never are (PAPER-01/D5);
+    5. EXECUTION - the APPROVED target becomes a delta against the
+       CURRENT paper position and is submitted as ONE intent through
+       the broker's own audited, content-bound idempotent path. The
+       fill happens on the NEXT final bar's open (the broker's event
+       clock, C2) - this cycle submits, it never pretends the fill
+       happened.
 
-    Returns the full cycle record. Raises PaperOrderError when the
-    broker refuses the intent (the API maps it honestly).
+    Returns the full cycle record (including the gate's RiskDecision
+    and the account-of-record sync report). Raises PaperOrderError when
+    the broker refuses the intent (the API maps it honestly).
     """
     compiled = doc_or_compiled
     if not isinstance(compiled, CompiledStrategy):
@@ -478,6 +793,13 @@ def strategy_paper_cycle(doc_or_compiled, engine, broker):
     # (the event clock), never on the decision bar itself.
     paper_settings.feed_prices_from_engine(broker, engine)
 
+    # P0-02 account of record: before the gates run, the engine's
+    # DECISION portfolio (cash, positions, peak equity, drawdown
+    # breaker) is updated from the committed PAPER state - the same
+    # declared sync the engine's own paper cycle performs before every
+    # strategy decision. The divergence report travels in the cycle.
+    sync = paper_settings.sync_engine_portfolio_from_paper(engine, broker)
+
     state = broker.state()
     equity = float(state.get("equity", 0.0) or 0.0)
     pos_qty = float(state.get("positions", {}).get(symbol, {})
@@ -487,29 +809,61 @@ def strategy_paper_cycle(doc_or_compiled, engine, broker):
     cycle = {"ok": True, "decision": decision, "order": None,
              "durable": None,
              "persistence_ok": bool(state.get("persistence_ok", True)),
-             "current_position_qty": pos_qty}
-    if decision["decision"] in ("abstain", "hold") \
+             "current_position_qty": pos_qty,
+             "account_of_record_sync": sync}
+    if decision["decision"] == "abstain" \
             or decision.get("target_qty") is None:
         return cycle
 
-    target = float(decision["target_qty"])
+    # ---- the unified gate chain: data quality -> session -> risk
+    # decision -> targets (data reading already happened above) -------
+    gate = strategy_risk_gate(
+        engine, broker, symbol,
+        requested_target=float(decision["target_qty"]),
+        current_qty=pos_qty,
+        price=float(decision.get("price") or df["close"].iloc[-1]),
+        stop_dist=decision.get("stop_dist",
+                               compiled.execution["stop_dist"]),
+        bar_ts=decision.get("bar_ts"))
+    cycle["risk_gate"] = gate
+    approved = gate.get("approved_target")
+    if gate["action"] == "HOLD" or approved is None:
+        # the gate refused the exposure change (or approved no move) -
+        # an honest, documented outcome, never a hidden error
+        cycle["note"] = ("risk gate: {} - {}".format(
+            gate["action"],
+            ", ".join(gate["block_reasons"]) or "no change required"))
+        return cycle
+
+    target = float(approved)
     delta = target - pos_qty
     cycle["target_qty"] = target
     cycle["delta_qty"] = delta
     if abs(delta) < 1e-12:
-        # already at the target position - no order, no idempotency
-        # key spent (the paper account IS what the strategy wants)
-        cycle["note"] = "already at the target position"
+        # already at the approved target position - no order, no
+        # idempotency key spent (the paper account IS what the chain
+        # approves)
+        cycle["note"] = "already at the approved target position"
         return cycle
+
+    # the deterministic identity: one (strategy, symbol, decision bar,
+    # decision) is one order forever - replays hit the broker's
+    # idempotency ledger instead of doubling the position. A
+    # gate-clamped flatten is honestly labelled ``risk_flatten``: it is
+    # the RISK CHAIN's order (the breaker or the reverse clamp), never
+    # the strategy's signal.
+    if gate.get("clamped_to_flat") \
+            or decision.get("event_id") is None:
+        event_id = compiled.event_id(
+            decision.get("bar_ts") or str(df.index[-1]), "risk_flatten")
+    else:
+        event_id = decision["event_id"]
     side = "buy" if delta > 0 else "sell"
     intent = {
         "symbol": symbol,
         "side": side,
         "qty": abs(delta),
-        # the deterministic identity: one (strategy, symbol, decision
-        # bar, decision) is one order forever - replays hit the
-        # broker's idempotency ledger instead of doubling the position
-        "client_order_id": f"strategy|{decision['event_id']}",
+        "client_order_id": f"strategy|{event_id}",
         "origin": "strategy",
         "stop_dist": compiled.execution["stop_dist"],
         "stop_basis": compiled.execution["stop_basis"],

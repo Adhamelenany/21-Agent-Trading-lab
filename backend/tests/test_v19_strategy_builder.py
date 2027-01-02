@@ -25,7 +25,14 @@ Research/Paper workflow - with the lab's adversarial discipline:
          client_order_id (replays hit idempotency, never double the
          position), stop contract carried, origin honestly 'strategy',
          non-final bars abstain, the broker's kill switch still gates
-         builder orders;
+         builder orders. v1.9.1 unification: the decision target runs
+         the SAME gate chain every other path runs (data quality ->
+         session -> risk decision -> targets) - a missing/refusing DQ
+         contract, an unassessable session, a failed state restore or
+         an unproven calendar refuse NEW exposure, reduce/close always
+         pass (P0-02), a tripped breaker FLATTENS (agent_17), a REVERSE
+         under a block is clamped to flat, and the account-of-record
+         caps bound the approved target (per-symbol cap + gross room);
 - SB-A*  the API contract: the unified error envelope, strict bounds,
          the 404 when the paper layer is disabled, validation refusal
          as a RESULT (200 valid:false) vs compilation refusal (400).
@@ -55,7 +62,8 @@ from paper import settings as paper_settings  # noqa: E402
 from paper.broker import PaperBroker  # noqa: E402
 from strategy import (CompiledStrategy, DSLError, StrategyValidationError,  # noqa: E402
                       compile_strategy, run_strategy_research,
-                      strategy_paper_cycle, validate_strategy)
+                      strategy_paper_cycle, strategy_risk_gate,
+                      validate_strategy)
 from strategy.compiler import _eval_ast  # noqa: E402
 from strategy.dsl import parse_expression  # noqa: E402
 from strategy.validator import canonical_doc  # noqa: E402
@@ -866,6 +874,232 @@ def test_sb_w08_durable_state_survives_restore_and_stays_idempotent(
     strategy_orders = [o for o in restored.orders.values()
                        if o.get("origin") == "strategy"]
     assert len(strategy_orders) == 1
+
+
+# ---------------------------------------------------------------------
+# SB-W (v1.9.1 unification): the SAME gate chain every other decision
+# path runs - data quality -> session -> risk decision -> targets
+# ---------------------------------------------------------------------
+def _mount_final_frame(eng, frame, symbol=SYM):
+    """Serve a crafted frame as a symbol's committed feed (the
+    latest bar is FINAL)."""
+    feed = eng.agents["data_feed"]
+    feed.frames[symbol] = frame
+    feed.last_final_ts[symbol] = frame.index[-1]
+
+
+def _open_paper_long(broker, qty=0.5, price=100.0):
+    """Put a real long position on the paper account (observed final
+    prices -> submit -> fill on a strictly newer candle)."""
+    bar = {"open": price, "high": price + 1.0, "low": price - 1.0,
+           "close": price, "volume": 1.0}
+    broker.observe_price(SYM, price, ts="2027-01-01 00:00:00",
+                         final=True, source="simulator", bar=bar)
+    broker.observe_price(SYM, price, ts="2027-01-01 00:01:00",
+                         final=True, source="simulator", bar=bar)
+    broker.submit_intent({"symbol": SYM, "side": "buy", "qty": qty,
+                          "client_order_id": "setup|1",
+                          "stop_dist": 0.02})
+    broker.observe_price(SYM, price, ts="2027-01-01 00:02:00",
+                         final=True, source="simulator", bar=bar)
+    broker.tick()
+    return float(broker.positions[SYM]["qty"])
+
+
+def test_sb_w09_missing_dq_contract_refuses_the_entry(paper_env):
+    # no proven eligible candle to enter on -> no builder entry
+    eng, broker = paper_env
+    _mount_final_frame(eng, _flat_then_rise())
+    eng.agents["data_quality"].last_contracts.pop(SYM, None)
+    c = compile_strategy(_doc(), eng.config)
+    out = strategy_paper_cycle(c, eng, broker)
+    assert out["decision"]["decision"] == "enter_long"   # signal fires
+    assert out["order"] is None                          # gate refuses
+    gate = out["risk_gate"]
+    assert gate["action"] == "OPEN"
+    assert gate["approved_target"] is None
+    assert "dq_contract_missing" in gate["block_reasons"]
+    assert gate["allow_new_entry"] is False
+    # de-risking stays possible even under the refusal
+    assert gate["allow_reduce"] is True and gate["allow_close"] is True
+    assert not [o for o in broker.orders.values()
+                if o.get("origin") == "strategy"]
+
+
+def test_sb_w10_dq_entry_not_eligible_refuses_new_exposure(paper_env):
+    # a mark may be accepted while new exposure is refused (the DQ
+    # contract's independent entry_eligible fact)
+    eng, broker = paper_env
+    _mount_final_frame(eng, _flat_then_rise())
+    dq = eng.agents["data_quality"]
+    saved = dict(dq.last_contracts[SYM])
+    dq.last_contracts[SYM] = dict(saved, mark_eligible=True,
+                                  entry_eligible=False)
+    c = compile_strategy(_doc(), eng.config)
+    out = strategy_paper_cycle(c, eng, broker)
+    assert out["decision"]["decision"] == "enter_long"
+    assert out["order"] is None
+    assert "dq_entry_not_eligible" in out["risk_gate"]["block_reasons"]
+
+
+def test_sb_w11_unassessable_session_refuses_the_entry(paper_env):
+    # an unknown session class is NEVER treated as open
+    eng, broker = paper_env
+    _mount_final_frame(eng, _flat_then_rise())
+    eng.config.symbol_class[SYM] = "unheard_of"
+    c = compile_strategy(_doc(), eng.config)
+    out = strategy_paper_cycle(c, eng, broker)
+    assert out["order"] is None
+    gate = out["risk_gate"]
+    assert "session_unknown" in gate["block_reasons"]
+    assert gate["session_state"] == "unknown_class"
+
+
+def test_sb_w12_breaker_flattens_an_open_builder_position(paper_env):
+    # agent_17 semantics: a tripped breaker FLATTENS, it never just
+    # gates - even when the strategy's own decision is HOLD
+    eng, broker = paper_env
+    pos_qty = _open_paper_long(broker)
+    assert pos_qty > 0
+    # trip the account-of-record breaker: peak 20% above the current
+    # equity -> a drawdown beyond the 10% trip level
+    broker.peak_equity = broker.equity() * 1.2
+    _mount_final_frame(eng, _flat_then_rise())  # rising: no exit signal
+    c = compile_strategy(_doc(), eng.config)
+    out = strategy_paper_cycle(c, eng, broker)
+    assert out["decision"]["decision"] == "hold"   # the signal holds
+    gate = out["risk_gate"]
+    assert gate["action"] == "CLOSE"               # the chain flattens
+    assert gate["approved_target"] == 0.0
+    assert gate["block_reasons"] == ["circuit_breaker"]
+    assert gate["clamped_to_flat"] is True
+    order = out["order"]
+    assert order["side"] == "sell"
+    assert order["qty"] == pytest.approx(pos_qty)
+    # the flatten is the RISK CHAIN's order, honestly labelled
+    assert order["client_order_id"].endswith(":risk_flatten")
+    assert order["origin"] == "strategy"
+
+
+def test_sb_w13_failed_state_restore_refuses_new_exposure(paper_env):
+    # P0-06: an engine that could not safely restore its state must
+    # not add exposure; reduce/close stay allowed
+    eng, broker = paper_env
+    _mount_final_frame(eng, _flat_then_rise())
+    eng.execution_fault_latch = True
+    c = compile_strategy(_doc(), eng.config)
+    out = strategy_paper_cycle(c, eng, broker)
+    assert out["order"] is None
+    assert "state_restore_failed" in out["risk_gate"]["block_reasons"]
+    assert out["risk_gate"]["allow_reduce"] is True
+
+
+def test_sb_w14_target_clamped_to_the_account_cap(paper_env):
+    # the account of record's own per-symbol cap bounds the approved
+    # target (the broker would refuse it otherwise - the gate clamps
+    # instead, exactly like agent_17's sizing cap)
+    eng, broker = paper_env
+    _mount_final_frame(eng, _flat_then_rise())
+    broker.max_position_pct = 0.10     # tighter than the engine's 0.25
+    c = compile_strategy(_doc(), eng.config)
+    out = strategy_paper_cycle(c, eng, broker)
+    gate = out["risk_gate"]
+    assert gate["action"] == "OPEN"
+    assert any(t.startswith("clamp_per_symbol_cap")
+               for t in gate["trace"])
+    price = out["decision"]["price"]
+    expected = 0.10 * broker.equity() / price
+    assert gate["approved_target"] == pytest.approx(expected, rel=1e-9)
+    assert out["order"]["qty"] == pytest.approx(expected, rel=1e-9)
+    assert out["order"]["status"] == "queued"
+
+
+def test_sb_w15_gross_exposure_cap_refuses_new_exposure(paper_env):
+    # no gross room left on the account of record -> no new entry
+    eng, broker = paper_env
+    # consume the room with a second symbol's position (AAPL is in
+    # the engine's default symbol set)
+    bar = {"open": 250.0, "high": 251.0, "low": 249.0, "close": 250.0,
+           "volume": 1.0}
+    broker.observe_price("AAPL", 250.0, ts="2027-01-01 00:00:00",
+                         final=True, source="simulator", bar=bar)
+    broker.observe_price("AAPL", 250.0, ts="2027-01-01 00:01:00",
+                         final=True, source="simulator", bar=bar)
+    qty = 0.25 * broker.equity() / 250.0
+    broker.submit_intent({"symbol": "AAPL", "side": "buy", "qty": qty,
+                          "client_order_id": "setup|aapl"})
+    broker.observe_price("AAPL", 250.0, ts="2027-01-01 00:02:00",
+                         final=True, source="simulator", bar=bar)
+    broker.tick()
+    assert broker.positions.get("AAPL", {}).get("qty", 0.0) > 0
+    # pin the ENGINE's AAPL feed to the same 250.0 mark (the cycle
+    # feeds every configured symbol's committed candle to the broker
+    # BEFORE the gate runs - both sides must see the same price)
+    _mount_final_frame(eng, _crafted_frame([250.0] * 60), symbol="AAPL")
+    # shrink the cap until the builder's BTC entry has no room left
+    gross = 0.0
+    for s, p in broker.positions.items():
+        mark = (broker.last_final_bar.get(s) or {}).get("close") \
+            or p.get("avg_price", 0.0)
+        gross += abs(p["qty"] * float(mark))
+    equity = broker.equity()
+    broker.gross_exposure_cap = (gross + 0.004 * equity) / equity
+    _mount_final_frame(eng, _flat_then_rise())
+    c = compile_strategy(_doc(), eng.config)
+    out = strategy_paper_cycle(c, eng, broker)
+    assert out["decision"]["decision"] == "enter_long"
+    assert out["order"] is None
+    gate = out["risk_gate"]
+    assert "gross_exposure_cap" in gate["block_reasons"]
+    assert gate["action"] == "HOLD"
+
+
+def test_sb_w16_close_always_passes_blocked_entry_gates(paper_env):
+    # P0-02: an entry gate must NEVER prevent closing - the exit
+    # submits while the very same contract refuses new exposure
+    eng, broker = paper_env
+    pos_qty = _open_paper_long(broker)
+    frame = _crafted_frame([100.0 - (i + 1) * 0.5 for i in range(50)])
+    _mount_final_frame(eng, frame)          # falling: exit_long fires
+    dq = eng.agents["data_quality"]
+    dq.last_contracts[SYM] = dict(dq.last_contracts[SYM],
+                                  entry_eligible=False,
+                                  mark_eligible=True)
+    c = compile_strategy(_doc(), eng.config)
+    out = strategy_paper_cycle(c, eng, broker)
+    assert out["decision"]["decision"] == "exit_long"
+    gate = out["risk_gate"]
+    assert gate["action"] == "CLOSE"
+    assert gate["approved_target"] == 0.0
+    assert "dq_entry_not_eligible" in gate["block_reasons"]
+    assert out["order"]["side"] == "sell"
+    assert out["order"]["qty"] == pytest.approx(pos_qty)
+
+
+def test_sb_w17_reverse_under_an_entry_block_is_clamped_to_flat(
+        paper_env):
+    # agent_17 STAGE 3: a REVERSE under an active block is CLAMPED to
+    # FLAT - no opposite position may open while gates are blocked
+    eng, broker = paper_env
+    dq = eng.agents["data_quality"]
+    blocked = dict(dq.last_contracts[SYM], entry_eligible=False)
+    dq.last_contracts[SYM] = blocked
+    g = strategy_risk_gate(eng, broker, SYM, requested_target=-4.0,
+                           current_qty=2.0, price=100.0, stop_dist=0.02,
+                           bar_ts="t")
+    assert g["action"] == "CLOSE"
+    assert g["approved_target"] == 0.0
+    assert g["clamped_to_flat"] is True
+    assert "reverse_clamped_to_flat" in g["trace"]
+    assert "dq_entry_not_eligible" in g["block_reasons"]
+    # the mirror case: clean gates approve the same reverse
+    dq.last_contracts[SYM] = dict(blocked, entry_eligible=True)
+    g2 = strategy_risk_gate(eng, broker, SYM, requested_target=-4.0,
+                            current_qty=2.0, price=100.0,
+                            stop_dist=0.02, bar_ts="t")
+    assert g2["action"] == "REVERSE"
+    assert g2["approved_target"] == pytest.approx(-4.0)
+    assert g2["block_reasons"] == []
 
 
 # ======================================================================

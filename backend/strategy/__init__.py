@@ -17,11 +17,13 @@ the engine's own.
 from .compiler import CompiledStrategy, compile_strategy
 from .dsl import DSLError, DSL_VERSION, parse_expression
 from .validator import StrategyValidationError, validate_strategy
-from .workflow import run_strategy_research, strategy_paper_cycle
+from .workflow import (run_strategy_research, strategy_paper_cycle,
+                       strategy_risk_gate)
 
 __all__ = [
     "DSL_VERSION", "DSLError", "parse_expression",
     "StrategyValidationError", "validate_strategy",
     "CompiledStrategy", "compile_strategy",
     "run_strategy_research", "strategy_paper_cycle",
+    "strategy_risk_gate",
 ]
