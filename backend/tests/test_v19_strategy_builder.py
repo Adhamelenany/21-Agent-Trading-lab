@@ -32,7 +32,13 @@ Research/Paper workflow - with the lab's adversarial discipline:
          an unproven calendar refuse NEW exposure, reduce/close always
          pass (P0-02), a tripped breaker FLATTENS (agent_17), a REVERSE
          under a block is clamped to flat, and the account-of-record
-         caps bound the approved target (per-symbol cap + gross room);
+         caps bound the approved target (per-symbol cap + gross room).
+         v1.9.2 closure (the PR #20 review's P1s): the DQ proof must be
+         BOUND to the decision bar (a contract from an older candle
+         refuses), the freshness/execution facts are consumed as
+         INDEPENDENT verdicts, and the gross room is the ADDABLE
+         headroom (cap - gross) - the approved target lands exactly at
+         the paper broker's own bound, never above the account's cap;
 - SB-A*  the API contract: the unified error envelope, strict bounds,
          the 404 when the paper layer is disabled, validation refusal
          as a RESULT (200 valid:false) vs compilation refusal (400).
@@ -142,6 +148,44 @@ def _flat_then_rise(flat=70, rise=30, base=100.0, step=1.0):
     - the deterministic entry generator for the replay tests."""
     levels = [base] * flat + [base + step * (i + 1) for i in range(rise)]
     return _crafted_frame(levels)
+
+
+def _sync_dq(eng, symbol, bar_ts, **over):
+    """Serve a CLEAN DQ contract for the symbol, BOUND to the given
+    bar: every eligibility verdict True, the calendar verified, the
+    execution facts proven. v1.9.2 binds the DQ proof to the decision
+    bar - the honest fixture proves quality FOR the bar the strategy
+    decides on; tests flip individual facts on top of this base."""
+    base = {
+        "event_status": "new", "feed_finality": "final",
+        "price_integrity": "valid",
+        "mark_eligible": True, "event_acceptance_eligible": True,
+        "analysis_eligible": True, "entry_eligible": True,
+        "freshness_eligible": True, "price_execution_eligible": True,
+        "stop_evaluation_eligible": True,
+        "calendar_trust": "verified", "session_state": "open",
+        "reason_codes": [], "acceptance_reason_codes": [],
+        "analysis_reason_codes": [], "entry_reason_codes": [],
+        "execution_reason_codes": [],
+        "stop_evaluation_reason_codes": [],
+        "bar_ts": str(bar_ts), "event_id": f"dq|{symbol}|{bar_ts}",
+        "timeframe": "1m", "execution_mode": "paper",
+        "feed_source": "simulator", "finality_confidence": 1.0,
+    }
+    base.update(over)
+    eng.agents["data_quality"].last_contracts[symbol] = base
+    return base
+
+
+def _mount_final_frame(eng, frame, symbol=SYM):
+    """Serve a crafted frame as a symbol's committed feed (the latest
+    bar is FINAL) WITH its matching DQ proof: v1.9.2 binds the DQ
+    contract to the mounted bar - a proof for another candle is a
+    refusal, so the fixture proves quality FOR the decision bar."""
+    feed = eng.agents["data_feed"]
+    feed.frames[symbol] = frame
+    feed.last_final_ts[symbol] = frame.index[-1]
+    _sync_dq(eng, symbol, str(frame.index[-1]))
 
 
 # ======================================================================
@@ -732,10 +776,7 @@ def paper_env(tmp_path):
 
 def test_sb_w01_enter_submits_one_audited_strategy_order(paper_env):
     eng, broker = paper_env
-    frame = _flat_then_rise()
-    feed = eng.agents["data_feed"]
-    feed.frames[SYM] = frame
-    feed.last_final_ts[SYM] = frame.index[-1]
+    _mount_final_frame(eng, _flat_then_rise())
     c = compile_strategy(_doc(), eng.config)
     out = strategy_paper_cycle(c, eng, broker)
     assert out["decision"]["decision"] == "enter_long"
@@ -749,10 +790,7 @@ def test_sb_w01_enter_submits_one_audited_strategy_order(paper_env):
 
 def test_sb_w02_replay_is_idempotent_one_order_forever(paper_env):
     eng, broker = paper_env
-    frame = _flat_then_rise()
-    feed = eng.agents["data_feed"]
-    feed.frames[SYM] = frame
-    feed.last_final_ts[SYM] = frame.index[-1]
+    _mount_final_frame(eng, _flat_then_rise())
     c = compile_strategy(_doc(), eng.config)
     first = strategy_paper_cycle(c, eng, broker)
     second = strategy_paper_cycle(c, eng, broker)
@@ -827,10 +865,7 @@ def test_sb_w06_kill_switch_still_gates_builder_orders(paper_env):
     eng, broker = paper_env
     broker.activate_kill_switch(operator="test",
                                 reason="gate check")
-    frame = _flat_then_rise()
-    feed = eng.agents["data_feed"]
-    feed.frames[SYM] = frame
-    feed.last_final_ts[SYM] = frame.index[-1]
+    _mount_final_frame(eng, _flat_then_rise())
     c = compile_strategy(_doc(), eng.config)
     out = strategy_paper_cycle(c, eng, broker)
     # the broker refuses the new exposure; the refusal is honest
@@ -855,10 +890,7 @@ def test_sb_w07_hold_and_target_match_spend_no_order(paper_env):
 def test_sb_w08_durable_state_survives_restore_and_stays_idempotent(
         paper_env, tmp_path):
     eng, broker = paper_env
-    frame = _flat_then_rise()
-    feed = eng.agents["data_feed"]
-    feed.frames[SYM] = frame
-    feed.last_final_ts[SYM] = frame.index[-1]
+    _mount_final_frame(eng, _flat_then_rise())
     c = compile_strategy(_doc(), eng.config)
     out = strategy_paper_cycle(c, eng, broker)
     path = broker.state_path
@@ -880,14 +912,6 @@ def test_sb_w08_durable_state_survives_restore_and_stays_idempotent(
 # SB-W (v1.9.1 unification): the SAME gate chain every other decision
 # path runs - data quality -> session -> risk decision -> targets
 # ---------------------------------------------------------------------
-def _mount_final_frame(eng, frame, symbol=SYM):
-    """Serve a crafted frame as a symbol's committed feed (the
-    latest bar is FINAL)."""
-    feed = eng.agents["data_feed"]
-    feed.frames[symbol] = frame
-    feed.last_final_ts[symbol] = frame.index[-1]
-
-
 def _open_paper_long(broker, qty=0.5, price=100.0):
     """Put a real long position on the paper account (observed final
     prices -> submit -> fill on a strictly newer candle)."""
@@ -1080,10 +1104,10 @@ def test_sb_w17_reverse_under_an_entry_block_is_clamped_to_flat(
         paper_env):
     # agent_17 STAGE 3: a REVERSE under an active block is CLAMPED to
     # FLAT - no opposite position may open while gates are blocked
+    # v1.9.2: the DQ proof is BOUND to the decision bar ("t") - the
+    # direct gate calls carry their own bar identity
     eng, broker = paper_env
-    dq = eng.agents["data_quality"]
-    blocked = dict(dq.last_contracts[SYM], entry_eligible=False)
-    dq.last_contracts[SYM] = blocked
+    _sync_dq(eng, SYM, "t", entry_eligible=False)
     g = strategy_risk_gate(eng, broker, SYM, requested_target=-4.0,
                            current_qty=2.0, price=100.0, stop_dist=0.02,
                            bar_ts="t")
@@ -1093,13 +1117,138 @@ def test_sb_w17_reverse_under_an_entry_block_is_clamped_to_flat(
     assert "reverse_clamped_to_flat" in g["trace"]
     assert "dq_entry_not_eligible" in g["block_reasons"]
     # the mirror case: clean gates approve the same reverse
-    dq.last_contracts[SYM] = dict(blocked, entry_eligible=True)
+    _sync_dq(eng, SYM, "t")
     g2 = strategy_risk_gate(eng, broker, SYM, requested_target=-4.0,
                             current_qty=2.0, price=100.0,
                             stop_dist=0.02, bar_ts="t")
     assert g2["action"] == "REVERSE"
     assert g2["approved_target"] == pytest.approx(-4.0)
     assert g2["block_reasons"] == []
+
+
+def test_sb_w18_stale_dq_contract_refuses_the_entry(paper_env):
+    # v1.9.2 (review P1-1): the DQ proof must be FOR the decision bar -
+    # a contract left over from an OLDER candle (every eligibility fact
+    # green) proves nothing about the bar the strategy decided on; the
+    # mismatch is a refusal, never a silently accepted stale proof
+    eng, broker = paper_env
+    frame = _flat_then_rise()
+    _mount_final_frame(eng, frame)
+    dq = eng.agents["data_quality"]
+    stale = dict(dq.last_contracts[SYM])
+    stale["bar_ts"] = str(frame.index[-2])      # one candle too old
+    dq.last_contracts[SYM] = stale
+    c = compile_strategy(_doc(), eng.config)
+    out = strategy_paper_cycle(c, eng, broker)
+    assert out["decision"]["decision"] == "enter_long"   # signal fires
+    assert out["order"] is None                          # proof refused
+    gate = out["risk_gate"]
+    assert gate["action"] == "OPEN"
+    assert gate["approved_target"] is None
+    assert "dq_bar_mismatch" in gate["block_reasons"]
+    assert gate["allow_new_entry"] is False
+    # de-risking stays possible even under the stale proof (P0-02)
+    assert gate["allow_reduce"] is True and gate["allow_close"] is True
+    assert not [o for o in broker.orders.values()
+                if o.get("origin") == "strategy"]
+
+
+def test_sb_w19_stale_data_facts_refuse_new_exposure(paper_env):
+    # v1.9.2 (review P1-2): entry_eligible alone is NOT a data
+    # permission - the DQ contract computes freshness_eligible and
+    # price_execution_eligible as INDEPENDENT verdicts; a mark may be
+    # accepted and the entry gate green while the data is stale or the
+    # OHLC may not drive execution
+    eng, broker = paper_env
+    _mount_final_frame(eng, _flat_then_rise())
+    dq = eng.agents["data_quality"]
+    c = compile_strategy(_doc(), eng.config)
+    out = strategy_paper_cycle(c, eng, broker)
+    assert out["decision"]["decision"] == "enter_long"   # clean baseline
+    assert out["order"] is not None
+    assert out["risk_gate"]["block_reasons"] == []
+    # a stale freshness verdict refuses the NEW exposure
+    dq.last_contracts[SYM] = dict(dq.last_contracts[SYM],
+                                  freshness_eligible=False)
+    out2 = strategy_paper_cycle(c, eng, broker)
+    assert out2["decision"]["decision"] == "enter_long"
+    assert out2["order"] is None
+    assert "dq_data_stale" in out2["risk_gate"]["block_reasons"]
+    # the mirror: an unproven execution price refuses it too
+    dq.last_contracts[SYM] = dict(dq.last_contracts[SYM],
+                                  freshness_eligible=True,
+                                  price_execution_eligible=False)
+    out3 = strategy_paper_cycle(c, eng, broker)
+    assert out3["order"] is None
+    assert "dq_execution_not_proven" in out3["risk_gate"]["block_reasons"]
+
+
+def test_sb_w20_the_gross_room_is_the_addable_headroom(paper_env):
+    # v1.9.2 (review P1-3): the gross room is the ADDABLE headroom
+    # (cap - gross) - the same delta the broker's own independent
+    # check allows. The old formula (cap - gross + cur_notional)
+    # counted the symbol's open position twice and approved targets
+    # cur_notional ABOVE the account's cap - the paper broker then
+    # refused the gate-approved order (the gate/broker divergence)
+    eng, broker = paper_env
+    pos_qty = _open_paper_long(broker)      # a real SYM long exists
+    assert pos_qty > 0
+    # a second symbol consumes most of the gross room (AAPL is in the
+    # engine's default symbol set)
+    bar = {"open": 250.0, "high": 251.0, "low": 249.0, "close": 250.0,
+           "volume": 1.0}
+    broker.observe_price("AAPL", 250.0, ts="2027-01-01 00:00:00",
+                         final=True, source="simulator", bar=bar)
+    broker.observe_price("AAPL", 250.0, ts="2027-01-01 00:01:00",
+                         final=True, source="simulator", bar=bar)
+    aapl_qty = 0.25 * broker.equity() / 250.0
+    broker.submit_intent({"symbol": "AAPL", "side": "buy",
+                          "qty": aapl_qty,
+                          "client_order_id": "setup|aapl"})
+    broker.observe_price("AAPL", 250.0, ts="2027-01-01 00:02:00",
+                         final=True, source="simulator", bar=bar)
+    broker.tick()
+    assert broker.positions["AAPL"]["qty"] > 0
+    # pin SYM's frame at the SAME 100.0 the broker marks it at, and
+    # bind the DQ proof to that bar (the direct gate call reads the
+    # broker's own marks)
+    frame = _crafted_frame([100.0] * 70)
+    _mount_final_frame(eng, frame)
+    price = float(frame["close"].iloc[-1])
+    # leave exactly 3,000 of ADDABLE room on the account
+    equity = broker.equity()
+    gross = sum(abs(p["qty"] * ((broker.last_final_bar.get(s) or {})
+                                 .get("close") or p.get("avg_price", 0.0)))
+                for s, p in broker.positions.items())
+    broker.gross_exposure_cap = (gross + 3000.0) / equity
+    # a target far beyond the true headroom: the per-symbol cap clamps
+    # first, then the gross room clamps to the broker's own bound
+    g = strategy_risk_gate(eng, broker, SYM, requested_target=500.5,
+                           current_qty=pos_qty, price=price,
+                           stop_dist=0.02, bar_ts=str(frame.index[-1]))
+    assert g["action"] == "INCREASE"
+    assert any(t.startswith("clamp_per_symbol_cap") for t in g["trace"])
+    assert "clamp_gross_exposure_room" in g["trace"]
+    cur_notional = abs(pos_qty) * price
+    # the approved target's notional is EXACTLY the broker's bound:
+    # cur_notional + the addable headroom, never cur_notional above it
+    assert g["approved_target"] * price == pytest.approx(
+        cur_notional + 3000.0, rel=1e-9)
+    assert g["gross_room"] == pytest.approx(3000.0, rel=1e-9)
+    # the honest proof of no gate/broker divergence: the broker ACCEPTS
+    # a delta inside the true headroom...
+    inside = broker.submit_intent(
+        {"symbol": SYM, "side": "buy", "qty": 1500.0 / price,
+         "client_order_id": "w20|inside", "stop_dist": 0.02})
+    assert inside["status"] == "queued"
+    # ...while the OLD double-counted bound (cur_notional beyond the
+    # cap) is still refused by the broker's independent check
+    old_style = broker.submit_intent(
+        {"symbol": SYM, "side": "buy",
+         "qty": (cur_notional + 3000.0 + cur_notional) / price - pos_qty,
+         "client_order_id": "w20|old", "stop_dist": 0.02})
+    assert old_style["status"] == "rejected"
+    assert old_style["reason_code"] == "gross_exposure_cap_exceeded"
 
 
 # ======================================================================
@@ -1119,10 +1268,7 @@ def api_env(tmp_path, monkeypatch):
                                     execution_mode="paper"))
     for _ in range(3):
         eng.run_cycle()
-    frame = _flat_then_rise()
-    feed = eng.agents["data_feed"]
-    feed.frames[SYM] = frame
-    feed.last_final_ts[SYM] = frame.index[-1]
+    _mount_final_frame(eng, _flat_then_rise())
     return TestClient(create_app(eng)), eng
 
 
