@@ -93,12 +93,18 @@ class InMemoryDemoTransport:
 
     endpoint = "demo://in-memory"
 
-    def __init__(self):
+    def __init__(self, account_id="sandbox-account", equity=100000.0):
         self._lock = threading.RLock()
         self.orders = {}
         self.fills = []
         self.positions = {}
         self.calls = []
+        # v2.0 (Gate F, review P0-5): the broker-side ACCOUNT block -
+        # the identity + equity a real adapter VERIFIES at arming time
+        # (a simulated demo balance for the sandbox, stated as such).
+        self.account = {"account_id": str(account_id),
+                        "currency": "USD",
+                        "equity": float(equity)}
         self.fail_next_submit_with_timeout = False
         self.drop_next_submit_response = False
 
@@ -164,7 +170,10 @@ class InMemoryDemoTransport:
             return copy.deepcopy(o) if o else None
 
     def fill(self, client_order_id, qty, price, commission=0.0):
-        """Demo market event: apply a (partial) fill to a working order."""
+        """Demo market event: apply a (partial) fill to a working order.
+        v2.0 (Gate F, review P0-4): a fill of a stop-carrying order
+        ANCHORS the broker-side protective stop on the position (the
+        level ``evaluate_stops`` acts on)."""
         with self._lock:
             o = self.orders.get(client_order_id)
             if o is None:
@@ -181,6 +190,12 @@ class InMemoryDemoTransport:
             price = float(price)
             if price <= 0 or not math.isfinite(price):
                 raise LiveAdapterError("fill price must be positive")
+            # the stop contract THIS fill anchors (a fill of an order
+            # that never carried one keeps whatever protection the
+            # position already has - it never DELETES it; paper
+            # semantics: only a flat close or a new anchor changes it)
+            stop_dist_anchor = o.get("stop_dist")
+            stop_basis_anchor = o.get("stop_basis")
             fill = {"qty": qty, "price": price,
                     "commission": float(commission),
                     "filled_at": _utcnow()}
@@ -208,6 +223,27 @@ class InMemoryDemoTransport:
             elif (new_qty > 0) != (old_qty > 0):
                 pos["avg_price"] = price
             pos["qty"] = new_qty
+            # v2.0 (Gate F, review P0-4): the BROKER-SIDE protection
+            # stop. The stop contract (stop_dist/stop_basis) travelled
+            # with the order; the broker ANCHORS the protective level
+            # on the position at THIS fill (the same anchoring rule as
+            # the paper layer: stop_price = fill_price * (1 - dir*dist))
+            # so ``evaluate_stops`` has a level to act on. A flat
+            # position never keeps a phantom stop; a close that
+            # flattens the position DELETES the protection (paper
+            # semantics: never leave a stop behind on a flat book).
+            if abs(new_qty) < 1e-12:
+                for k in ("stop_price", "stop_dist", "stop_basis",
+                          "stop_order"):
+                    pos.pop(k, None)
+            elif stop_dist_anchor is not None:
+                direction = 1.0 if new_qty > 0 else -1.0
+                pos["stop_price"] = round(
+                    price * (1.0 - direction * float(stop_dist_anchor)),
+                    8)
+                pos["stop_dist"] = float(stop_dist_anchor)
+                pos["stop_basis"] = stop_basis_anchor
+                pos["stop_order"] = client_order_id
             self.fills.append({
                 "client_order_id": client_order_id,
                 "symbol": o["symbol"], "side": o["side"], "qty": qty,
@@ -217,9 +253,110 @@ class InMemoryDemoTransport:
 
     def snapshot(self):
         with self._lock:
-            return {"orders": copy.deepcopy(self.orders),
+            return {"account": copy.deepcopy(self.account),
+                    "orders": copy.deepcopy(self.orders),
                     "positions": copy.deepcopy(self.positions),
                     "fills": copy.deepcopy(self.fills)}
+
+    # ------------------------------------------------------------------
+    def evaluate_stops(self, prices):
+        """v2.0 (Gate F, review P0-4): the BROKER-SIDE stop lifecycle
+        - the price-monitoring + trigger cycle the sandbox previously
+        lacked. For every symbol in ``prices`` whose position carries a
+        protective stop:
+
+        - LONG (qty > 0): the stop triggers when the observed price
+          trades at or below ``stop_price``;
+        - SHORT (qty < 0): at or above it;
+        - the execution price is CONSERVATIVE: the observed market
+          price when it gapped through the level (worse for the
+          position than the stop), else the stop level itself;
+        - the close flattens the position, records a ``stop_close``
+          fill and a queryable broker-side stop order record
+          (``STOP-<seq>-<symbol>``) so the whole execution trail is
+          auditable over the wire.
+
+        At-most-once by construction: a flat position carries no stop
+        (a second price tick can never close it again). Returns the
+        list of triggered stop executions."""
+        if not isinstance(prices, dict):
+            raise LiveAdapterError("prices must be an object of "
+                                    "{symbol: price}")
+        triggered = []
+        with self._lock:
+            for symbol, raw in prices.items():
+                try:
+                    price = float(raw)
+                except (TypeError, ValueError) as exc:
+                    raise LiveAdapterError(
+                        f"price for {symbol!r} must be a positive finite "
+                        "number") from exc
+                if price <= 0 or not math.isfinite(price):
+                    raise LiveAdapterError(
+                        f"price for {symbol!r} must be a positive finite "
+                        "number")
+                pos = self.positions.get(symbol)
+                if not pos or not pos.get("qty") or \
+                        pos.get("stop_price") is None:
+                    continue
+                qty = float(pos["qty"])
+                stop = float(pos["stop_price"])
+                long_side = qty > 0
+                hit = (price <= stop) if long_side else (price >= stop)
+                if not hit:
+                    continue
+                # conservative execution: the WORSE of (observed,
+                # stop level) for the closing side
+                exec_px = price if (price < stop if long_side
+                                    else price > stop) else stop
+                close_qty = abs(qty)
+                side = "sell" if long_side else "buy"
+                # URL-safe identity: the queryable broker-side stop
+                # order record (no path-unsafe characters - it must
+                # be reachable over GET /orders/{cid})
+                cid = ("STOP-%06d-%s"
+                       % (len(self.orders) + 1,
+                          str(symbol).replace("/", "-")))
+                now = _utcnow()
+                record = {
+                    "client_order_id": cid,
+                    "broker_order_id": f"DEMO-STOP-"
+                                       f"{len(self.orders) + 1:06d}",
+                    "symbol": symbol, "side": side, "qty": close_qty,
+                    "order_type": "stop_close",
+                    "limit_price": None,
+                    "stop_dist": pos.get("stop_dist"),
+                    "stop_basis": pos.get("stop_basis"),
+                    "status": "Filled", "filled_qty": close_qty,
+                    "avg_fill_price": round(exec_px, 8),
+                    "fills": [{"qty": close_qty, "price": round(exec_px, 8),
+                               "commission": 0.0, "filled_at": now,
+                               "kind": "stop_close"}],
+                    "kind": "stop_close",
+                    "stop_price": round(stop, 8),
+                    "trigger_price": round(price, 8),
+                }
+                self.orders[cid] = record
+                self.fills.append({
+                    "client_order_id": cid, "symbol": symbol,
+                    "side": side, "qty": close_qty,
+                    "price": round(exec_px, 8), "commission": 0.0,
+                    "filled_at": now, "kind": "stop_close",
+                    "stop_price": round(stop, 8),
+                    "trigger_price": round(price, 8)})
+                for k in ("stop_price", "stop_dist", "stop_basis",
+                          "stop_order"):
+                    pos.pop(k, None)
+                pos["qty"] = 0.0
+                pos["avg_price"] = 0.0
+                triggered.append({
+                    "symbol": symbol, "side": side,
+                    "qty": round(close_qty, 10),
+                    "stop_price": round(stop, 8),
+                    "trigger_price": round(price, 8),
+                    "exec_price": round(exec_px, 8),
+                    "client_order_id": cid})
+        return triggered
 
 
 class DemoBrokerAdapter:
