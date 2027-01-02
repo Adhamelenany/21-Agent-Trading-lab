@@ -17,7 +17,11 @@ SAME broker contract the in-memory transport models in-process:
     POST /orders/{cid}/replace            -> replace qty / limit_price
     POST /orders/{cid}/fill               -> demo market event
                                              {qty, price, commission}
-    GET  /snapshot                        -> {orders, positions, fills}
+    POST /prices                         -> the price tick: evaluate
+                                             protective stops against
+                                             {symbol: price} (Gate F)
+    GET  /snapshot                        -> {account, orders,
+                                             positions, fills}
     POST /control/timeout_next_submit     -> accept the NEXT order,
                                              then delay past the
                                              client's timeout (the
@@ -108,6 +112,22 @@ class _BrokerHandler(BaseHTTPRequestHandler):
         if method == "GET" and url.path == "/snapshot":
             return self._send_json(200, engine.snapshot())
 
+        if method == "POST" and url.path == "/prices":
+            # v2.0 (Gate F, review P0-4): the broker-side price tick
+            # - the stop-monitoring cycle. Each tick evaluates every
+            # protected position against the observed price and
+            # executes the triggered protective stops (the same
+            # conservative semantics the paper layer uses).
+            body = self._read_json()
+            try:
+                triggered = engine.evaluate_stops(body)
+            except LiveAdapterError as exc:
+                return self._send_json(400, {"error": str(exc)})
+            return self._send_json(200, {
+                "ok": True,
+                "evaluated": sorted(body.keys()),
+                "triggered": triggered})
+
         if method == "POST" and url.path == "/orders":
             order = self._read_json()
             # capture the request headers (the real-transport tests
@@ -185,10 +205,17 @@ class _BrokerHandler(BaseHTTPRequestHandler):
 
 
 class SandboxBrokerServer:
-    """A loopback HTTP broker speaking the demo contract."""
+    """A loopback HTTP broker speaking the demo contract.
 
-    def __init__(self, host="127.0.0.1", port=0):
-        self._engine = InMemoryDemoTransport()
+    v2.0 (Gate F): the sandbox carries a broker-side ACCOUNT block
+    (``account_id`` / ``equity`` - a simulated demo balance) that the
+    real adapter VERIFIES at arming, and a ``POST /prices`` route -
+    the price-monitoring stop lifecycle."""
+
+    def __init__(self, host="127.0.0.1", port=0, *,
+                 account_id="sandbox-account", equity=100000.0):
+        self._engine = InMemoryDemoTransport(account_id=account_id,
+                                             equity=equity)
         self._httpd = ThreadingHTTPServer((host, port), _BrokerHandler)
         self._httpd.daemon_threads = True
         self._httpd.engine = self._engine

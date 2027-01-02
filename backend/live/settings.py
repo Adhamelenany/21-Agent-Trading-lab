@@ -127,7 +127,13 @@ def build_live_demo(engine, settings=None,
 #         "symbols": [],
 #         "account_id": "live-real",
 #         "timeout_sec": 5.0,
-#         "allow_insecure_http": false
+#         "allow_insecure_http": false,
+#         "max_open_orders": 10,
+#         "max_order_qty": 1.0,
+#         "max_net_position_qty": 2.0,
+#         "max_order_notional": 25000.0,
+#         "expect_account_id": "",
+#         "min_account_equity": 0.0
 #       }
 #     }
 #
@@ -137,12 +143,22 @@ def build_live_demo(engine, settings=None,
 try:                            # package-style vs sys.path-style import
     from .real_adapter import (ARM_PHRASE, ENV_API_KEY, ENV_API_SECRET,
                                REQUIRED_ACKNOWLEDGEMENT,
-                               RealBrokerAdapter, RealHTTPTransport)
+                               RealBrokerAdapter, RealHTTPTransport,
+                               _is_loopback)
 except ImportError:             # 'backend' as the sys.path root
     from live.real_adapter import (ARM_PHRASE, ENV_API_KEY,  # type: ignore
                                    ENV_API_SECRET,
                                    REQUIRED_ACKNOWLEDGEMENT,
-                                   RealBrokerAdapter, RealHTTPTransport)
+                                   RealBrokerAdapter, RealHTTPTransport,
+                                   _is_loopback)
+
+
+def _host_of(endpoint):
+    import urllib.parse
+    try:
+        return urllib.parse.urlparse(str(endpoint)).hostname or ""
+    except ValueError:
+        return ""
 
 REAL_DEFAULTS = {
     "enabled": False,
@@ -153,9 +169,67 @@ REAL_DEFAULTS = {
     "account_id": "live-real",
     "timeout_sec": 5.0,
     "allow_insecure_http": False,   # local test harness ONLY, declared
+    # v2.0 (Gate F, review P0-2): the real account's own exposure
+    # limits - enforced by the risk gate wired into EVERY
+    # config-built real adapter (live/risk_gate.py).
+    "max_open_orders": 10,          # non-terminal orders, hard cap
+    "max_order_qty": 1.0,           # per-order quantity cap
+    "max_net_position_qty": 2.0,    # |net position| per symbol
+    "max_order_notional": 25000.0,  # qty * price proof, hard cap
+    # v2.0 (Gate F, review P0-5): the account expectations verified
+    # at arming - identity (the broker-reported account must MATCH
+    # when declared) and the equity floor.
+    "expect_account_id": "",        # "" = no identity pin configured
+    "min_account_equity": 0.0,      # 0.0 = no equity floor configured
 }
 
 _ALLOWED_REAL_KEYS = set(REAL_DEFAULTS)
+
+
+def _validate_real_settings(out):
+    """Loud validation of the live_real block (v2.0 Gate F): the
+    typed limits are checked at CONFIG-READ time, so a bad value is
+    a startup refusal - never a silently-clamped or ignored limit."""
+    if not str(out.get("state_path", "")).strip():
+        raise ValueError(
+            "live_real.state_path must name a writable file - the REAL "
+            "adapter refuses to run without a durable state path (an "
+            "adapter that cannot durably record its state must never "
+            "send real orders)")
+    if not isinstance(out.get("allow_insecure_http", False), bool):
+        raise ValueError("live_real.allow_insecure_http must be a "
+                         "boolean")
+    for key in ("max_open_orders",):
+        val = out.get(key)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+            raise ValueError(
+                f"live_real.{key} must be a positive integer (got "
+                f"{val!r})")
+    for key in ("max_order_qty", "max_net_position_qty",
+                "max_order_notional", "min_account_equity"):
+        val = out.get(key)
+        if isinstance(val, bool) or not isinstance(val, (int, float)) \
+                or not _finite(val) or float(val) < 0:
+            raise ValueError(
+                f"live_real.{key} must be a finite non-negative number "
+                f"(got {val!r})")
+    for key in ("max_order_qty", "max_net_position_qty",
+                "max_order_notional"):
+        if float(out.get(key, 0.0)) <= 0:
+            raise ValueError(
+                f"live_real.{key} must be a positive limit (got "
+                f"{out.get(key)!r})")
+    if not isinstance(out.get("expect_account_id", ""), str):
+        raise ValueError("live_real.expect_account_id must be a string")
+    return out
+
+
+def _finite(val):
+    try:
+        import math as _math
+        return _math.isfinite(float(val))
+    except (TypeError, ValueError):
+        return False
 
 
 def load_live_real_settings(config_path=DEFAULT_CONFIG_PATH):
@@ -174,7 +248,7 @@ def load_live_real_settings(config_path=DEFAULT_CONFIG_PATH):
                 f"unknown live_real key(s) {unknown} - allowed: "
                 f"{sorted(_ALLOWED_REAL_KEYS)}")
         out.update(block)
-    return out
+    return _validate_real_settings(out)
 
 
 def build_live_real(engine, settings=None,
@@ -204,7 +278,9 @@ def build_live_real(engine, settings=None,
             "trading is a deliberate operator decision, never a "
             "default")
     # Gate 5: the endpoint - a real https:// broker (plain http only
-    # for a declared local test harness).
+    # for a declared LOCAL test harness - v2.0 Gate F enforces the
+    # loopback boundary IN THE CODE: a declared insecure endpoint
+    # that points anywhere but localhost is a loud refusal).
     endpoint = str(settings.get("endpoint", ""))
     insecure = bool(settings.get("allow_insecure_http", False))
     if not endpoint.startswith(("https://", "http://")):
@@ -219,6 +295,14 @@ def build_live_real(engine, settings=None,
             "accepted for a declared local test harness "
             "(allow_insecure_http=true); a real broker endpoint must "
             "be https://")
+    if endpoint.startswith("http://") and insecure \
+            and not _is_loopback(endpoint):
+        raise ValueError(
+            "allow_insecure_http is for a LOCAL loopback test harness "
+            "only - the plain-http live_real endpoint resolves to "
+            f"{_host_of(endpoint)!r}, not loopback (use https:// for "
+            "any real broker host; the credential headers must never "
+            "cross an unencrypted network hop)")
     # Gate 3: credentials from the environment ONLY.
     api_key = os.environ.get(ENV_API_KEY, "")
     api_secret = os.environ.get(ENV_API_SECRET, "")
@@ -240,13 +324,49 @@ def build_live_real(engine, settings=None,
         symbols = list(getattr(engine.config, "symbols", []) or [])
     state_path = str(settings.get("state_path",
                                   REAL_DEFAULTS["state_path"]))
+    if not state_path.strip():
+        # v2.0 (Gate F, review P0-1): also refused at BUILD time (the
+        # load-time validation catches the config file; this catches
+        # direct programmatic calls) - never a silent no-op persist.
+        raise ValueError(
+            "live_real.state_path must name a writable file - the REAL "
+            "adapter refuses to run without a durable state path")
     if state_path and os.path.exists(state_path):
         adapter = RealBrokerAdapter.restore(state_path, transport,
                                             symbols=symbols)
     else:
         adapter = RealBrokerAdapter(
             transport, symbols=symbols, state_path=state_path,
-            account_id=str(settings.get("account_id", "live-real")))
+            account_id=str(settings.get("account_id", "live-real")),
+            expect_account_id=str(settings.get("expect_account_id",
+                                               "")),
+            min_account_equity=float(
+                settings.get("min_account_equity", 0.0)))
+    # v2.0 (Gate F, review P0-2): the ORDER RISK GATE - wired into
+    # EVERY config-built real adapter, both fresh and restored. The
+    # client cannot bypass the engine's risk limits by calling the
+    # REST route: the gate lives INSIDE the adapter, so /api/live/
+    # real/order, a direct adapter call - every path a real order
+    # can take - runs the same decision first.
+    try:
+        from .risk_gate import RealOrderRiskGate
+    except ImportError:
+        from risk_gate import RealOrderRiskGate  # type: ignore
+    adapter.risk_gate = RealOrderRiskGate(
+        engine, adapter,
+        limits={"max_open_orders": settings.get("max_open_orders", 10),
+                "max_order_qty": settings.get("max_order_qty", 1.0),
+                "max_net_position_qty": settings.get(
+                    "max_net_position_qty", 2.0),
+                "max_order_notional": settings.get(
+                    "max_order_notional", 25000.0)})
+    # restore() drops the arming (fail-safe) and the account/equity
+    # expectations are runtime wiring too - re-applied here so a
+    # restored adapter keeps the SAME verified-arm contract.
+    adapter.expect_account_id = str(settings.get("expect_account_id",
+                                                 ""))
+    adapter.min_account_equity = float(
+        settings.get("min_account_equity", 0.0))
     # The official registration gate: allow_live=True is refused by
     # paper.adapter.register_adapter unless the shipped-off constant
     # has been flipped - the registry never contains a real adapter by
