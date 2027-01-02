@@ -505,7 +505,7 @@ token is `-32001` and is AUDITED. Protocol errors: `-32700` parse,
 arguments. Tool failures are `-32002` (with the tool's message); an
 ungranted scope is `-32003` (naming what is missing). Every auth
 refusal, scope denial, error and successful tool call is written to
-the assistant operation log under session `"mcp".
+the assistant operation log under session `"mcp"`.
 
 ---
 
