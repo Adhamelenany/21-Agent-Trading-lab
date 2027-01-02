@@ -199,7 +199,7 @@ safe; new orders are refused until the write heals).
 ## Live Real (v1.9 Gate E + v2.0 Gate F safety closure) — `/api/live/real/*`
 
 The REAL execution path — five independent gates, ALL required before
-a single real order can leave this process. The layer ships OFF and a
+a single real order can leave the process. The layer ships OFF and a
 partially-armed config is a LOUD startup failure, never a silent
 downgrade:
 
