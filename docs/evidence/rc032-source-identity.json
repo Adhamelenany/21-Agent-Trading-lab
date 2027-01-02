@@ -256,9 +256,9 @@
       "sha256": "b62bae544b710c4adb0886bc75577831472383e36f6b6ee4b581b519b69ca152"
     },
     "backend/engine/agents/agent_17_risk.py": {
-      "bytes": 50819,
-      "git_blob_sha1": "a7f6955b6e71e025b1d6cc733ac2a07dff4ffe4e",
-      "sha256": "671c1564c3827d1f4092bbb07e99d0f51aa7be1705f2381d4f0130cde58d6f0d"
+      "bytes": 51655,
+      "git_blob_sha1": "2a33b454ef44431f1cd7287470b3ecd5dc1168e9",
+      "sha256": "a371ae84691c219e48e1945955af8dbf16fac015d7841876e6db401571b23a52"
     },
     "backend/engine/agents/agent_18_portfolio.py": {
       "bytes": 20508,
@@ -456,9 +456,9 @@
       "sha256": "b1895df56082df95e5ed5f120c052c8173e20cfd919b5cbbd6f35e546773dbfb"
     },
     "backend/strategy/workflow.py": {
-      "bytes": 41472,
-      "git_blob_sha1": "48feffbfae41b90791ed3b38a974d7343331e53c",
-      "sha256": "3e381f0e6679c987fac2e15ab8527dfbff2b308fa3f0013b7aa46ce0fa39e9c2"
+      "bytes": 45245,
+      "git_blob_sha1": "d9bae5ed94865bf3afe5be4ab29722a4ddfadd2e",
+      "sha256": "649fced7470a28b55a39a4bef4475d5559250fa9eb2b4b9b90093dfc2fb551cd"
     },
     "backend/tests/rc03_compat.py": {
       "bytes": 1852,
@@ -491,9 +491,9 @@
       "sha256": "192285aecb1b8490cc79f861919186a26973f760956b23bc8558adb8b7645bd8"
     },
     "backend/tests/test_engine_suite.py": {
-      "bytes": 45246,
-      "git_blob_sha1": "917e29abf7913f3175dda439a8c5af5a29bb702e",
-      "sha256": "c605541d923411bda705f0991f79ae79a11134d972acee0e184e4207c9f8c6cd"
+      "bytes": 47245,
+      "git_blob_sha1": "5d1a9c80d6d00e8bc36a735f26f771bc716fde85",
+      "sha256": "b06acd618633533cc76e6c06c376e51a8a8ab7fc23447df1aa82c0aa924cb50f"
     },
     "backend/tests/test_review_compliance.py": {
       "bytes": 27398,
@@ -591,9 +591,9 @@
       "sha256": "cddbb990c2f296b5925a61a3493bd4f695952b112ac7ec74c926737028a326fd"
     },
     "backend/tests/test_v19_strategy_builder.py": {
-      "bytes": 52214,
-      "git_blob_sha1": "69748d1a83ca8c9ed86faad9e630afcb1ad10278",
-      "sha256": "5e7e9fa773d4f782ca16f37ee0d35efad663280138636e93e8e2cb8fcf27b6d7"
+      "bytes": 60183,
+      "git_blob_sha1": "70898d694d6b89f324e8af08873aea507eb08b99",
+      "sha256": "d4faa4da336b7406b460a6c6376ce43e2e29fbd74b65c5dd9336c454e2de0302"
     },
     "backend/tests/test_v20_live_real_safety.py": {
       "bytes": 33609,
@@ -751,9 +751,9 @@
       "sha256": "36c3f605079dbb69c831e7a63c1148154fc0703ae547513b4997fbd79da4eecf"
     }
   },
-  "generated_at": "2027-01-02T12:02:11.987841+00:00",
+  "generated_at": "2027-01-02T18:56:48.873467+00:00",
   "missing_files": [],
-  "pr_head_sha": "de6884fff2a7d3e5e79d6d518ce47ef6c37f246d",
+  "pr_head_sha": "bc5c98a806ded4d8efa467532bad24b5f7455a47",
   "schema": "rc032-source-identity/v3-split",
   "source_identity": {
     "file_count": 106,
@@ -884,9 +884,9 @@
         "sha256": "b62bae544b710c4adb0886bc75577831472383e36f6b6ee4b581b519b69ca152"
       },
       "backend/engine/agents/agent_17_risk.py": {
-        "bytes": 50819,
-        "git_blob_sha1": "a7f6955b6e71e025b1d6cc733ac2a07dff4ffe4e",
-        "sha256": "671c1564c3827d1f4092bbb07e99d0f51aa7be1705f2381d4f0130cde58d6f0d"
+        "bytes": 51655,
+        "git_blob_sha1": "2a33b454ef44431f1cd7287470b3ecd5dc1168e9",
+        "sha256": "a371ae84691c219e48e1945955af8dbf16fac015d7841876e6db401571b23a52"
       },
       "backend/engine/agents/agent_18_portfolio.py": {
         "bytes": 20508,
@@ -1084,9 +1084,9 @@
         "sha256": "b1895df56082df95e5ed5f120c052c8173e20cfd919b5cbbd6f35e546773dbfb"
       },
       "backend/strategy/workflow.py": {
-        "bytes": 41472,
-        "git_blob_sha1": "48feffbfae41b90791ed3b38a974d7343331e53c",
-        "sha256": "3e381f0e6679c987fac2e15ab8527dfbff2b308fa3f0013b7aa46ce0fa39e9c2"
+        "bytes": 45245,
+        "git_blob_sha1": "d9bae5ed94865bf3afe5be4ab29722a4ddfadd2e",
+        "sha256": "649fced7470a28b55a39a4bef4475d5559250fa9eb2b4b9b90093dfc2fb551cd"
       },
       "backend/tests/rc03_compat.py": {
         "bytes": 1852,
@@ -1119,9 +1119,9 @@
         "sha256": "192285aecb1b8490cc79f861919186a26973f760956b23bc8558adb8b7645bd8"
       },
       "backend/tests/test_engine_suite.py": {
-        "bytes": 45246,
-        "git_blob_sha1": "917e29abf7913f3175dda439a8c5af5a29bb702e",
-        "sha256": "c605541d923411bda705f0991f79ae79a11134d972acee0e184e4207c9f8c6cd"
+        "bytes": 47245,
+        "git_blob_sha1": "5d1a9c80d6d00e8bc36a735f26f771bc716fde85",
+        "sha256": "b06acd618633533cc76e6c06c376e51a8a8ab7fc23447df1aa82c0aa924cb50f"
       },
       "backend/tests/test_review_compliance.py": {
         "bytes": 27398,
@@ -1219,9 +1219,9 @@
         "sha256": "cddbb990c2f296b5925a61a3493bd4f695952b112ac7ec74c926737028a326fd"
       },
       "backend/tests/test_v19_strategy_builder.py": {
-        "bytes": 52214,
-        "git_blob_sha1": "69748d1a83ca8c9ed86faad9e630afcb1ad10278",
-        "sha256": "5e7e9fa773d4f782ca16f37ee0d35efad663280138636e93e8e2cb8fcf27b6d7"
+        "bytes": 60183,
+        "git_blob_sha1": "70898d694d6b89f324e8af08873aea507eb08b99",
+        "sha256": "d4faa4da336b7406b460a6c6376ce43e2e29fbd74b65c5dd9336c454e2de0302"
       },
       "backend/tests/test_v20_live_real_safety.py": {
         "bytes": 33609,
@@ -1291,6 +1291,6 @@
     },
     "missing_files": []
   },
-  "tested_source_commit": "de6884fff2a7d3e5e79d6d518ce47ef6c37f246d",
+  "tested_source_commit": "bc5c98a806ded4d8efa467532bad24b5f7455a47",
   "work_tree_clean": false
 }

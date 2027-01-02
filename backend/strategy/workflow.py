@@ -41,9 +41,12 @@ content-bound client_order_id
 - the ``strategy|`` prefix satisfies the origin-integrity contract
   (P0-05) - the audit trail honestly labels these as strategy orders;
 - `strategy_risk_gate` (below) layers the ENGINE's own risk facts
-  over the builder decision - the DQ contract's entry eligibility, the
-  session calendar, the restoration gate, the drawdown breaker on the
-  account of record and the staged target caps. The strategy's SIGNAL
+  over the builder decision - the DQ contract BOUND to the decision
+  bar (v1.9.2: bar_ts identity, entry/freshness/execution eligibility
+  all proven), the session calendar, the restoration gate, the
+  drawdown breaker on the account of record and the staged target
+  caps (v1.9.2: the gross room is the addable headroom - the same
+  delta the broker's own check allows). The strategy's SIGNAL
   is its own (it replaces the 21-agent consensus by design); the
   risk limits are NOT (PAPER-01/D5 principle, applied to the third
   path: manual paper orders and real orders already run these gates);
@@ -498,7 +501,16 @@ def strategy_risk_gate(engine, broker, symbol, requested_target,
        independent ``entry_eligible`` fact (a mark may be accepted
        while new exposure is refused); a MISSING contract is a
        refusal - the symbol has no proven eligible candle to enter on
-       (the same facts the manual and real gates read);
+       (the same facts the manual and real gates read). v1.9.2 (review
+       P1-1/P1-2): the proof must also be FOR THE DECISION BAR - the
+       contract's ``bar_ts`` must equal the decision's ``bar_ts`` (a
+       contract left over from an older candle is a refusal, never
+       a silently accepted stale proof), and the INDEPENDENT
+       ``freshness_eligible`` and ``price_execution_eligible``
+       verdicts must be PRESENT and clean - entry eligibility alone
+       is not a data permission (the DQ contract computes the
+       freshness verdict separately, and a mark may be accepted while
+       the data is stale or the OHLC may not drive execution);
     2. SESSION - ``session_assessment`` for the symbol's class must be
        OPEN (an UNKNOWN session is refused, never treated as open);
     3. RISK DECISION - the engine's restoration gate
@@ -517,9 +529,11 @@ def strategy_risk_gate(engine, broker, symbol, requested_target,
        closing locks the loss in); a REVERSE under an active block is
        CLAMPED TO FLAT; and the account of record's own caps bound the
        approved target: the per-symbol ``max_position_pct`` and the
-       gross-exposure room (the same room math agent_17 runs over the
-       engine portfolio, computed here over the PAPER account that
-       actually executes).
+       gross-exposure room - v1.9.2 (review P1-3): the room is the
+       ADDABLE headroom (cap - gross, the same delta the broker's own
+       independent check allows), so the approved target's notional
+       lands exactly at the broker's bound (cur_notional + room),
+       never above the account's cap.
 
     Fail-closed everywhere: a missing engine fact or an unreachable
     limit is a refusal with a reason code, never a silently-downgraded
@@ -592,6 +606,42 @@ def strategy_risk_gate(engine, broker, symbol, requested_target,
             # contract can accept a mark while refusing new exposure
             block_reasons.append("dq_entry_not_eligible")
             trace.append("dq:entry_not_eligible")
+        # v1.9.2 (review P1-1): the DQ proof must be FOR the decision
+        # bar. The engine's own pipeline binds the contract to the
+        # SAME cycle's candle by construction; this gate reads the
+        # LATEST contract cross-cycle, so the binding is PROVEN,
+        # never assumed - the decision bar's ts is the shared identity
+        # between the strategy's decision and the engine's DQ event
+        # (the contract's event_id is the ENGINE's data event id, a
+        # different namespace - it travels as an audit fact). A
+        # missing identity on either side, or any mismatch, is a
+        # refusal: a contract left over from an OLDER candle proves
+        # nothing about the bar the strategy decided on.
+        if bar_ts is None:
+            block_reasons.append("dq_bar_unbound")
+            trace.append("dq:decision_bar_identity_missing")
+        elif contract.get("bar_ts") is None:
+            block_reasons.append("dq_bar_unbound")
+            trace.append("dq:contract_bar_identity_missing")
+        elif str(contract.get("bar_ts")) != str(bar_ts):
+            block_reasons.append("dq_bar_mismatch")
+            trace.append("dq:contract_for_another_bar")
+        # v1.9.2 (review P1-2): entry_eligible alone is NOT a data
+        # permission. The DQ contract computes freshness_eligible and
+        # price_execution_eligible as INDEPENDENT verdicts - a mark
+        # may be accepted and the entry gate green while the data is
+        # stale or the OHLC may not drive execution. New exposure
+        # from this path requires those proofs to be PRESENT and
+        # clean; an absent fact is an unproven fact (fail-closed,
+        # never a silent pass). The stop-evaluation verdict is the
+        # EXECUTION layer's own fact (the broker owns the stop
+        # trigger), not an entry permission.
+        if contract.get("freshness_eligible") is not True:
+            block_reasons.append("dq_data_stale")
+            trace.append("dq:freshness_not_proven")
+        if contract.get("price_execution_eligible") is not True:
+            block_reasons.append("dq_execution_not_proven")
+            trace.append("dq:price_execution_not_proven")
 
     # ---- 2. SESSION (the live calendar assessment) -------------------
     cfg = getattr(engine, "config", None)
@@ -695,10 +745,20 @@ def strategy_risk_gate(engine, broker, symbol, requested_target,
             gross += abs(q * _account_mark_price(broker, s))
         cur_notional = abs(current) * price
         cap = float(broker.gross_exposure_cap) * equity
-        room = cap - gross + cur_notional
+        # v1.9.2 (review P1-3): the gross room is the ADDABLE headroom
+        # (cap - gross) - the same delta the broker's own independent
+        # check allows (gross + max(delta, 0) <= cap). The old formula
+        # (cap - gross + cur_notional) counted the symbol's open
+        # position twice and approved targets cur_notional ABOVE the
+        # account's cap - the gate then announced a target the paper
+        # broker refused (the gate/broker divergence the review
+        # flagged). The approved target's notional now lands exactly at
+        # the broker's own bound: cur_notional + room.
+        room = cap - gross
         facts["gross_exposure"] = round(gross, 8)
         facts["gross_room"] = round(room, 8)
         facts["equity"] = round(equity, 8)
+        # no meaningful ADDABLE headroom left -> no new exposure
         if room <= equity * 0.005:
             block_reasons.append("gross_exposure_cap")
             trace.append(f"gross_cap:room_{room:.2f}_le_tolerance")

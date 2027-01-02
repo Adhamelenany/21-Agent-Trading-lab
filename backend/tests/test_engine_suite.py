@@ -501,6 +501,47 @@ def test_exposure_cap_allows_risk_reducing_orders():
     assert out["allow_reverse"] is False
 
 
+def test_gross_exposure_clamp_is_the_addable_room():
+    """v1.9.2 (review P1-3): the gross room is the ADDABLE headroom
+    (cap - gross). The old formula (cap - gross + cur_notional) counted
+    the symbol's open position twice and approved a target
+    cur_notional ABOVE the account's cap - the paper/live broker's own
+    independent check would then have refused the risk manager's
+    approved order (gate/broker divergence)."""
+    bus, config = make_bus_config()
+    pf = PortfolioAgent(bus, config)
+    pf.cash = 300.0
+    # X long 100 @1.0 + Y long 600 @1.0 -> equity 1000, gross 700,
+    # cap 75% = 750 -> the TRUE addable headroom for X is 50 (the old
+    # double-counting formula claimed 150 and approved a 250 target)
+    pf.positions["X"] = {"qty": 100.0, "avg": 1.0}
+    pf.positions["Y"] = {"qty": 600.0, "avg": 1.0}
+    pf.last_price["X"] = 1.0
+    pf.last_price["Y"] = 1.0
+    pf.peak_equity = pf.equity_value()
+    rm = RiskManagerAgent(bus, config)
+    ctx = {"agents": {"portfolio": pf}, "symbol": "X",
+           "execution_mode": "simulator",
+           "bars": bars_frame([1.0]),
+           "features": {"vol20": 0.01},
+           "signal": {"direction": "long", "confidence": 0.9,
+                      "families_agreeing": 2}}
+    out = rm.process(ctx)
+    assert out["action"] == "INCREASE"
+    # the approved target lands EXACTLY at the cap: 150 on X + 600 on
+    # Y = 750 = 0.75 * equity (the old formula approved 250 -> 850)
+    assert out["approved_target"] == pytest.approx(150.0)
+    assert out["order"]["qty"] == pytest.approx(150.0)
+    # the REVERSE clamp runs the same fixed room math: a strong short
+    # signal on X is clamped to -150, never to the old -250
+    ctx2 = dict(ctx, signal={"direction": "short", "confidence": 0.9,
+                             "families_agreeing": 2})
+    out2 = rm.process(ctx2)
+    assert out2["action"] == "REVERSE"
+    assert out2["approved_target"] == pytest.approx(-150.0)
+    assert out2["order"]["side"] == "sell"
+
+
 def test_sizing_respects_per_trade_risk():
     bus, config = make_bus_config()
     pf = PortfolioAgent(bus, config)
