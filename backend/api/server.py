@@ -141,16 +141,20 @@ BARS_MIN, BARS_MAX = 100, 5000
 
 
 def api_error(status: int, code: str, reason: str, message: str,
-              legacy_detail=None):
+              legacy_detail=None, extra=None):
     """The unified error contract (spec P0-2). ``legacy_detail`` keeps
     the old ``detail`` field (e.g. the research mode descriptions) so
-    existing consumers keep working."""
+    existing consumers keep working. ``extra`` merges additional
+    structured facts into the error block (e.g. the real order risk
+    decision - v2.0 Gate F)."""
     detail = legacy_detail if legacy_detail is not None else message
+    error = {"code": code, "reason": reason, "message": message}
+    if extra:
+        error.update(extra)
     return JSONResponse(
         status_code=status,
         content={"detail": detail,
-                 "error": {"code": code, "reason": reason,
-                           "message": message}})
+                 "error": error})
 
 
 def validate_network_exposure(config):
@@ -852,6 +856,16 @@ def create_app(engine):
             if msg.startswith("not_armed"):
                 return api_error(409, "not_armed",
                                  "real_adapter_not_armed", msg)
+            if msg.startswith("risk_refused"):
+                # v2.0 (Gate F, review P0-2): a real order the risk
+                # gate refused - the refusal is a FIRST-CLASS result
+                # with the decision attached (the engine's breaker /
+                # session / data-quality gates and the account's
+                # exposure limits apply to EVERY real order).
+                return api_error(
+                    409, "risk_refused", "real_order_risk_refused", msg,
+                    extra={"risk_decision": getattr(
+                        exc, "risk_decision", None)})
             return api_error(400, "invalid_intent",
                              "live_real_intent_refused", msg)
         return {"ok": order["status"] not in ("Rejected",),
