@@ -22,8 +22,8 @@ this process:
          the kill switch, cancel/replace, sync/reconcile, the honest
          fail-closed durability contract, and the credential headers
          provably travelling the wire;
-- LR-R*  the registration gate: the adapter registry never contains a
-         real adapter by accident;
+- LR-R*  the registration gate: the adapter registry never contains
+         a real adapter by accident;
 - LR-X*  the isolation rule (v1.8 exec-spec section 7): NO AI /
          Builder / MCP surface can activate real mode - no live_real
          tool in the assistant registry, no write scope in the closed
